@@ -3168,26 +3168,22 @@ class ChatViewModel @Inject constructor(
             val streamStartedAtMs = channelState?.livestream?.createdAt
                 ?.takeUnless { it.isBlank() }
                 ?.let(KickApiHelper::parseIso8601DateUTC)
-            if (isChannelLive) {
-                runCatchingPreserveCancellation {
-                    kickRepository.getKickWebPoll(channelLogin)
-                }.onSuccess { fetchedPoll ->
-                    if (expectedGeneration != channelPointStateGeneration || kickReplayFallbackEnabled) return@launch
-                    if (fetchedPoll == null) {
-                        latestPoll.value = null
-                        if (poll.value?.isActive() == true) {
-                            clearPollState(resetUsedId = true)
-                        }
-                    } else {
-                        latestPoll.value = fetchedPoll
-                        val matchesActivePoll = fetchedPoll.id != null && poll.value?.id == fetchedPoll.id
-                        if (fetchedPoll.isActive() || matchesActivePoll) {
-                            applyPollUpdate(fetchedPoll)
-                        }
+            runCatchingPreserveCancellation {
+                kickRepository.getKickWebPoll(channelLogin)
+            }.onSuccess { fetchedPoll ->
+                if (expectedGeneration != channelPointStateGeneration || kickReplayFallbackEnabled) return@launch
+                if (fetchedPoll == null) {
+                    latestPoll.value = null
+                    if (poll.value?.isActive() == true) {
+                        clearPollState(resetUsedId = true)
+                    }
+                } else {
+                    latestPoll.value = fetchedPoll
+                    val matchesActivePoll = fetchedPoll.id != null && poll.value?.id == fetchedPoll.id
+                    if (fetchedPoll.isActive() || matchesActivePoll) {
+                        applyPollUpdate(fetchedPoll)
                     }
                 }
-            } else if (channelState != null || verifyChannelLive) {
-                clearLiveEngagementOnOffline()
             }
             runCatchingPreserveCancellation {
                 kickRepository.getLatestKickPrediction(channelLogin)
@@ -3195,7 +3191,10 @@ class ChatViewModel @Inject constructor(
                 if (expectedGeneration != channelPointStateGeneration || kickReplayFallbackEnabled) return@launch
                 if (fetchedPrediction != null) {
                     latestPrediction.value = fetchedPrediction
-                    if (isChannelLive && shouldOpenPredictionFromRefresh(fetchedPrediction, streamStartedAtMs)) {
+                    val canOpenOffline = fetchedPrediction.isActive() || fetchedPrediction.endedAt != null
+                    if ((isChannelLive || canOpenOffline) &&
+                        shouldOpenPredictionFromRefresh(fetchedPrediction, streamStartedAtMs)
+                    ) {
                         applyPredictionUpdate(fetchedPrediction)
                     }
                 }
@@ -3372,6 +3371,12 @@ class ChatViewModel @Inject constructor(
                 withContext(Dispatchers.Main.immediate) {
                     if (sessionGeneration == chatSessionGeneration) {
                         clearLiveEngagementOnOffline()
+                        refreshKickChannelPointState(
+                            applicationContext.prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp"),
+                            channelId,
+                            channelLogin,
+                            verifyChannelLive = true,
+                        )
                     }
                 }
                 return

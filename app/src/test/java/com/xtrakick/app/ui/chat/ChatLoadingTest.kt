@@ -338,6 +338,7 @@ class ChatLoadingTest {
 
     @Test fun dismissedPollStaysClosedAcrossRefreshAndReopenedViewModel() = runBlocking {
         login()
+        testChannelMode = "offline"
         pollJson = """{"poll":{"id":"poll_keep_closed","title":"Poll","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
         predictionJson = """{"prediction":{"id":"p_marker0","status":"RESOLVED","title":"Done","outcomes":[]}}"""
 
@@ -370,6 +371,7 @@ class ChatLoadingTest {
             assertTrue(requests.any { it.url.encodedPath.endsWith("/polls") })
             assertNull(reopened.poll.value)
             assertTrue(reopened.pollClosed)
+            assertEquals("poll_keep_closed", reopened.latestPoll.value?.id)
         } finally {
             ViewModelStore().apply { put("reopened", reopened) }.clear()
         }
@@ -440,7 +442,7 @@ class ChatLoadingTest {
         assertNull(viewModel.prediction.value)
     }
 
-    @Test fun offlineChannelDoesNotOpenLivePollOrLockedPredictionBanner() = runBlocking {
+    @Test fun offlineChannelLoadsActivePollAndKeepsDismissedPollInChannelPoints() = runBlocking {
         login()
         pollJson = """{"poll":{"id":"poll_offline","title":"Poll","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
         predictionJson = """{"prediction":{"id":"p_offline","status":"LOCKED","title":"Stale locked","outcomes":[]}}"""
@@ -453,9 +455,39 @@ class ChatLoadingTest {
             }
         }
 
-        assertNull(viewModel.poll.value)
+        assertEquals("poll_offline", viewModel.poll.value?.id)
         assertNull(viewModel.prediction.value)
         assertEquals("p_offline", viewModel.latestPrediction.value?.id)
+
+        viewModel.dismissPoll()
+        assertNull(viewModel.poll.value)
+        assertEquals("poll_offline", viewModel.latestPoll.value?.id)
+        viewModel.latestPrediction.value = null
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "quiet")
+        awaitMainUntil { viewModel.latestPrediction.value != null }
+        assertNull(viewModel.poll.value)
+        assertTrue(viewModel.pollClosed)
+        assertEquals("poll_offline", viewModel.latestPoll.value?.id)
+        viewModel.applyOptimisticPollVote(1, serverPoll = null)
+        assertEquals(true, viewModel.latestPoll.value?.hasVoted)
+        assertNull(viewModel.poll.value)
+    }
+
+    @Test fun offlineActivePredictionStaysAvailableAfterBannerDismissal() = runBlocking {
+        login()
+        testChannelMode = "offline"
+        predictionJson = """{"prediction":{"id":"offline_open","status":"OPEN","title":"Offline prediction","outcomes":[]}}"""
+        refreshPrediction()
+        assertEquals("offline_open", viewModel.prediction.value?.id)
+
+        viewModel.dismissPrediction()
+        assertNull(viewModel.prediction.value)
+        assertEquals("offline_open", viewModel.latestPrediction.value?.id)
+        viewModel.latestPrediction.value = null
+        refreshPrediction()
+        assertNull(viewModel.prediction.value)
+        assertEquals("offline_open", viewModel.latestPrediction.value?.id)
+        assertTrue(viewModel.latestPrediction.value?.isActive() == true)
     }
 
     @Test fun staleLockedPredictionDoesNotAutoOpenBannerOnStreamOpen() = runBlocking {
@@ -492,7 +524,7 @@ class ChatLoadingTest {
         assertEquals("p_curr", viewModel.prediction.value?.id)
     }
 
-    @Test fun staleCacheOfflineChannelAndVerifyChannelLiveCheck() = runBlocking {
+    @Test fun activePollRemainsAvailableWhenChannelGoesOfflineOrLiveStatusFails() = runBlocking {
         login()
         val nowIso = Instant.now().toString()
         pollJson = """{"poll":{"id":"p_live","title":"Live poll","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
@@ -502,13 +534,14 @@ class ChatLoadingTest {
         awaitMainUntil { viewModel.poll.value?.id == "p_live" && viewModel.prediction.value?.id == "pred_live" }
 
         testChannelMode = "offline"
+        viewModel.latestPrediction.value = null
         val offlinePollReqsBefore = requests.count { it.url.encodedPath == "/api/v2/channels/test" }
         viewModel.refreshKickChannelPointState("OkHttp", "42", "test", forceRefresh = false, verifyChannelLive = true)
         awaitMainUntil {
             requests.count { it.url.encodedPath == "/api/v2/channels/test" } > offlinePollReqsBefore &&
-                viewModel.poll.value == null &&
-                viewModel.prediction.value == null
+                viewModel.latestPrediction.value != null
         }
+        assertEquals("p_live", viewModel.poll.value?.id)
 
         val dismissalStore = ChatBannerDismissalStore(context)
         assertFalse(dismissalStore.isPollDismissed(Poll("p_live", "Live poll", "ACTIVE", emptyList(), 0, 0), "test"))
@@ -524,14 +557,15 @@ class ChatLoadingTest {
         awaitMainUntil { viewModel.poll.value?.id == "p_live" && viewModel.prediction.value?.id == "pred_live" }
 
         testChannelMode = "error"
+        viewModel.latestPrediction.value = null
         viewModel.streamId = "17"
         val errorReqsBefore = requests.count { it.url.encodedPath == "/api/v2/channels/test" }
         viewModel.refreshKickChannelPointState("OkHttp", "42", "test", verifyChannelLive = true)
         awaitMainUntil {
             requests.count { it.url.encodedPath == "/api/v2/channels/test" } > errorReqsBefore &&
-                viewModel.poll.value == null &&
-                viewModel.prediction.value == null
+                viewModel.latestPrediction.value != null
         }
+        assertEquals("p_live", viewModel.poll.value?.id)
     }
 
     @Test fun emptyPollDeleteEventAndIdlessPollUpdateRespectDismissal() = runBlocking {

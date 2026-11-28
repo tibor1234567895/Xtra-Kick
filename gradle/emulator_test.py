@@ -211,13 +211,13 @@ class Emulator:
         self.shell("settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
         for command in ("iptables", "ip6tables"):
             chain = "XTRAKICK_QA"
-            self.read(command, "-N", chain)
-            cleanup.callback(self.cleanup, self.shell, command, "-X", chain)
-            cleanup.callback(self.cleanup, self.shell, command, "-F", chain)
-            self.read(command, "-A", chain, "-o", "lo", "-j", "RETURN")
-            self.read(command, "-A", chain, "-j", "REJECT")
-            self.read(command, "-I", "OUTPUT", "1", "-j", chain)
-            cleanup.callback(self.cleanup, self.shell, command, "-D", "OUTPUT", "-j", chain)
+            self.read(command, "-w", "10", "-N", chain)
+            cleanup.callback(self.cleanup, self.shell, command, "-w", "10", "-X", chain)
+            cleanup.callback(self.cleanup, self.shell, command, "-w", "10", "-F", chain)
+            self.read(command, "-w", "10", "-A", chain, "-o", "lo", "-j", "RETURN")
+            self.read(command, "-w", "10", "-A", chain, "-j", "REJECT")
+            self.read(command, "-w", "10", "-I", "OUTPUT", "1", "-j", chain)
+            cleanup.callback(self.cleanup, self.shell, command, "-w", "10", "-D", "OUTPUT", "-j", chain)
         for radio, setting in (("wifi", "wifi_on"), ("data", "mobile_data")):
             old_value = self.read("settings", "get", "global", setting)
             restore = "enable" if old_value in ("1", "2") else "disable"

@@ -124,6 +124,26 @@ class InstrumentationResultTest(unittest.TestCase):
         self.assertEqual(adb_calls.count(("root",)), 2)
         shell.assert_any_call("settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
 
+    def test_network_isolation_waits_for_firewall_lock_during_setup_and_cleanup(self):
+        from contextlib import ExitStack
+        emulator = Emulator("adb", "emulator-5554")
+        commands = []
+
+        def fake_shell(*args, timeout=30):
+            if args[0] in ("iptables", "ip6tables"):
+                commands.append(args)
+                if args[1:3] != ("-w", "10"):
+                    return result("Another app is currently holding the xtables lock", return_code=4)
+            return result("0" if args == ("id", "-u") else "1")
+
+        with patch.object(emulator, "shell", side_effect=fake_shell), ExitStack() as cleanup:
+            emulator.go_offline(cleanup)
+            self.assertEqual(len(commands), 8)
+        self.assertEqual(len(commands), 14)
+        for command in ("iptables", "ip6tables"):
+            operations = [args[3] for args in commands if args[0] == command]
+            self.assertEqual(operations, ["-N", "-A", "-A", "-I", "-D", "-F", "-X"])
+
     def test_pidof_can_include_a_zombie_after_force_stop(self):
         emulator = Emulator("adb", "emulator-5554")
         with patch.object(emulator, "shell", side_effect=[
