@@ -27,6 +27,7 @@ class ChannelPagerAdapter(
                 channelName = args.channelName,
                 streamId = args.streamId,
                 source = AppConstants.KICK,
+                verifyChannelLive = true,
             )
             "4" -> ChannelAboutFragment().apply { arguments = fragment.arguments }
             else -> ChannelVideosFragment().apply { arguments = fragment.arguments }

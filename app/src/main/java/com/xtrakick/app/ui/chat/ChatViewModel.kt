@@ -70,6 +70,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -195,6 +196,8 @@ class ChatViewModel @Inject constructor(
     private var recentMessagesJob: Job? = null
     @Volatile
     private var chatSessionGeneration = 0L
+    @Volatile
+    private var channelPointStateGeneration = 0L
     private var stvEventApi: StvEventApiWebSocket? = null
     private var stvEventApiJob: Job? = null
     private var stvUserId: String? = null
@@ -215,11 +218,15 @@ class ChatViewModel @Inject constructor(
         },
     )
     private val allEmotes = LinkedHashSet<String>()
+    private val bannerDismissalStore = ChatBannerDismissalStore(applicationContext)
+    private var activeBannerChannelScope: String? = null
+    private var channelPointStateJob: Job? = null
     private var usedRaidId: String? = null
     private var usedPollId: String? = null
     private var pollTimeoutJob: Job? = null
     private var usedPredictionId: String? = null
     private var predictionTimeoutJob: Job? = null
+    private var predictionTimeoutPhase: String? = null
     private var kickChatJob: Job? = null
     private val kickMessageIds = LinkedHashSet<String>()
     private val recentDeletedMessageIds = Collections.synchronizedSet(LinkedHashSet<String>())
@@ -372,6 +379,8 @@ class ChatViewModel @Inject constructor(
     val raidClicked = MutableStateFlow<Raid?>(null)
     var raidClosed = false
     val poll = MutableStateFlow<Poll?>(null)
+    val latestPoll = MutableStateFlow<Poll?>(null)
+    private var lastPollSnapshot: Poll? = null
     var pollClosed = false
     val pollSecondsLeft = MutableStateFlow<Int?>(null)
     val pollProgress = MutableStateFlow<Float?>(null)
@@ -406,8 +415,6 @@ class ChatViewModel @Inject constructor(
 
     val reloadMessages = MutableStateFlow(false)
     val hideRaid = MutableStateFlow(false)
-    val hidePoll = MutableStateFlow(false)
-    val hidePrediction = MutableStateFlow(false)
     val pinnedGift = MutableStateFlow<PinnedGift?>(null)
     val pinnedGiftDismissed = MutableStateFlow(false)
     val pinnedGiftExpanded = MutableStateFlow(false)
@@ -868,6 +875,7 @@ class ChatViewModel @Inject constructor(
             }
             currentChatChannelName = channelName
             currentChatChannelLogin = channelLogin
+            activeBannerChannelScope = channelLogin.trim().lowercase(Locale.ROOT)
             loadKickUserRelationship(channelLogin, channelName)
             startLiveChat(channelId, channelLogin)
             addChatter(channelName)
@@ -898,6 +906,9 @@ class ChatViewModel @Inject constructor(
         isPlaybackPlaying: () -> Boolean = { true },
     ) {
         if (chatReplayManagerLocal == null) {
+            cancelChannelPointStateRefresh()
+            clearPollState(resetUsedId = true)
+            clearPredictionState(resetUsedId = true)
             messageLimit = applicationContext.prefs().getInt(AppConstants.CHAT_LIMIT, 600)
             kickInitialRoomStateLoaded = false
             if (chatUrl == null) {
@@ -977,6 +988,7 @@ class ChatViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        cancelChannelPointStateRefresh()
         stopLiveChat()
         stopReplayChat()
         clearPollState(resetUsedId = true)
@@ -2955,6 +2967,7 @@ class ChatViewModel @Inject constructor(
 
     fun startLiveChat(channelId: String?, channelLogin: String) {
         stopLiveChat()
+        activeBannerChannelScope = channelLogin.trim().lowercase(Locale.ROOT)
         kickViewerCount.value = null
         val sessionGeneration = chatSessionGeneration
         val networkLibrary = applicationContext.prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp")
@@ -3108,8 +3121,18 @@ class ChatViewModel @Inject constructor(
         channelId: String?,
         channelLogin: String?,
         forceRefresh: Boolean = false,
+        verifyChannelLive: Boolean = false,
     ) {
-        loadKickChannelPointState(networkLibrary, channelId, channelLogin, forceRefresh)
+        loadKickChannelPointState(networkLibrary, channelId, channelLogin, forceRefresh, verifyChannelLive)
+    }
+
+    private inline fun <T> runCatchingPreserveCancellation(block: () -> T): Result<T> =
+        runCatching(block).onFailure { if (it is CancellationException) throw it }
+
+    private fun cancelChannelPointStateRefresh() {
+        channelPointStateGeneration++
+        channelPointStateJob?.cancel()
+        channelPointStateJob = null
     }
 
     private fun loadKickChannelPointState(
@@ -3117,32 +3140,67 @@ class ChatViewModel @Inject constructor(
         channelId: String?,
         channelLogin: String?,
         forceRefresh: Boolean = false,
+        verifyChannelLive: Boolean = false,
     ) {
         if (channelLogin.isNullOrBlank()) {
+            cancelChannelPointStateRefresh()
             updateChannelPointsBalance(null)
             updateChannelPointRewards(emptyList(), false)
+            latestPoll.value = null
             latestPrediction.value = null
             return
         }
-        viewModelScope.launch {
-            runCatching {
-                kickRepository.getKickWebPoll(channelLogin)
-            }.onSuccess { activePoll ->
-                if (activePoll != null && activePoll.isActive()) {
-                    applyPollUpdate(activePoll)
-                }
+        val expectedGeneration = ++channelPointStateGeneration
+        channelPointStateJob?.cancel()
+        val normalizedScope = channelLogin.trim().lowercase(Locale.ROOT)
+        activeBannerChannelScope = normalizedScope
+        channelPointStateJob = viewModelScope.launch {
+            val channelState = runCatchingPreserveCancellation {
+                kickRepository.getChannel(channelLogin, prefetchBadgeCatalog = false, forceRefresh = true)
+            }.getOrNull()
+            if (expectedGeneration != channelPointStateGeneration || kickReplayFallbackEnabled) return@launch
+            val isChannelLive = when {
+                channelState != null -> channelState.livestream != null
+                verifyChannelLive -> false
+                !streamId.isNullOrBlank() -> true
+                else -> false
             }
-            runCatching {
+            val streamStartedAtMs = channelState?.livestream?.createdAt
+                ?.takeUnless { it.isBlank() }
+                ?.let(KickApiHelper::parseIso8601DateUTC)
+            if (isChannelLive) {
+                runCatchingPreserveCancellation {
+                    kickRepository.getKickWebPoll(channelLogin)
+                }.onSuccess { fetchedPoll ->
+                    if (expectedGeneration != channelPointStateGeneration || kickReplayFallbackEnabled) return@launch
+                    if (fetchedPoll == null) {
+                        latestPoll.value = null
+                        if (poll.value?.isActive() == true) {
+                            clearPollState(resetUsedId = true)
+                        }
+                    } else {
+                        latestPoll.value = fetchedPoll
+                        val matchesActivePoll = fetchedPoll.id != null && poll.value?.id == fetchedPoll.id
+                        if (fetchedPoll.isActive() || matchesActivePoll) {
+                            applyPollUpdate(fetchedPoll)
+                        }
+                    }
+                }
+            } else if (channelState != null || verifyChannelLive) {
+                clearLiveEngagementOnOffline()
+            }
+            runCatchingPreserveCancellation {
                 kickRepository.getLatestKickPrediction(channelLogin)
             }.onSuccess { fetchedPrediction ->
+                if (expectedGeneration != channelPointStateGeneration || kickReplayFallbackEnabled) return@launch
                 if (fetchedPrediction != null) {
                     latestPrediction.value = fetchedPrediction
-                    if (fetchedPrediction.isActive() || fetchedPrediction.isLocked() || currentPrediction?.id == fetchedPrediction.id) {
+                    if (isChannelLive && shouldOpenPredictionFromRefresh(fetchedPrediction, streamStartedAtMs)) {
                         applyPredictionUpdate(fetchedPrediction)
                     }
                 }
             }
-            val fallbackResult = runCatching {
+            val fallbackResult = runCatchingPreserveCancellation {
                 kickRepository.getChannelPointRewards(
                     channelSlug = channelLogin,
                     channelId = channelId,
@@ -3157,12 +3215,13 @@ class ChatViewModel @Inject constructor(
                         KickOAuthConfig.hasScopes(configuredScopes, setOf("channel:rewards:write"))
                     )
             val officialRewards = if (canReadOfficialRewards) {
-                runCatching { kickRepository.getOfficialChannelRewards(networkLibrary) }
+                runCatchingPreserveCancellation { kickRepository.getOfficialChannelRewards(networkLibrary) }
                     .getOrDefault(emptyList())
                     .map(::toChannelPointReward)
             } else {
                 emptyList()
             }
+            if (expectedGeneration != channelPointStateGeneration || kickReplayFallbackEnabled) return@launch
             val mergedRewards = LinkedHashMap<String, ChannelPointReward>()
             fallbackResult?.rewards.orEmpty().forEach { reward ->
                 val key = reward.id ?: "${reward.title.orEmpty()}|${reward.cost ?: -1}"
@@ -3254,6 +3313,7 @@ class ChatViewModel @Inject constructor(
 
     fun disconnect() {
         recentMessagesJob?.cancel()
+        cancelChannelPointStateRefresh()
         stopLiveChat()
         kickReplaySessionKey = null
         usedRaidId = null
@@ -3268,12 +3328,6 @@ class ChatViewModel @Inject constructor(
         }
         if (!hideRaid.value) {
             hideRaid.value = true
-        }
-        if (!hidePoll.value) {
-            hidePoll.value = true
-        }
-        if (!hidePrediction.value) {
-            hidePrediction.value = true
         }
         clearPinnedGift()
         updateChannelPointsBalance(null)
@@ -3314,10 +3368,20 @@ class ChatViewModel @Inject constructor(
                 return
             }
             val normalizedEvent = eventName.trim().lowercase(Locale.ROOT)
-            if (eventName.equals("App\\Events\\PollDeleteEvent", ignoreCase = true)) {
-                clearPollState(resetUsedId = false)
-                if (!hidePoll.value) {
-                    hidePoll.value = true
+            if (kickRepository.isKickLivestreamOfflineEvent(eventName, messageJson)) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (sessionGeneration == chatSessionGeneration) {
+                        clearLiveEngagementOnOffline()
+                    }
+                }
+                return
+            }
+            if (normalizedEvent == "polldeleteevent" || normalizedEvent == "app\\events\\polldeleteevent") {
+                val parsedDelete = kickRepository.parseKickRealtimePollUpdate(eventName, messageJson)
+                withContext(Dispatchers.Main.immediate) {
+                    if (sessionGeneration == chatSessionGeneration) {
+                        handlePollDeleteEvent(parsedDelete)
+                    }
                 }
                 return
             }
@@ -3343,14 +3407,22 @@ class ChatViewModel @Inject constructor(
                 }
             }
             if (showPolls) {
-                kickRepository.parseKickRealtimePollUpdate(eventName, messageJson)?.let {
-                    applyPollUpdate(it)
+                kickRepository.parseKickRealtimePollUpdate(eventName, messageJson)?.let { parsedPoll ->
+                    withContext(Dispatchers.Main.immediate) {
+                        if (sessionGeneration == chatSessionGeneration) {
+                            applyPollUpdate(parsedPoll)
+                        }
+                    }
                     return
                 }
             }
             if (showPredictions) {
-                kickRepository.parseKickRealtimePredictionUpdate(eventName, messageJson)?.let {
-                    applyPredictionUpdate(it)
+                kickRepository.parseKickRealtimePredictionUpdate(eventName, messageJson)?.let { parsedPrediction ->
+                    withContext(Dispatchers.Main.immediate) {
+                        if (sessionGeneration == chatSessionGeneration) {
+                            applyPredictionUpdate(parsedPrediction)
+                        }
+                    }
                     return
                 }
             }
@@ -3562,64 +3634,249 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    fun dismissPoll() {
+        val target = poll.value ?: lastPollSnapshot ?: usedPollId?.let {
+            Poll(id = it, title = null, status = null, choices = null, totalVotes = null, remainingMilliseconds = null)
+        }
+        bannerDismissalStore.markPollDismissed(target, activeBannerChannelScope)
+        hideDismissedPollBannerOnly()
+    }
+
+    private fun hideDismissedPollBannerOnly() {
+        pollTimeoutJob?.cancel()
+        pollClosed = true
+        poll.value = null
+        if (latestPoll.value?.isActive() != true) {
+            pollTimer?.cancel()
+            pollSecondsLeft.value = null
+            pollProgress.value = null
+            pollTotalSeconds = 0
+        }
+    }
+
+    fun dismissPrediction() {
+        val target = currentPrediction ?: prediction.value ?: usedPredictionId?.let {
+            Prediction(id = it, createdAt = null, endedAt = null, outcomes = null, predictionWindowSeconds = null, status = null, title = null, winningOutcomeId = null)
+        }
+        bannerDismissalStore.markPredictionHidden(
+            target,
+            ChatBannerDismissalStore.LEVEL_DISMISSED,
+            activeBannerChannelScope,
+        )
+        resetPredictionBannerDisplay()
+    }
+
+    fun clearUnsupportedPoll() = clearPollState(resetUsedId = false)
+
+    fun clearUnsupportedPrediction() = resetPredictionBannerDisplay()
+
+    private fun clearLiveEngagementOnOffline() {
+        if (poll.value != null || latestPoll.value != null) {
+            clearPollState(resetUsedId = true)
+        }
+        val activeOrLocked = prediction.value?.let { it.isActive() || it.isLocked() } == true
+        if (activeOrLocked) {
+            usedPredictionId = null
+            resetPredictionBannerDisplay()
+        }
+    }
+
+    private fun handlePollDeleteEvent(parsedDelete: Poll?) {
+        val hasPayloadIdentity = parsedDelete != null &&
+            (!parsedDelete.id.isNullOrBlank() || !parsedDelete.title.isNullOrBlank())
+        val target = if (hasPayloadIdentity) {
+            parsedDelete
+        } else {
+            lastPollSnapshot ?: poll.value ?: usedPollId?.let {
+                Poll(id = it, title = null, status = "DELETED", choices = null, totalVotes = null, remainingMilliseconds = 0)
+            }
+        }
+        bannerDismissalStore.markPollDismissed(target, activeBannerChannelScope)
+        clearPollState(resetUsedId = false)
+        latestPoll.value = null
+        lastPollSnapshot = null
+    }
+
+    private fun shouldOpenPredictionFromRefresh(prediction: Prediction, streamStartedAtMs: Long?): Boolean {
+        if (isPredictionFromPreviousStream(prediction, streamStartedAtMs)) return false
+        val matchesCurrent = prediction.id != null && currentPrediction?.id == prediction.id
+        return when {
+            prediction.isActive() -> true
+            prediction.isLocked() -> !isStaleLockedPrediction(prediction) || matchesCurrent
+            else -> matchesCurrent
+        }
+    }
+
+    private fun isPredictionFromPreviousStream(prediction: Prediction, streamStartedAtMs: Long?): Boolean {
+        val createdAt = prediction.createdAt ?: return false
+        val startedAt = streamStartedAtMs ?: return false
+        return createdAt < startedAt - PREVIOUS_STREAM_PREDICTION_SKEW_MS
+    }
+
+    private fun isStaleLockedPrediction(
+        prediction: Prediction,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val lockedAtMs = prediction.endedAt
+            ?: prediction.createdAt?.let { created ->
+                prediction.predictionWindowSeconds?.let { window -> created + window * 1000L }
+            }
+            ?: return false
+        return nowMs - lockedAtMs > LOCKED_PREDICTION_BANNER_MAX_AGE_MS
+    }
+
+    private fun matchesExistingEntity(
+        existingId: String?,
+        existingTitle: String?,
+        incomingId: String?,
+        incomingTitle: String?,
+        allowBlindNullMatch: Boolean = false,
+    ): Boolean {
+        val normIncomingId = incomingId?.trim()?.takeIf { it.isNotBlank() }
+        val normExistingId = existingId?.trim()?.takeIf { it.isNotBlank() }
+        if (normIncomingId != null && normExistingId != null) {
+            return normIncomingId == normExistingId
+        }
+        if (normIncomingId == null) {
+            val normIncomingTitle = incomingTitle?.trim()?.takeIf { it.isNotBlank() }
+            val normExistingTitle = existingTitle?.trim()?.takeIf { it.isNotBlank() }
+            if (normIncomingTitle != null && normExistingTitle != null) {
+                return normIncomingTitle.equals(normExistingTitle, ignoreCase = true)
+            }
+            if (allowBlindNullMatch && (normIncomingTitle == null || normExistingTitle == null)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun resetPredictionBannerDisplay() {
+        predictionTimerJob?.cancel()
+        predictionTimeoutJob?.cancel()
+        predictionTimeoutPhase = null
+        predictionSecondsLeft.value = null
+        predictionProgress.value = null
+        predictionClosed = true
+        prediction.value = null
+    }
+
+    private fun restartPredictionCountdown(predictionUpdate: Prediction) {
+        predictionTimerJob?.cancel()
+        predictionTimeoutJob?.cancel()
+        predictionTimeoutPhase = null
+        val createdAt = predictionUpdate.createdAt
+        val windowSeconds = predictionUpdate.predictionWindowSeconds
+        if (createdAt == null || windowSeconds == null) {
+            predictionSecondsLeft.value = null
+            predictionProgress.value = null
+            return
+        }
+        val totalSeconds = windowSeconds.coerceAtLeast(1)
+        val secondsLeft = (((createdAt + (windowSeconds * 1000L)) - System.currentTimeMillis()) / 1000L).toInt()
+        if (secondsLeft <= 0) {
+            predictionSecondsLeft.value = null
+            predictionProgress.value = null
+            return
+        }
+        predictionSecondsLeft.value = secondsLeft
+        predictionProgress.value = (secondsLeft.toFloat() / totalSeconds).coerceIn(0f, 1f)
+        predictionTimerJob = viewModelScope.launch {
+            while (isActive) {
+                delay(1000L)
+                val seconds = predictionSecondsLeft.value ?: break
+                val next = seconds - 1
+                predictionSecondsLeft.value = next
+                predictionProgress.value = (next.toFloat() / totalSeconds).coerceIn(0f, 1f)
+                if (next <= 0) break
+            }
+        }
+    }
+
     private fun applyPredictionUpdate(predictionUpdate: Prediction) {
         if (!applicationContext.prefs().getBoolean(AppConstants.CHAT_PREDICTIONS_SHOW, true)) {
             clearPredictionState(resetUsedId = true)
             latestPrediction.value = predictionUpdate
             return
         }
-        val mergedPrediction = currentPrediction
-            ?.takeIf { it.id == predictionUpdate.id }
-            ?.let { existing ->
-                Prediction(
-                    id = predictionUpdate.id ?: existing.id,
-                    createdAt = predictionUpdate.createdAt ?: existing.createdAt,
-                    endedAt = predictionUpdate.endedAt ?: existing.endedAt,
-                    outcomes = predictionUpdate.outcomes ?: existing.outcomes,
-                    predictionWindowSeconds = predictionUpdate.predictionWindowSeconds ?: existing.predictionWindowSeconds,
-                    status = predictionUpdate.status ?: existing.status,
-                    title = predictionUpdate.title ?: existing.title,
-                    winningOutcomeId = predictionUpdate.winningOutcomeId ?: existing.winningOutcomeId,
-                    userVote = predictionUpdate.userVote ?: existing.userVote,
-                )
-            } ?: predictionUpdate
-        if (mergedPrediction.id != usedPredictionId) {
+        val matchedExisting = currentPrediction?.takeIf { existing ->
+            matchesExistingEntity(
+                existingId = existing.id,
+                existingTitle = existing.title,
+                incomingId = predictionUpdate.id,
+                incomingTitle = predictionUpdate.title,
+                allowBlindNullMatch = prediction.value != null,
+            )
+        }
+        val mergedPrediction = matchedExisting?.let { existing ->
+            Prediction(
+                id = predictionUpdate.id ?: existing.id,
+                createdAt = predictionUpdate.createdAt ?: existing.createdAt,
+                endedAt = predictionUpdate.endedAt ?: existing.endedAt,
+                outcomes = predictionUpdate.outcomes ?: existing.outcomes,
+                predictionWindowSeconds = predictionUpdate.predictionWindowSeconds ?: existing.predictionWindowSeconds,
+                status = predictionUpdate.status ?: existing.status,
+                title = predictionUpdate.title ?: existing.title,
+                winningOutcomeId = predictionUpdate.winningOutcomeId ?: existing.winningOutcomeId,
+                userVote = predictionUpdate.userVote ?: existing.userVote,
+            )
+        } ?: predictionUpdate
+
+        val scope = activeBannerChannelScope
+        currentPrediction = mergedPrediction
+        latestPrediction.value = mergedPrediction
+
+        if (bannerDismissalStore.isPredictionHidden(mergedPrediction, scope)) {
+            mergedPrediction.id?.let { usedPredictionId = it }
+            resetPredictionBannerDisplay()
+            return
+        }
+        bannerDismissalStore.clearSupersededPredictionTitle(mergedPrediction, scope)
+
+        val isNewPrediction = if (mergedPrediction.id != null) {
+            mergedPrediction.id != usedPredictionId
+        } else {
+            matchedExisting == null
+        }
+        val becameTerminalAfterLockedTimeout = !isNewPrediction &&
+            (mergedPrediction.isResolved() || mergedPrediction.isCanceled()) &&
+            bannerDismissalStore.wasLockedAutoHiddenOnly(mergedPrediction, scope) &&
+            predictionClosed
+        if (isNewPrediction || becameTerminalAfterLockedTimeout) {
             usedPredictionId = mergedPrediction.id
             predictionClosed = false
             predictionTimeoutJob?.cancel()
-            if (mergedPrediction.createdAt != null && mergedPrediction.predictionWindowSeconds != null) {
-                val totalSeconds = mergedPrediction.predictionWindowSeconds.coerceAtLeast(1)
-                val secondsLeft = ((((mergedPrediction.createdAt + (mergedPrediction.predictionWindowSeconds * 1000)) - System.currentTimeMillis())) / 1000).toInt()
-                if (secondsLeft > 0) {
-                    predictionSecondsLeft.value = secondsLeft
-                    predictionProgress.value = (secondsLeft.toFloat() / totalSeconds).coerceIn(0f, 1f)
-                    predictionTimerJob?.cancel()
-                    predictionTimerJob = viewModelScope.launch {
-                        while (isActive) {
-                            delay(1000L)
-                            val seconds = predictionSecondsLeft.value ?: break
-                            val next = seconds - 1
-                            predictionSecondsLeft.value = next
-                            predictionProgress.value = (next.toFloat() / totalSeconds).coerceIn(0f, 1f)
-                            if (next <= 0) break
-                        }
-                    }
-                } else {
-                    predictionProgress.value = null
-                }
+            predictionTimeoutPhase = null
+        }
+
+        if (predictionClosed) {
+            prediction.value = null
+            return
+        }
+
+        if (mergedPrediction.isActive()) {
+            if (isNewPrediction || predictionTimerJob?.isActive != true) {
+                restartPredictionCountdown(mergedPrediction)
+            }
+        } else {
+            predictionTimerJob?.cancel()
+            predictionSecondsLeft.value = null
+            if (mergedPrediction.isLocked() || mergedPrediction.isCanceled() || mergedPrediction.isResolved()) {
+                startPredictionTimeout(mergedPrediction)
             } else {
+                predictionTimeoutJob?.cancel()
+                predictionTimeoutPhase = null
                 predictionProgress.value = null
             }
-        } else if (mergedPrediction.isLocked() || mergedPrediction.isCanceled() || mergedPrediction.isResolved()) {
-            predictionClosed = false
         }
-        currentPrediction = mergedPrediction
-        latestPrediction.value = mergedPrediction
         prediction.value = mergedPrediction
     }
 
     private fun clearPollState(resetUsedId: Boolean) {
-        if (resetUsedId) usedPollId = null
+        if (resetUsedId) {
+            usedPollId = null
+            lastPollSnapshot = null
+            latestPoll.value = null
+        }
         pollTimer?.cancel()
         pollTimeoutJob?.cancel()
         pollSecondsLeft.value = null
@@ -3631,48 +3888,76 @@ class ChatViewModel @Inject constructor(
 
     private fun clearPredictionState(resetUsedId: Boolean) {
         if (resetUsedId) usedPredictionId = null
-        predictionTimerJob?.cancel()
-        predictionTimeoutJob?.cancel()
         currentPrediction = null
         latestPrediction.value = null
-        predictionSecondsLeft.value = null
-        predictionProgress.value = null
-        predictionClosed = true
-        prediction.value = null
+        resetPredictionBannerDisplay()
     }
 
     private fun applyPollUpdate(pollUpdate: Poll) {
         val showPolls = applicationContext.prefs().getBoolean(AppConstants.CHAT_POLLS_SHOW, true)
         if (!showPolls || pollUpdate.status.equals("DELETED", ignoreCase = true)) {
-            clearPollState(resetUsedId = !showPolls)
+            if (pollUpdate.status.equals("DELETED", ignoreCase = true)) {
+                handlePollDeleteEvent(pollUpdate)
+            } else {
+                clearPollState(resetUsedId = true)
+            }
             return
         }
-        val mergedPoll = poll.value
-            ?.takeIf { it.id == pollUpdate.id }
-            ?.let { existing ->
-                Poll(
-                    id = pollUpdate.id ?: existing.id,
-                    title = pollUpdate.title ?: existing.title,
-                    status = pollUpdate.status ?: existing.status,
-                    choices = pollUpdate.choices ?: existing.choices,
-                    totalVotes = pollUpdate.totalVotes ?: existing.totalVotes,
-                    remainingMilliseconds = pollUpdate.remainingMilliseconds ?: existing.remainingMilliseconds,
-                    durationMilliseconds = pollUpdate.durationMilliseconds ?: existing.durationMilliseconds,
-                    resultDisplayMilliseconds = pollUpdate.resultDisplayMilliseconds ?: existing.resultDisplayMilliseconds,
-                    hasVoted = pollUpdate.hasVoted ?: existing.hasVoted,
-                    votedChoiceId = pollUpdate.votedChoiceId ?: existing.votedChoiceId,
-                )
-            } ?: pollUpdate
-        val shouldResetTimer = pollUpdate.remainingMilliseconds != null || mergedPoll.id != usedPollId
-        if (mergedPoll.id != usedPollId) {
+        val existingSource = poll.value ?: lastPollSnapshot
+        val matchedExisting = existingSource?.takeIf { existing ->
+            matchesExistingEntity(
+                existingId = existing.id,
+                existingTitle = existing.title,
+                incomingId = pollUpdate.id,
+                incomingTitle = pollUpdate.title,
+                allowBlindNullMatch = poll.value != null,
+            )
+        }
+        val mergedPoll = matchedExisting?.let { existing ->
+            Poll(
+                id = pollUpdate.id ?: existing.id,
+                title = pollUpdate.title ?: existing.title,
+                status = pollUpdate.status ?: existing.status,
+                choices = pollUpdate.choices ?: existing.choices,
+                totalVotes = pollUpdate.totalVotes ?: existing.totalVotes,
+                remainingMilliseconds = pollUpdate.remainingMilliseconds ?: existing.remainingMilliseconds,
+                durationMilliseconds = pollUpdate.durationMilliseconds ?: existing.durationMilliseconds,
+                resultDisplayMilliseconds = pollUpdate.resultDisplayMilliseconds ?: existing.resultDisplayMilliseconds,
+                hasVoted = pollUpdate.hasVoted ?: existing.hasVoted,
+                votedChoiceId = pollUpdate.votedChoiceId ?: existing.votedChoiceId,
+            )
+        } ?: pollUpdate
+
+        val scope = activeBannerChannelScope
+        if (bannerDismissalStore.isPollDismissed(mergedPoll, scope)) {
+            mergedPoll.id?.let { usedPollId = it }
+            val currentLatestPoll = latestPoll.value
+            val updatedActiveLatest = currentLatestPoll?.isActive() == true &&
+                matchesExistingEntity(currentLatestPoll.id, currentLatestPoll.title, mergedPoll.id, mergedPoll.title)
+            if (updatedActiveLatest) {
+                latestPoll.value = mergedPoll
+                if (mergedPoll.isActive() && (pollUpdate.remainingMilliseconds != null || pollTimer?.isActive != true)) {
+                    restartPollCountdown(mergedPoll)
+                }
+            }
+            hideDismissedPollBannerOnly()
+            return
+        }
+        bannerDismissalStore.clearSupersededPollTitle(mergedPoll, scope)
+        lastPollSnapshot = mergedPoll
+        latestPoll.value = mergedPoll
+        val isNewPoll = if (mergedPoll.id != null) {
+            mergedPoll.id != usedPollId
+        } else {
+            matchedExisting == null
+        }
+        val shouldResetTimer = pollUpdate.remainingMilliseconds != null || isNewPoll
+        if (isNewPoll) {
             usedPollId = mergedPoll.id
             pollTotalSeconds = 0
             pollClosed = false
             pollTimeoutJob?.cancel()
-        } else if (mergedPoll.isEnded()) {
-            pollClosed = false
         }
-        poll.value = mergedPoll
         if (mergedPoll.isActive()) {
             if (shouldResetTimer) restartPollCountdown(mergedPoll)
         } else {
@@ -3681,6 +3966,16 @@ class ChatViewModel @Inject constructor(
             if (!mergedPoll.isEnded()) {
                 pollProgress.value = null
             }
+        }
+        if (pollClosed) {
+            poll.value = null
+            return
+        }
+        poll.value = mergedPoll
+        if (mergedPoll.isEnded()) {
+            startPollTimeout(
+                delayMs = mergedPoll.resultDisplayMilliseconds?.toLong() ?: 20_000L
+            )
         }
     }
 
@@ -3702,7 +3997,7 @@ class ChatViewModel @Inject constructor(
             )
             return
         }
-        val existing = poll.value ?: return
+        val existing = poll.value ?: latestPoll.value ?: return
         val updatedChoices = existing.choices?.map { choice ->
             if (choice.id == choiceId) {
                 Poll.PollChoice(
@@ -3777,13 +4072,25 @@ class ChatViewModel @Inject constructor(
         )
     }
 
+    private fun finishPollCountdown(sourcePoll: Poll) {
+        val completedPoll = sourcePoll.copyCompleted()
+        lastPollSnapshot = completedPoll
+        latestPoll.value = completedPoll
+        if (!pollClosed && !bannerDismissalStore.isPollDismissed(completedPoll, activeBannerChannelScope)) {
+            poll.value = completedPoll
+            startPollTimeout(
+                delayMs = completedPoll.resultDisplayMilliseconds?.toLong() ?: 20_000L
+            )
+        }
+    }
+
     private fun restartPollCountdown(pollUpdate: Poll) {
         val secondsLeft = (pollUpdate.remainingMilliseconds ?: 0) / 1000
         pollTimer?.cancel()
         if (secondsLeft <= 0) {
             pollSecondsLeft.value = null
             pollProgress.value = null
-            poll.value = pollUpdate.copyCompleted()
+            finishPollCountdown(pollUpdate)
             return
         }
         val declaredTotal = (pollUpdate.durationMilliseconds ?: 0) / 1000
@@ -3796,12 +4103,8 @@ class ChatViewModel @Inject constructor(
                 val seconds = pollSecondsLeft.value ?: break
                 if (seconds <= 1) {
                     pollSecondsLeft.value = null
-                    pollProgress.value = 0f
-                    val currentPoll = poll.value
-                    if (currentPoll != null) {
-                        val completedPoll = currentPoll.copyCompleted()
-                        poll.value = completedPoll
-                    }
+                    pollProgress.value = if (pollClosed) null else 0f
+                    finishPollCountdown(poll.value ?: latestPoll.value ?: pollUpdate)
                     break
                 } else {
                     val next = seconds - 1
@@ -4136,38 +4439,68 @@ class ChatViewModel @Inject constructor(
 
     fun startPollTimeout(delayMs: Long = 20_000L) {
         if (pollTimeoutJob?.isActive == true) return
+        val targetPoll = poll.value ?: lastPollSnapshot
         val totalMs = delayMs.coerceAtLeast(1_000L)
         pollProgress.value = 1f
         pollTimeoutJob = viewModelScope.launch {
-            val startedAt = System.currentTimeMillis()
+            val startedAt = SystemClock.elapsedRealtime()
             while (isActive) {
-                val elapsed = System.currentTimeMillis() - startedAt
+                val elapsed = SystemClock.elapsedRealtime() - startedAt
                 val remaining = (totalMs - elapsed).coerceAtLeast(0L)
                 pollProgress.value = (remaining.toFloat() / totalMs).coerceIn(0f, 1f)
                 if (remaining <= 0L) break
                 delay(250L.coerceAtMost(remaining))
             }
-            pollProgress.value = null
-            poll.value = null
+            if (!isActive) return@launch
+            val currentPoll = poll.value ?: lastPollSnapshot
+            val stillSamePoll = targetPoll == null || currentPoll == null ||
+                matchesExistingEntity(targetPoll.id, targetPoll.title, currentPoll.id, currentPoll.title)
+            if (stillSamePoll) {
+                bannerDismissalStore.markPollDismissed(targetPoll ?: currentPoll, activeBannerChannelScope)
+                pollProgress.value = null
+                pollClosed = true
+                poll.value = null
+            }
         }
     }
 
-    fun startPredictionTimeout() {
-        if (predictionTimeoutJob?.isActive == true) return
+    fun startPredictionTimeout(targetPrediction: Prediction? = currentPrediction ?: prediction.value) {
+        val activeTarget = targetPrediction ?: currentPrediction ?: prediction.value
+        val phase = when {
+            activeTarget?.isResolved() == true || activeTarget?.isCanceled() == true -> PREDICTION_TIMEOUT_PHASE_TERMINAL
+            activeTarget?.isLocked() == true -> PREDICTION_TIMEOUT_PHASE_LOCKED
+            else -> PREDICTION_TIMEOUT_PHASE_TERMINAL
+        }
+        if (predictionTimeoutJob?.isActive == true && predictionTimeoutPhase == phase) return
+        predictionTimeoutJob?.cancel()
+        predictionTimeoutPhase = phase
         val totalMs = 20_000L
         predictionProgress.value = 1f
         predictionTimeoutJob = viewModelScope.launch {
-            val startedAt = System.currentTimeMillis()
+            val startedAt = SystemClock.elapsedRealtime()
             while (isActive) {
-                val elapsed = System.currentTimeMillis() - startedAt
+                val elapsed = SystemClock.elapsedRealtime() - startedAt
                 val remaining = (totalMs - elapsed).coerceAtLeast(0L)
                 predictionProgress.value = (remaining.toFloat() / totalMs).coerceIn(0f, 1f)
                 if (remaining <= 0L) break
                 delay(250L.coerceAtMost(remaining))
             }
-            predictionProgress.value = null
-            predictionClosed = true
-            hidePrediction.value = true
+            if (!isActive) return@launch
+            val current = currentPrediction ?: prediction.value
+            val stillSamePrediction = activeTarget == null || current == null ||
+                matchesExistingEntity(activeTarget.id, activeTarget.title, current.id, current.title)
+            if (stillSamePrediction) {
+                val level = if (phase == PREDICTION_TIMEOUT_PHASE_LOCKED) {
+                    ChatBannerDismissalStore.LEVEL_LOCKED
+                } else {
+                    ChatBannerDismissalStore.LEVEL_TERMINAL
+                }
+                bannerDismissalStore.markPredictionHidden(activeTarget ?: current, level, activeBannerChannelScope)
+                predictionProgress.value = null
+                predictionTimeoutPhase = null
+                predictionClosed = true
+                prediction.value = null
+            }
         }
     }
 
@@ -4540,8 +4873,11 @@ class ChatViewModel @Inject constructor(
         logKickReplayChat(stage = "startLiveRewindChat", sessionKey = null) {
             "channelId=$channelId channelLogin=$channelLogin targetPos=$targetPositionMs startTime=$replayStartTimeMs"
         }
+        cancelChannelPointStateRefresh()
         stopReplayChat()
         stopLiveChat()
+        clearPollState(resetUsedId = true)
+        clearPredictionState(resetUsedId = true)
         kickReplayFallbackEnabled = true
         kickReplayIsPlaying = isPlaybackPlaying
         kickReplayFallbackChannelId = channelId
@@ -4584,6 +4920,7 @@ class ChatViewModel @Inject constructor(
         this.streamId = streamId
         currentChatChannelName = channelName
         currentChatChannelLogin = channelLogin
+        activeBannerChannelScope = channelLogin?.trim()?.lowercase(Locale.ROOT)
         viewModelScope.launch {
             clearChatMessages()
             if (!channelLogin.isNullOrBlank()) {
@@ -4746,6 +5083,10 @@ class ChatViewModel @Inject constructor(
 
     companion object {
         private const val LIVE_STALE_RESUME_THRESHOLD_MS = 60_000L
+        private const val LOCKED_PREDICTION_BANNER_MAX_AGE_MS = 5 * 60 * 1000L
+        private const val PREVIOUS_STREAM_PREDICTION_SKEW_MS = 60_000L
+        private const val PREDICTION_TIMEOUT_PHASE_LOCKED = "locked"
+        private const val PREDICTION_TIMEOUT_PHASE_TERMINAL = "terminal"
         private val KICK_INLINE_EMOTE_REGEX = Regex("\\[emote:(\\d+):([^\\]]+)]")
         private var savedEmoteSets: List<String>? = null
         private var savedUserEmotes: List<ChatEmote>? = null

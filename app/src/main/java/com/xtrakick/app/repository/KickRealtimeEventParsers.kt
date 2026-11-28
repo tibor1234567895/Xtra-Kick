@@ -158,19 +158,19 @@ internal class KickRealtimeEventParsers(private val json: Json) {
 
     fun parseKickRealtimePollUpdate(eventName: String?, messageJson: String): Poll? {
         val normalizedEvent = eventName?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        if (normalizedEvent == "app\\events\\polldeleteevent") {
+        if (normalizedEvent == "polldeleteevent" || normalizedEvent == "app\\events\\polldeleteevent") {
             val root = runCatching { json.parseToJsonElement(messageJson).jsonObject }.getOrNull()
             val pollObject = root?.objOrNull("poll") ?: root
             return Poll(
-                id = pollObject?.firstPrimitiveOrNull("poll_id", "id", "title"),
-                title = pollObject?.primitiveOrNull("title"),
+                id = pollObject?.firstNonBlankPrimitiveOrNull("poll_id", "id"),
+                title = pollObject?.firstNonBlankPrimitiveOrNull("title"),
                 status = "DELETED",
                 choices = null,
                 totalVotes = null,
                 remainingMilliseconds = 0,
             )
         }
-        if (normalizedEvent != "app\\events\\pollupdateevent") {
+        if (normalizedEvent != "pollupdateevent" && normalizedEvent != "app\\events\\pollupdateevent") {
             return null
         }
         val root = runCatching { json.parseToJsonElement(messageJson).jsonObject }.getOrNull() ?: return null
@@ -202,6 +202,21 @@ internal class KickRealtimeEventParsers(private val json: Json) {
             lower == "livestream.viewer_count.updated"
         if (!isLivestreamEvent) return null
         return extractViewerCountFromRealtimeJson(messageJson)
+    }
+
+    fun isLivestreamOfflineEvent(eventName: String?, messageJson: String): Boolean {
+        val normalized = eventName?.trim()?.lowercase(Locale.ROOT) ?: return false
+        if (normalized == "stopstreambroadcast" || normalized == "app\\events\\stopstreambroadcast") {
+            return true
+        }
+        if (normalized == "livestream.status.updated" || normalized == "app\\events\\livestreamstatusupdated") {
+            val root = runCatching { json.parseToJsonElement(messageJson).jsonObject }.getOrNull() ?: return false
+            val payload = root.objOrNull("livestream") ?: root.objOrNull("data") ?: root
+            val rawIsLive = payload.firstNonBlankPrimitiveOrNull("is_live", "isLive")
+                ?: root.firstNonBlankPrimitiveOrNull("is_live", "isLive")
+            return rawIsLive?.lowercase(Locale.ROOT)?.toBooleanStrictOrNull() == false
+        }
+        return false
     }
 
     fun shouldRefreshRoomStateFromRealtimeEvent(eventName: String?, messageJson: String): Boolean {
@@ -274,15 +289,18 @@ internal class KickRealtimeEventParsers(private val json: Json) {
         }
         val totalVotes = choices.sumOf { it.totalVotes ?: 0 }
         val remainingSeconds = pollObject.firstLongOrNull("remaining", "remaining_seconds")
+        val rawStatus = pollObject.primitiveOrNull("status")
         val status = when {
-            !pollObject.primitiveOrNull("status").isNullOrBlank() -> pollObject.primitiveOrNull("status")
-            remainingSeconds == null -> "ACTIVE"
-            remainingSeconds <= 0L -> "COMPLETED"
+            rawStatus.equals("DELETED", ignoreCase = true) ||
+                rawStatus.equals("COMPLETED", ignoreCase = true) ||
+                rawStatus.equals("TERMINATED", ignoreCase = true) -> rawStatus
+            remainingSeconds != null && remainingSeconds <= 0L -> "COMPLETED"
+            !rawStatus.isNullOrBlank() -> rawStatus
             else -> "ACTIVE"
         }
         return Poll(
-            id = pollObject.firstPrimitiveOrNull("poll_id", "id", "title"),
-            title = pollObject.primitiveOrNull("title"),
+            id = pollObject.firstNonBlankPrimitiveOrNull("poll_id", "id"),
+            title = pollObject.firstNonBlankPrimitiveOrNull("title"),
             status = status,
             choices = choices,
             totalVotes = totalVotes,
@@ -321,9 +339,9 @@ internal class KickRealtimeEventParsers(private val json: Json) {
         val winningOutcomeId = predictionObject.firstPrimitiveOrNull("winning_outcome_id", "winningOutcomeId")
             ?: outcomes.firstOrNull { it.isWinner == true }?.id
         return Prediction(
-            id = predictionObject.primitiveOrNull("id"),
-            createdAt = predictionObject.primitiveOrNull("created_at")?.let(KickApiHelper::parseIso8601DateUTC),
-            endedAt = predictionObject.firstPrimitiveOrNull("ended_at", "resolved_at", "closed_at", "updated_at")
+            id = predictionObject.firstNonBlankPrimitiveOrNull("id", "prediction_id"),
+            createdAt = predictionObject.firstNonBlankPrimitiveOrNull("created_at")?.let(KickApiHelper::parseIso8601DateUTC),
+            endedAt = predictionObject.firstNonBlankPrimitiveOrNull("ended_at", "resolved_at", "closed_at", "locked_at", "updated_at")
                 ?.let(KickApiHelper::parseIso8601DateUTC),
             outcomes = outcomes,
             predictionWindowSeconds = predictionObject.firstLongOrNull("prediction_window_seconds", "duration")?.toInt(),

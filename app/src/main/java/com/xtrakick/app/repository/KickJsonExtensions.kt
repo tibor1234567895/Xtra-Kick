@@ -25,6 +25,13 @@ internal fun JsonObject.firstPrimitiveOrNull(vararg keys: String): String? {
     return null
 }
 
+internal fun JsonObject.firstNonBlankPrimitiveOrNull(vararg keys: String): String? {
+    keys.forEach { key ->
+        primitiveOrNull(key)?.takeIf { it.isNotBlank() }?.let { return it }
+    }
+    return null
+}
+
 internal fun JsonObject.firstLongOrNull(vararg keys: String): Long? {
     keys.forEach { key ->
         (this[key] as? JsonPrimitive)?.let { primitive ->

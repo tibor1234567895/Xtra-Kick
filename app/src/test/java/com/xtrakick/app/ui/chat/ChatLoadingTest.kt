@@ -28,8 +28,11 @@ import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import com.xtrakick.app.ui.player.PlayerViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
@@ -42,6 +45,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -54,6 +58,11 @@ import org.robolectric.annotation.Config
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.time.Duration
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 
 @Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
@@ -109,6 +118,8 @@ class ChatLoadingTest {
     private var historyMode = "empty"
     private var channelCategory = ""
     private var livestreamStatus = 200
+    private var testChannelMode = "live"
+    private var testLivestreamCreatedAt: String? = null
     private var pollJson = "{}"
     private var predictionJson = "{}"
     private val message = """{"id":"m1","content":"hello","created_at":"2026-11-02T10:00:00Z","sender":{"id":43,"username":"tester"}}"""
@@ -120,10 +131,20 @@ class ChatLoadingTest {
         val body = when {
             path.endsWith("/polls") -> pollJson
             path.endsWith("/predictions/latest") -> predictionJson
-            path == "/api/v2/channels/test" -> """
-                {"id":42,"user_id":43,"slug":"test","livestream":{
-                "id":17,"session_title":"Live title","viewer_count":50$channelCategory}}
-            """
+            path == "/api/v2/channels/test" -> when (testChannelMode) {
+                "offline" -> """{"id":42,"user_id":43,"slug":"test","livestream":null}"""
+                "error" -> {
+                    status = 500
+                    "{}"
+                }
+                else -> {
+                    val createdAtJson = testLivestreamCreatedAt?.let { ""","created_at":"$it"""" }.orEmpty()
+                    """
+                        {"id":42,"user_id":43,"slug":"test","livestream":{
+                        "id":17,"session_title":"Live title","viewer_count":50$createdAtJson$channelCategory}}
+                    """
+                }
+            }
             path == "/api/v2/channels/test/livestream" -> {
                 status = livestreamStatus
                 """{"data":{"id":17,"categories":[{
@@ -157,6 +178,7 @@ class ChatLoadingTest {
         store.clear()
         shadowOf(Looper.getMainLooper()).idle()
         database.close()
+        ChatBannerDismissalStore(context).clear()
         context.tokenPrefs().edit().clear().commit()
         context.prefs().edit().remove(AppConstants.CHAT_POLLS_SHOW).remove(AppConstants.CHAT_PREDICTIONS_SHOW).commit()
         executor.shutdownNow()
@@ -269,6 +291,529 @@ class ChatLoadingTest {
 
         applyPoll(Poll("poll1", "Question", "ACTIVE", emptyList(), 1, 30_000))
         assertEquals(30, viewModel.pollSecondsLeft.value)
+    }
+
+    @Test fun dismissedPredictionStaysClosedAcrossRefreshAndReopenedViewModel() = runBlocking {
+        login()
+        predictionJson = """{"prediction":{"id":"p_locked","status":"LOCKED","title":"Win match","outcomes":[]}}"""
+
+        refreshPrediction()
+        assertEquals("p_locked", viewModel.prediction.value?.id)
+
+        viewModel.dismissPrediction()
+        assertTrue(viewModel.predictionClosed)
+        assertNull(viewModel.prediction.value)
+
+        // Simulate minimize/resume refresh on the same stream.
+        viewModel.latestPrediction.value = null
+        refreshPrediction()
+        assertTrue(viewModel.predictionClosed)
+        assertNull(viewModel.prediction.value)
+        assertEquals("p_locked", viewModel.latestPrediction.value?.id)
+
+        // Even if the prediction later resolves, manual dismissal keeps the banner closed.
+        applyPrediction(Prediction("p_locked", null, null, emptyList(), null, "RESOLVED", "Win match", null))
+        assertTrue(viewModel.predictionClosed)
+        assertNull(viewModel.prediction.value)
+
+        // Simulate reopening the stream (fresh ChatViewModel).
+        val reopened = ChatViewModel(
+            context, kick, MutedChatUsersRepository(database.mutedChatUsers()),
+            KickAccountMutedUsersStore(kick), player, shown, null, json
+        )
+        try {
+            withTimeout(5_000) {
+                reopened.refreshKickChannelPointState("OkHttp", "42", "test")
+                while (reopened.latestPrediction.value == null) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(5)
+                }
+            }
+            assertNull(reopened.prediction.value)
+            assertTrue(reopened.predictionClosed)
+        } finally {
+            ViewModelStore().apply { put("reopened", reopened) }.clear()
+        }
+    }
+
+    @Test fun dismissedPollStaysClosedAcrossRefreshAndReopenedViewModel() = runBlocking {
+        login()
+        pollJson = """{"poll":{"id":"poll_keep_closed","title":"Poll","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
+        predictionJson = """{"prediction":{"id":"p_marker0","status":"RESOLVED","title":"Done","outcomes":[]}}"""
+
+        refreshPrediction()
+        assertEquals("poll_keep_closed", viewModel.poll.value?.id)
+
+        viewModel.dismissPoll()
+        assertTrue(viewModel.pollClosed)
+        assertNull(viewModel.poll.value)
+
+        // Same poll ending or refreshing must not reopen after dismissal.
+        applyPoll(Poll("poll_keep_closed", "Poll", "COMPLETED", emptyList(), 2, 0))
+        assertTrue(viewModel.pollClosed)
+        assertNull(viewModel.poll.value)
+
+        val reopened = ChatViewModel(
+            context, kick, MutedChatUsersRepository(database.mutedChatUsers()),
+            KickAccountMutedUsersStore(kick), player, shown, null, json
+        )
+        try {
+            requests.clear()
+            predictionJson = """{"prediction":{"id":"p_marker","status":"RESOLVED","title":"Done","outcomes":[]}}"""
+            withTimeout(5_000) {
+                reopened.refreshKickChannelPointState("OkHttp", "42", "test")
+                while (reopened.latestPrediction.value == null) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(5)
+                }
+            }
+            assertTrue(requests.any { it.url.encodedPath.endsWith("/polls") })
+            assertNull(reopened.poll.value)
+            assertTrue(reopened.pollClosed)
+        } finally {
+            ViewModelStore().apply { put("reopened", reopened) }.clear()
+        }
+    }
+
+    @Test fun endedPollAutoTimeoutStaysHiddenAcrossReopenedViewModel() = runBlocking {
+        login()
+        pollJson = """{"poll":{"id":"poll_auto_hide","title":"Poll","remaining":1,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
+        predictionJson = """{"prediction":{"id":"p_marker1","status":"RESOLVED","title":"Done","outcomes":[]}}"""
+
+        refreshPrediction()
+        assertEquals("poll_auto_hide", viewModel.poll.value?.id)
+
+        // 1s active countdown + 20s result display timeout.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(22))
+        assertTrue(viewModel.pollClosed)
+        assertNull(viewModel.poll.value)
+
+        // Even if server briefly returns the same poll again, reopened ViewModel stays closed.
+        val reopened = ChatViewModel(
+            context, kick, MutedChatUsersRepository(database.mutedChatUsers()),
+            KickAccountMutedUsersStore(kick), player, shown, null, json
+        )
+        try {
+            predictionJson = """{"prediction":{"id":"p_marker2","status":"RESOLVED","title":"Done","outcomes":[]}}"""
+            withTimeout(5_000) {
+                reopened.refreshKickChannelPointState("OkHttp", "42", "test")
+                while (reopened.latestPrediction.value == null) {
+                    shadowOf(Looper.getMainLooper()).idle()
+                    delay(5)
+                }
+            }
+            assertNull(reopened.poll.value)
+            assertTrue(reopened.pollClosed)
+        } finally {
+            ViewModelStore().apply { put("reopened", reopened) }.clear()
+        }
+    }
+
+    @Test fun lockedPredictionTimeoutStaysHiddenAcrossRefreshButAllowsLiveResolution() = runBlocking {
+        login()
+        predictionJson = """{"prediction":{"id":"p_timeout","status":"LOCKED","title":"Locked pred","outcomes":[]}}"""
+
+        refreshPrediction()
+        assertEquals("LOCKED", viewModel.prediction.value?.status)
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertTrue(viewModel.predictionClosed)
+        assertNull(viewModel.prediction.value)
+
+        // Refreshing the same LOCKED prediction must keep it hidden.
+        viewModel.latestPrediction.value = null
+        refreshPrediction()
+        assertTrue(viewModel.predictionClosed)
+        assertNull(viewModel.prediction.value)
+
+        // If the prediction later resolves live without user dismissal, show the result once.
+        applyPrediction(Prediction("p_timeout", null, null, emptyList(), null, "RESOLVED", "Locked pred", null))
+        assertFalse(viewModel.predictionClosed)
+        assertEquals("RESOLVED", viewModel.prediction.value?.status)
+
+        // Once the terminal result times out, it stays hidden too.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(21))
+        assertTrue(viewModel.predictionClosed)
+        assertNull(viewModel.prediction.value)
+        applyPrediction(Prediction("p_timeout", null, null, emptyList(), null, "RESOLVED", "Locked pred", null))
+        assertTrue(viewModel.predictionClosed)
+        assertNull(viewModel.prediction.value)
+    }
+
+    @Test fun offlineChannelDoesNotOpenLivePollOrLockedPredictionBanner() = runBlocking {
+        login()
+        pollJson = """{"poll":{"id":"poll_offline","title":"Poll","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
+        predictionJson = """{"prediction":{"id":"p_offline","status":"LOCKED","title":"Stale locked","outcomes":[]}}"""
+
+        withTimeout(5_000) {
+            viewModel.refreshKickChannelPointState("OkHttp", "42", "quiet")
+            while (viewModel.latestPrediction.value == null) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(5)
+            }
+        }
+
+        assertNull(viewModel.poll.value)
+        assertNull(viewModel.prediction.value)
+        assertEquals("p_offline", viewModel.latestPrediction.value?.id)
+    }
+
+    @Test fun staleLockedPredictionDoesNotAutoOpenBannerOnStreamOpen() = runBlocking {
+        login()
+        val oldTime = Instant.now().minus(Duration.ofHours(2)).toString()
+        predictionJson = """{"prediction":{"id":"p_old","status":"LOCKED","title":"Old locked","created_at":"$oldTime","updated_at":"$oldTime","outcomes":[]}}"""
+
+        refreshPrediction()
+
+        assertEquals("p_old", viewModel.latestPrediction.value?.id)
+        assertNull(viewModel.prediction.value)
+    }
+
+    @Test fun previousStreamPredictionDoesNotOpenBannerWhileCurrentStreamPredictionOpens() = runBlocking {
+        login()
+        val streamStart = Instant.now().minusSeconds(60)
+        testLivestreamCreatedAt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+            .withZone(ZoneOffset.UTC)
+            .format(streamStart)
+        val beforeStream = streamStart.minusSeconds(120).toString()
+        predictionJson = """{"prediction":{"id":"p_prev","status":"OPEN","title":"Prev stream","created_at":"$beforeStream","outcomes":[]}}"""
+
+        refreshPrediction()
+        assertEquals("p_prev", viewModel.latestPrediction.value?.id)
+        assertNull(viewModel.prediction.value)
+
+        viewModel.latestPrediction.value = null
+        val afterStreamOffset = DateTimeFormatter.ISO_OFFSET_DATE_TIME
+            .withZone(ZoneOffset.UTC)
+            .format(streamStart.plusSeconds(30))
+        predictionJson = """{"prediction":{"id":"p_curr","status":"OPEN","title":"Curr stream","created_at":"$afterStreamOffset","outcomes":[]}}"""
+
+        refreshPrediction()
+        assertEquals("p_curr", viewModel.prediction.value?.id)
+    }
+
+    @Test fun staleCacheOfflineChannelAndVerifyChannelLiveCheck() = runBlocking {
+        login()
+        val nowIso = Instant.now().toString()
+        pollJson = """{"poll":{"id":"p_live","title":"Live poll","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
+        predictionJson = """{"prediction":{"id":"pred_live","status":"LOCKED","title":"Live locked","created_at":"$nowIso","updated_at":"$nowIso","outcomes":[]}}"""
+
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test", verifyChannelLive = true)
+        awaitMainUntil { viewModel.poll.value?.id == "p_live" && viewModel.prediction.value?.id == "pred_live" }
+
+        testChannelMode = "offline"
+        val offlinePollReqsBefore = requests.count { it.url.encodedPath == "/api/v2/channels/test" }
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test", forceRefresh = false, verifyChannelLive = true)
+        awaitMainUntil {
+            requests.count { it.url.encodedPath == "/api/v2/channels/test" } > offlinePollReqsBefore &&
+                viewModel.poll.value == null &&
+                viewModel.prediction.value == null
+        }
+
+        val dismissalStore = ChatBannerDismissalStore(context)
+        assertFalse(dismissalStore.isPollDismissed(Poll("p_live", "Live poll", "ACTIVE", emptyList(), 0, 0), "test"))
+        assertFalse(
+            dismissalStore.isPredictionHidden(
+                Prediction("pred_live", null, null, emptyList(), null, "LOCKED", "Live locked", null),
+                "test",
+            )
+        )
+
+        testChannelMode = "live"
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test", verifyChannelLive = true)
+        awaitMainUntil { viewModel.poll.value?.id == "p_live" && viewModel.prediction.value?.id == "pred_live" }
+
+        testChannelMode = "error"
+        viewModel.streamId = "17"
+        val errorReqsBefore = requests.count { it.url.encodedPath == "/api/v2/channels/test" }
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test", verifyChannelLive = true)
+        awaitMainUntil {
+            requests.count { it.url.encodedPath == "/api/v2/channels/test" } > errorReqsBefore &&
+                viewModel.poll.value == null &&
+                viewModel.prediction.value == null
+        }
+    }
+
+    @Test fun emptyPollDeleteEventAndIdlessPollUpdateRespectDismissal() = runBlocking {
+        login()
+        pollJson = """{"poll":{"id":"123","title":"Vote","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test")
+        awaitMainUntil { viewModel.poll.value?.id == "123" }
+
+        val listener = createKickListener()
+        dispatchKickChatEvent(listener, "PollDeleteEvent", "{}")
+        assertNull(viewModel.poll.value)
+        assertNull(viewModel.latestPoll.value)
+        assertTrue(viewModel.pollClosed)
+
+        dispatchKickChatEvent(
+            listener,
+            "PollUpdateEvent",
+            """{"title":"Vote","options":[{"id":1,"label":"Yes","votes":3}],"remaining":45}""",
+        )
+        assertNull(viewModel.poll.value)
+        assertTrue(viewModel.pollClosed)
+
+        dispatchKickChatEvent(
+            listener,
+            "PollUpdateEvent",
+            """{"title":"New Question","options":[{"id":1,"label":"A","votes":1}],"remaining":45}""",
+        )
+        assertEquals("New Question", viewModel.poll.value?.title)
+        assertFalse(viewModel.pollClosed)
+    }
+
+    @Test fun activePollRemainsInLatestPollAfterDismissalAndClearsOnNullPollsResponse() = runBlocking {
+        login()
+        pollJson = """{"poll":{"id":"poll_keep","title":"Keep in sheet","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test")
+        awaitMainUntil { viewModel.poll.value?.id == "poll_keep" }
+
+        viewModel.dismissPoll()
+        assertNull(viewModel.poll.value)
+        assertTrue(viewModel.pollClosed)
+        assertEquals("poll_keep", viewModel.latestPoll.value?.id)
+        assertTrue(viewModel.latestPoll.value?.isActive() == true)
+
+        pollJson = "{}"
+        val pollReqsBefore = requests.count { it.url.encodedPath.endsWith("/polls") }
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test")
+        awaitMainUntil {
+            requests.count { it.url.encodedPath.endsWith("/polls") } > pollReqsBefore &&
+                viewModel.latestPoll.value == null
+        }
+    }
+
+    @Test fun startLiveRewindChatClearsLiveBannersWithoutPersistingDismissal() = runBlocking {
+        applyPoll(Poll("p_rew", "Rewind poll", "ACTIVE", listOf(Poll.PollChoice(1, "Yes", 1)), 1, 60_000))
+        applyPrediction(Prediction("pred_rew", null, null, emptyList(), null, "OPEN", "Rewind pred", null))
+        assertNotNull(viewModel.poll.value)
+        assertNotNull(viewModel.prediction.value)
+
+        viewModel.startLiveRewindChat("42", "test", "Test", System.currentTimeMillis() - 60_000L, 10_000L, { 10_000L })
+
+        assertNull(viewModel.poll.value)
+        assertNull(viewModel.prediction.value)
+        assertNull(viewModel.latestPoll.value)
+        assertNull(viewModel.latestPrediction.value)
+
+        val dismissalStore = ChatBannerDismissalStore(context)
+        assertFalse(dismissalStore.isPollDismissed(Poll("p_rew", "Rewind poll", "ACTIVE", emptyList(), 0, 0), "test"))
+        assertFalse(
+            dismissalStore.isPredictionHidden(
+                Prediction("pred_rew", null, null, emptyList(), null, "OPEN", "Rewind pred", null),
+                "test",
+            )
+        )
+    }
+
+    @Test fun onChatEventPredictionAndStopStreamUseSessionGenerationAndMainDispatch() = runBlocking {
+        val liveListener = createKickListener()
+        dispatchKickChatEvent(
+            liveListener,
+            "PredictionCreated",
+            """{"id":"p_ws","title":"WS pred","status":"OPEN","duration":120,"outcomes":[]}""",
+        )
+        assertEquals("p_ws", viewModel.prediction.value?.id)
+
+        viewModel.dismissPrediction()
+        dispatchKickChatEvent(
+            liveListener,
+            "App\\Events\\PredictionLocked",
+            """{"id":"p_ws","title":"WS pred","status":"LOCKED","outcomes":[]}""",
+        )
+        assertNull(viewModel.prediction.value)
+        assertTrue(viewModel.predictionClosed)
+
+        applyPoll(Poll("p_stop", "Stop poll", "ACTIVE", emptyList(), 0, 60_000))
+        applyPrediction(Prediction("p_stop2", null, null, emptyList(), null, "OPEN", "Stop pred", null))
+        dispatchKickChatEvent(liveListener, "App\\Events\\StopStreamBroadcast", "{}")
+        assertNull(viewModel.poll.value)
+        assertNull(viewModel.prediction.value)
+
+        val dismissalStore = ChatBannerDismissalStore(context)
+        assertFalse(dismissalStore.isPollDismissed(Poll("p_stop", "Stop poll", "ACTIVE", emptyList(), 0, 0), "test"))
+        assertFalse(
+            dismissalStore.isPredictionHidden(
+                Prediction("p_stop2", null, null, emptyList(), null, "OPEN", "Stop pred", null),
+                "test",
+            )
+        )
+
+        viewModel.disconnect()
+        dispatchKickChatEvent(
+            liveListener,
+            "PollUpdateEvent",
+            """{"poll_id":"p_stale","title":"Stale WS poll","options":[{"id":1,"label":"A","votes":1}],"remaining":30}""",
+        )
+        assertNull(viewModel.poll.value)
+    }
+
+    @Test fun newInstanceSetsVerifyChannelLiveFlag() {
+        val playerChatArgs = ChatFragment.newInstance("42", "test", "Test", "17", AppConstants.KICK).requireArguments()
+        val profileChatArgs = ChatFragment.newInstance("42", "test", "Test", null, AppConstants.KICK, verifyChannelLive = true)
+            .requireArguments()
+
+        assertFalse(playerChatArgs.getBoolean("verifyChannelLive", false))
+        assertTrue(profileChatArgs.getBoolean("verifyChannelLive", false))
+    }
+
+    @Test fun refreshBeforeStartLiveResumeLiveAndReturnToLiveChatPreservesChannelPointResults() = runBlocking {
+        login()
+        pollJson = """{"poll":{"id":"p_seq","title":"Seq poll","remaining":60,"options":[{"id":1,"label":"Yes","votes":2}]}}"""
+        predictionJson = """{"prediction":{"id":"pred_seq","status":"OPEN","title":"Seq pred","outcomes":[]}}"""
+
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test", verifyChannelLive = true)
+        viewModel.startLive("OkHttp", "42", "test", "Test", "17")
+        awaitMainUntil { viewModel.poll.value?.id == "p_seq" && viewModel.prediction.value?.id == "pred_seq" }
+
+        viewModel.stopLiveChat()
+        viewModel.poll.value = null
+        viewModel.prediction.value = null
+        viewModel.latestPoll.value = null
+        viewModel.latestPrediction.value = null
+        val resumeReqsBefore = requests.count { it.url.encodedPath.endsWith("/polls") }
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test", verifyChannelLive = true)
+        viewModel.resumeLive("42", "test")
+        awaitMainUntil {
+            requests.count { it.url.encodedPath.endsWith("/polls") } > resumeReqsBefore &&
+                viewModel.latestPoll.value?.id == "p_seq" &&
+                viewModel.latestPrediction.value?.id == "pred_seq"
+        }
+
+        viewModel.startLiveRewindChat("42", "test", "Test", System.currentTimeMillis() - 60_000L, 10_000L, { 10_000L })
+        val rewindReturnReqsBefore = requests.count { it.url.encodedPath.endsWith("/polls") }
+        viewModel.returnToLiveChat("OkHttp", "42", "test", "Test", "17")
+        viewModel.refreshKickChannelPointState("OkHttp", "42", "test", verifyChannelLive = true)
+        awaitMainUntil {
+            requests.count { it.url.encodedPath.endsWith("/polls") } > rewindReturnReqsBefore &&
+                viewModel.poll.value?.id == "p_seq" &&
+                viewModel.prediction.value?.id == "pred_seq"
+        }
+    }
+
+    @Test fun votingAndUpdatesOnDismissedActivePollPreserveChannelPointsTimerAndProgress() = runBlocking {
+        applyPoll(Poll("p_vote", "Vote me", "ACTIVE", listOf(Poll.PollChoice(1, "Yes", 2)), 2, 60_000))
+        viewModel.dismissPoll()
+        assertNull(viewModel.poll.value)
+        assertTrue(viewModel.pollClosed)
+        assertEquals(60, viewModel.pollSecondsLeft.value)
+        assertNotNull(viewModel.pollProgress.value)
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+        assertEquals(50, viewModel.pollSecondsLeft.value)
+
+        viewModel.applyOptimisticPollVote(1, serverPoll = null)
+        assertNull(viewModel.poll.value)
+        assertTrue(viewModel.pollClosed)
+        assertEquals(true, viewModel.latestPoll.value?.hasVoted)
+        assertEquals(3, viewModel.latestPoll.value?.totalVotes)
+        assertEquals(50, viewModel.pollSecondsLeft.value)
+        assertNotNull(viewModel.pollProgress.value)
+
+        val listener = createKickListener()
+        dispatchKickChatEvent(
+            listener,
+            "PollUpdateEvent",
+            """{"poll_id":"p_vote","title":"Vote me","options":[{"id":1,"label":"Yes","votes":5}],"remaining":40}""",
+        )
+        assertNull(viewModel.poll.value)
+        assertTrue(viewModel.pollClosed)
+        assertEquals(5, viewModel.latestPoll.value?.totalVotes)
+        assertEquals(40, viewModel.pollSecondsLeft.value)
+        assertNotNull(viewModel.pollProgress.value)
+
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(40))
+        assertNull(viewModel.poll.value)
+        assertNull(viewModel.pollSecondsLeft.value)
+        assertNull(viewModel.pollProgress.value)
+        assertTrue(viewModel.latestPoll.value?.isEnded() == true)
+    }
+
+    @Test fun minimalIdlessTitlelessPollUpdateDoesNotMatchClosedLastPollSnapshot() = runBlocking {
+        applyPoll(Poll("p_old", "Old poll", "ACTIVE", listOf(Poll.PollChoice(1, "A", 1)), 1, 60_000))
+        viewModel.dismissPoll()
+        assertNull(viewModel.poll.value)
+
+        val listener = createKickListener()
+        dispatchKickChatEvent(
+            listener,
+            "PollUpdateEvent",
+            """{"options":[{"id":1,"label":"New opt","votes":3}],"remaining":30}""",
+        )
+        assertNotNull(viewModel.poll.value)
+        assertFalse(viewModel.pollClosed)
+        assertEquals("New opt", viewModel.poll.value?.choices?.firstOrNull()?.title)
+    }
+
+    @Test fun livestreamStatusUpdatedOfflineClearsLiveBannersWithoutPersistingDismissal() = runBlocking {
+        applyPoll(Poll("p_stat", "Status poll", "ACTIVE", emptyList(), 0, 60_000))
+        applyPrediction(Prediction("pred_stat", null, null, emptyList(), null, "OPEN", "Status pred", null))
+        val listener = createKickListener()
+
+        dispatchKickChatEvent(listener, "livestream.status.updated", """{"is_live":true}""")
+        assertEquals("p_stat", viewModel.poll.value?.id)
+        assertEquals("pred_stat", viewModel.prediction.value?.id)
+
+        dispatchKickChatEvent(listener, "livestream.status.updated", """{"is_live":false}""")
+        assertNull(viewModel.poll.value)
+        assertNull(viewModel.prediction.value)
+
+        val dismissalStore = ChatBannerDismissalStore(context)
+        assertFalse(dismissalStore.isPollDismissed(Poll("p_stat", "Status poll", "ACTIVE", emptyList(), 0, 0), "test"))
+        assertFalse(
+            dismissalStore.isPredictionHidden(
+                Prediction("pred_stat", null, null, emptyList(), null, "OPEN", "Status pred", null),
+                "test",
+            )
+        )
+    }
+
+    private suspend fun awaitMainUntil(predicate: () -> Boolean) = withTimeout(5_000) {
+        while (!predicate()) {
+            shadowOf(Looper.getMainLooper()).idle()
+            delay(5)
+        }
+    }
+
+    private fun currentSessionGeneration(): Long {
+        val field = ChatViewModel::class.java.getDeclaredField("chatSessionGeneration").apply { isAccessible = true }
+        return field.getLong(viewModel)
+    }
+
+    private fun createKickListener(sessionGeneration: Long = currentSessionGeneration()): Any {
+        val listenerClass = Class.forName("com.xtrakick.app.ui.chat.ChatViewModel\$KickCentrifugoChatListener")
+        val ctor = listenerClass.declaredConstructors.single().apply { isAccessible = true }
+        return ctor.newInstance(
+            viewModel,
+            "test",
+            "42",
+            "Test",
+            false,
+            false,
+            false,
+            false,
+            true,
+            true,
+            false,
+            sessionGeneration,
+        )
+    }
+
+    private suspend fun dispatchKickChatEvent(listener: Any, eventName: String, messageJson: String) {
+        val method = listener.javaClass.getDeclaredMethod(
+            "onChatEvent",
+            String::class.java,
+            String::class.java,
+            String::class.java,
+            Continuation::class.java,
+        ).apply { isAccessible = true }
+        val job = CoroutineScope(Dispatchers.IO).launch {
+            suspendCoroutineUninterceptedOrReturn<Unit> { cont ->
+                method.invoke(listener, eventName, "test", messageJson, cont)
+            }
+        }
+        finish(job)
     }
 
     private suspend fun finish(job: Job) = withTimeout(5_000) {

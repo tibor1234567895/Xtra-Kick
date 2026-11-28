@@ -1,8 +1,10 @@
 package com.xtrakick.app.repository
 
+import com.xtrakick.app.util.KickApiHelper
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -112,6 +114,28 @@ class KickRealtimeEventParsersTest {
     }
 
     @Test
+    fun parsesZeroRemainingPollAsCompletedEvenIfStatusClaimsActive() {
+        val payload = """
+        {
+            "data": {
+                "poll": {
+                    "id": "p_done",
+                    "status": "ACTIVE",
+                    "options": [{"id": 1, "title": "A", "votes": 3}],
+                    "remaining": 0
+                }
+            }
+        }
+        """.trimIndent()
+
+        val poll = parsers.parseKickWebPollResponse(payload)
+
+        assertEquals("COMPLETED", poll?.status)
+        assertFalse(poll?.isActive() == true)
+        assertTrue(poll?.isEnded() == true)
+    }
+
+    @Test
     fun parsesChannelMoveEventWithDefaults() {
         val payload = """
         {
@@ -216,5 +240,75 @@ class KickRealtimeEventParsersTest {
         assertTrue(parsers.shouldRefreshRoomStateFromRealtimeEvent(null, "{\"slow_mode\": true}"))
         assertFalse(parsers.shouldRefreshRoomStateFromRealtimeEvent(null, "{}"))
         assertFalse(parsers.shouldRefreshRoomStateFromRealtimeEvent(null, "not json"))
+    }
+
+    @Test
+    fun handlesUnprefixedPollEventsEmptyDeleteAndPreservesNullPollId() {
+        val emptyDelete = parsers.parseKickRealtimePollUpdate("PollDeleteEvent", "{}")
+        assertEquals("DELETED", emptyDelete?.status)
+        assertNull(emptyDelete?.id)
+
+        val prefixedEmptyDelete = parsers.parseKickRealtimePollUpdate("App\\Events\\PollDeleteEvent", "{}")
+        assertEquals("DELETED", prefixedEmptyDelete?.status)
+        assertNull(prefixedEmptyDelete?.id)
+
+        val noIdUpdate = parsers.parseKickRealtimePollUpdate(
+            "PollUpdateEvent",
+            """{"title":"Who wins?","options":[{"id":1,"label":"A","votes":2}],"remaining":45}"""
+        )
+        assertNull(noIdUpdate?.id)
+        assertEquals("Who wins?", noIdUpdate?.title)
+        assertEquals("ACTIVE", noIdUpdate?.status)
+        assertEquals(45_000, noIdUpdate?.remainingMilliseconds)
+
+        val explicitPollId = parsers.parseKickWebPollResponse(
+            """{"data":{"poll":{"poll_id":"poll_77","title":"Map?","options":[{"id":1,"label":"Mirage","votes":5}],"remaining":30}}}"""
+        )
+        assertEquals("poll_77", explicitPollId?.id)
+        assertEquals("Map?", explicitPollId?.title)
+    }
+
+    @Test
+    fun parsesPredictionTimestampsAndFallbackPredictionIdWithBlankEndedAt() {
+        val payload = """
+        {
+            "prediction": {
+                "prediction_id": "pred_99",
+                "title": "выиграю матч",
+                "state": "LOCKED",
+                "created_at": "2026-11-28 08:00:00",
+                "ended_at": "",
+                "locked_at": "2026-11-28T08:05:00+00:00",
+                "outcomes": [
+                    {"id": "o1", "title": "да", "total_vote_amount": 50, "total_vote_count": 1},
+                    {"id": "o2", "title": "нет", "total_vote_amount": 950, "total_vote_count": 3}
+                ]
+            }
+        }
+        """.trimIndent()
+
+        val prediction = parsers.parseKickWebPredictionResponse(payload)
+        assertEquals("pred_99", prediction?.id)
+        assertEquals("LOCKED", prediction?.status)
+        assertEquals(KickApiHelper.parseIso8601DateUTC("2026-11-28T08:00:00Z"), prediction?.createdAt)
+        assertEquals(KickApiHelper.parseIso8601DateUTC("2026-11-28T08:05:00Z"), prediction?.endedAt)
+        assertNotNull(prediction?.createdAt)
+        assertNotNull(prediction?.endedAt)
+        assertNull(KickApiHelper.parseIso8601DateUTC("   "))
+    }
+
+    @Test
+    fun detectsLivestreamOfflineEventsIncludingOfficialStatusUpdated() {
+        assertTrue(parsers.isLivestreamOfflineEvent("StopStreamBroadcast", "{}"))
+        assertTrue(parsers.isLivestreamOfflineEvent("App\\Events\\StopStreamBroadcast", "{}"))
+        assertTrue(parsers.isLivestreamOfflineEvent("livestream.status.updated", """{"is_live":false}"""))
+        assertTrue(
+            parsers.isLivestreamOfflineEvent(
+                "App\\Events\\LivestreamStatusUpdated",
+                """{"livestream":{"is_live":false}}""",
+            )
+        )
+        assertFalse(parsers.isLivestreamOfflineEvent("livestream.status.updated", """{"is_live":true}"""))
+        assertFalse(parsers.isLivestreamOfflineEvent("ChatMessageEvent", """{"is_live":false}"""))
     }
 }

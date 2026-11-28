@@ -2445,6 +2445,10 @@ class KickRepository @Inject constructor(
         return realtimeEventParsers.parseKickLivestreamViewerCount(eventName, messageJson)
     }
 
+    fun isKickLivestreamOfflineEvent(eventName: String?, messageJson: String): Boolean {
+        return realtimeEventParsers.isLivestreamOfflineEvent(eventName, messageJson)
+    }
+
     suspend fun getKickWebPoll(channelSlug: String): Poll? = withContext(Dispatchers.IO) {
         val normalizedChannelSlug = channelSlug.trim().takeIf { it.isNotBlank() }
             ?: throw IllegalArgumentException("channel slug is required")

@@ -312,31 +312,38 @@ object KickApiHelper {
         }
     }
 
+    private val DATE_SPACE_SEPARATOR_REGEX = Regex("""^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2}(?:\.\d+)?)(.*)$""")
+    private val ISO_TZ_SUFFIX_REGEX = Regex("""(?:Z|[+-]\d{2}:?\d{2})$""", RegexOption.IGNORE_CASE)
+    private val LEGACY_ISO_DATE_PATTERNS = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXX",
+        "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+    )
+
     fun parseIso8601DateUTC(date: String): Long? {
+        val trimmed = date.trim()
+        if (trimmed.isEmpty()) return null
+        val withT = DATE_SPACE_SEPARATOR_REGEX.replace(trimmed) { match ->
+            "${match.groupValues[1]}T${match.groupValues[2]}${match.groupValues[3]}"
+        }
+        val normalized = if (ISO_TZ_SUFFIX_REGEX.containsMatchIn(withT)) withT else "${withT}Z"
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
-                Instant.parse(date).toEpochMilli().takeIf { it > 0 }
-            } catch (e: DateTimeParseException) {
+                java.time.OffsetDateTime.parse(normalized).toInstant().toEpochMilli().takeIf { it > 0 }
+            } catch (_: DateTimeParseException) {
                 null
             }
         } else {
-            try {
-                val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.getDefault())
-                format.timeZone = TimeZone.getTimeZone("UTC")
-                format.parse(date)?.time?.takeIf { it > 0 }
-            } catch (e: ParseException) {
+            LEGACY_ISO_DATE_PATTERNS.firstNotNullOfOrNull { pattern ->
                 try {
-                    val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'", Locale.getDefault())
+                    val format = SimpleDateFormat(pattern, Locale.US)
                     format.timeZone = TimeZone.getTimeZone("UTC")
-                    format.parse(date)?.time?.takeIf { it > 0 }
-                } catch (e: ParseException) {
-                    try {
-                        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSSSSZZ", Locale.getDefault())
-                        format.timeZone = TimeZone.getTimeZone("UTC")
-                        format.parse(date)?.time?.takeIf { it > 0 }
-                    } catch (e: ParseException) {
-                        null
-                    }
+                    format.parse(normalized)?.time?.takeIf { it > 0 }
+                } catch (_: ParseException) {
+                    null
                 }
             }
         }

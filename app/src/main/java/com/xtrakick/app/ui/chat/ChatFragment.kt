@@ -195,6 +195,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     private var tappedMessageDialogSeed: ChatMessage? = null
     private var channelPointsDialog: android.app.Dialog? = null
     private var rebuildingChannelPointsDialog = false
+    private var skipNextResumeRewardsRefresh = false
     private var scrollToBottomQueued = false
     private var pendingScrollToBottomPosition: Int? = null
     private val chatPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -580,13 +581,18 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     }
 
     private fun refreshKickRewardState() {
-        if (!currentChatSource().equals(AppConstants.KICK, true)) {
+        val args = arguments ?: return
+        if (!currentChatSource().equals(AppConstants.KICK, true) ||
+            !args.getBoolean(KEY_IS_LIVE, false) ||
+            isLiveRewound
+        ) {
             return
         }
         viewModel.refreshKickChannelPointState(
             networkLibrary = requireContext().prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp"),
-            channelId = requireArguments().getString(KEY_CHANNEL_ID),
+            channelId = args.getString(KEY_CHANNEL_ID),
             channelLogin = currentChannelLogin(),
+            verifyChannelLive = args.getBoolean(KEY_VERIFY_CHANNEL_LIVE, false),
         )
     }
 
@@ -1223,9 +1229,12 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         fun formatBalanceValue(balance: Int?): String =
             balance?.let { NumberFormat.getInstance().format(it) } ?: "?"
 
+        fun getChannelPointsDialogPoll() =
+            viewModel.poll.value ?: viewModel.latestPoll.value?.takeIf { it.isActive() }
+
         val rewards = viewModel.channelPointRewards.value
         val initialPrediction = getChannelPointsDialogPrediction()
-        val initialPoll = viewModel.poll.value
+        val initialPoll = getChannelPointsDialogPoll()
         val hasActivityPanel = initialPrediction != null || initialPoll != null
         val screenWidth = resources.displayMetrics.widthPixels
         val screenHeight = resources.displayMetrics.heightPixels
@@ -1343,7 +1352,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             activePredictionStatusView = null
             activePredictionProgressBar = null
             activePredictionForMeta = null
-            viewModel.poll.value?.let { currentPoll ->
+            getChannelPointsDialogPoll()?.let { currentPoll ->
                 activitySlot.addView(
                     createChannelPointsPollCard(
                         poll = currentPoll,
@@ -1486,7 +1495,8 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     viewModel.prediction,
                     viewModel.latestPrediction,
                     viewModel.poll,
-                ) { pred, latest, poll -> Triple(pred, latest, poll) }.collectLatest {
+                    viewModel.latestPoll,
+                ) { _, _, _, _ -> Unit }.collectLatest {
                     if (!skippedInitial) {
                         skippedInitial = true
                         return@collectLatest
@@ -1506,7 +1516,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                 viewModel.pollSecondsLeft.collectLatest { seconds ->
                     val timerView = activePollTimerView ?: return@collectLatest
                     if (!isAdded) return@collectLatest
-                    val pollActive = viewModel.poll.value?.isActive() == true
+                    val pollActive = getChannelPointsDialogPoll()?.isActive() == true
                     if (pollActive && seconds != null && seconds > 0) {
                         timerView.isVisible = true
                         timerView.text = getString(R.string.remaining_time, DateUtils.formatElapsedTime(seconds.toLong()))
@@ -2260,59 +2270,49 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                             }
                         }
                     }
-                    viewLifecycleOwner.lifecycleScope.launch {
-                        repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            viewModel.hidePoll.collectLatest {
-                                if (it) {
-                                    pollLayout.visibility = View.GONE
-                                    pollChoices.removeAllViews()
-                                    viewModel.pollClosed = true
-                                    viewModel.hidePoll.value = false
-                                }
-                            }
+                    fun bindCountdownStatus(statusView: android.widget.TextView, seconds: Int?) {
+                        if (seconds != null && seconds > 0) {
+                            statusView.text = getString(R.string.remaining_time, DateUtils.formatElapsedTime(seconds.toLong()))
+                            statusView.visibility = View.VISIBLE
+                        } else {
+                            statusView.text = ""
+                            statusView.visibility = View.GONE
                         }
                     }
                     pollClose.setOnClickListener {
                         pollLayout.visibility = View.GONE
-                        viewModel.pollClosed = true
+                        pollChoices.removeAllViews()
+                        viewModel.dismissPoll()
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.poll.collectLatest { poll ->
-                                if (poll == null) {
+                                if (poll == null || viewModel.pollClosed) {
                                     pollLayout.visibility = View.GONE
                                     pollChoices.removeAllViews()
                                     return@collectLatest
                                 }
-                                if (!viewModel.pollClosed) {
-                                    when {
-                                        poll.isActive() -> {
-                                            pollLayout.visibility = View.VISIBLE
-                                            pollPredictionUiHelper.styleBannerCard(pollLayout, pollStatus, active = true)
-                                            pollTitle.text = poll.title?.takeIf { it.isNotBlank() } ?: getString(R.string.poll_title, "")
-                                            pollPredictionUiHelper.populatePollChoiceButtons(pollChoices, poll, clickable = true)
-                                            pollStatus.visibility = View.VISIBLE
-                                        }
-                                        poll.isEnded() -> {
-                                            pollLayout.visibility = View.VISIBLE
-                                            pollPredictionUiHelper.styleBannerCard(pollLayout, pollStatus, active = false)
-                                            pollTitle.text = poll.title?.takeIf { it.isNotBlank() } ?: getString(R.string.poll_title, "")
-                                            pollPredictionUiHelper.populatePollChoiceButtons(pollChoices, poll, clickable = false)
-                                            pollStatus.visibility = View.GONE
-                                            viewModel.pollSecondsLeft.value = null
-                                            viewModel.pollTimer?.cancel()
-                                            viewModel.startPollTimeout(
-                                                delayMs = poll.resultDisplayMilliseconds?.toLong() ?: 20_000L
-                                            )
-                                        }
-                                        else -> {
-                                            pollLayout.visibility = View.GONE
-                                            pollChoices.removeAllViews()
-                                            viewModel.pollSecondsLeft.value = null
-                                            viewModel.pollProgress.value = null
-                                            viewModel.pollTimer?.cancel()
-                                            viewModel.pollClosed = true
-                                        }
+                                when {
+                                    poll.isActive() -> {
+                                        pollLayout.visibility = View.VISIBLE
+                                        pollPredictionUiHelper.styleBannerCard(pollLayout, pollStatus, active = true)
+                                        pollTitle.text = poll.title?.takeIf { it.isNotBlank() } ?: getString(R.string.poll_title, "")
+                                        pollPredictionUiHelper.populatePollChoiceButtons(pollChoices, poll, clickable = true)
+                                        bindCountdownStatus(pollStatus, viewModel.pollSecondsLeft.value)
+                                    }
+                                    poll.isEnded() -> {
+                                        pollLayout.visibility = View.VISIBLE
+                                        pollPredictionUiHelper.styleBannerCard(pollLayout, pollStatus, active = false)
+                                        pollTitle.text = poll.title?.takeIf { it.isNotBlank() } ?: getString(R.string.poll_title, "")
+                                        pollPredictionUiHelper.populatePollChoiceButtons(pollChoices, poll, clickable = false)
+                                        pollStatus.text = ""
+                                        pollStatus.visibility = View.GONE
+                                    }
+                                    else -> {
+                                        pollLayout.visibility = View.GONE
+                                        pollChoices.removeAllViews()
+                                        pollStatus.text = ""
+                                        viewModel.clearUnsupportedPoll()
                                     }
                                 }
                             }
@@ -2320,12 +2320,12 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            viewModel.pollSecondsLeft.collectLatest {
-                                if (it != null) {
-                                    pollStatus.text = getString(R.string.remaining_time, DateUtils.formatElapsedTime(it.toLong()))
-                                    if (it <= 0) {
-                                        viewModel.pollSecondsLeft.value = null
-                                    }
+                            viewModel.pollSecondsLeft.collectLatest { seconds ->
+                                if (viewModel.poll.value?.isActive() == true) {
+                                    bindCountdownStatus(pollStatus, seconds)
+                                }
+                                if (seconds != null && seconds <= 0) {
+                                    viewModel.pollSecondsLeft.value = null
                                 }
                             }
                         }
@@ -2340,81 +2340,62 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                             }
                         }
                     }
-                    viewLifecycleOwner.lifecycleScope.launch {
-                        repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            viewModel.hidePrediction.collectLatest {
-                                if (it) {
-                                    predictionLayout.visibility = View.GONE
-                                    predictionOutcomes.removeAllViews()
-                                    viewModel.predictionClosed = true
-                                    viewModel.hidePrediction.value = false
-                                }
-                            }
-                        }
-                    }
                     predictionClose.setOnClickListener {
                         predictionLayout.visibility = View.GONE
-                        viewModel.predictionClosed = true
+                        predictionOutcomes.removeAllViews()
+                        viewModel.dismissPrediction()
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.prediction.collectLatest { prediction ->
-                                if (prediction == null) {
+                                if (prediction == null || viewModel.predictionClosed) {
                                     predictionLayout.visibility = View.GONE
                                     predictionOutcomes.removeAllViews()
                                     return@collectLatest
                                 }
-                                if (!viewModel.predictionClosed) {
-                                    when {
-                                        prediction.isActive() -> {
-                                            predictionLayout.visibility = View.VISIBLE
-                                            pollPredictionUiHelper.styleBannerCard(predictionLayout, predictionStatus, active = true)
-                                            predictionTitle.text = prediction.title?.takeIf { it.isNotBlank() }
-                                                ?: getString(R.string.channel_points_prediction_fallback_title)
-                                            pollPredictionUiHelper.populatePredictionOutcomeButtons(predictionOutcomes, prediction, clickable = true)
-                                            predictionStatus.visibility = View.VISIBLE
-                                        }
-                                        prediction.isLocked() -> {
-                                            predictionLayout.visibility = View.VISIBLE
-                                            pollPredictionUiHelper.styleBannerCard(predictionLayout, predictionStatus, active = false)
-                                            predictionTitle.text = prediction.title?.takeIf { it.isNotBlank() }
-                                                ?: getString(R.string.channel_points_prediction_fallback_title)
-                                            pollPredictionUiHelper.populatePredictionOutcomeButtons(predictionOutcomes, prediction, clickable = false)
-                                            viewModel.predictionSecondsLeft.value = null
-                                            viewModel.predictionTimer?.cancel()
-                                            viewModel.startPredictionTimeout()
-                                            predictionStatus.visibility = View.VISIBLE
-                                            predictionStatus.text = getString(R.string.prediction_locked)
-                                        }
-                                        prediction.isCanceled() || prediction.isResolved() -> {
-                                            predictionLayout.visibility = View.VISIBLE
-                                            pollPredictionUiHelper.styleBannerCard(predictionLayout, predictionStatus, active = false)
-                                            predictionTitle.text = prediction.title?.takeIf { it.isNotBlank() }
-                                                ?: getString(R.string.channel_points_prediction_fallback_title)
-                                            pollPredictionUiHelper.populatePredictionOutcomeButtons(predictionOutcomes, prediction, clickable = false)
-                                            viewModel.predictionSecondsLeft.value = null
-                                            viewModel.predictionTimer?.cancel()
-                                            viewModel.startPredictionTimeout()
-                                            if (prediction.isResolved()) {
-                                                val resultText = buildResolvedPredictionResultText(prediction)
-                                                if (resultText != null) {
-                                                    predictionStatus.visibility = View.VISIBLE
-                                                    predictionStatus.text = resultText
-                                                } else {
-                                                    predictionStatus.visibility = View.GONE
-                                                }
-                                            } else {
+                                when {
+                                    prediction.isActive() -> {
+                                        predictionLayout.visibility = View.VISIBLE
+                                        pollPredictionUiHelper.styleBannerCard(predictionLayout, predictionStatus, active = true)
+                                        predictionTitle.text = prediction.title?.takeIf { it.isNotBlank() }
+                                            ?: getString(R.string.channel_points_prediction_fallback_title)
+                                        pollPredictionUiHelper.populatePredictionOutcomeButtons(predictionOutcomes, prediction, clickable = true)
+                                        bindCountdownStatus(predictionStatus, viewModel.predictionSecondsLeft.value)
+                                    }
+                                    prediction.isLocked() -> {
+                                        predictionLayout.visibility = View.VISIBLE
+                                        pollPredictionUiHelper.styleBannerCard(predictionLayout, predictionStatus, active = false)
+                                        predictionTitle.text = prediction.title?.takeIf { it.isNotBlank() }
+                                            ?: getString(R.string.channel_points_prediction_fallback_title)
+                                        pollPredictionUiHelper.populatePredictionOutcomeButtons(predictionOutcomes, prediction, clickable = false)
+                                        predictionStatus.visibility = View.VISIBLE
+                                        predictionStatus.text = getString(R.string.prediction_locked)
+                                    }
+                                    prediction.isCanceled() || prediction.isResolved() -> {
+                                        predictionLayout.visibility = View.VISIBLE
+                                        pollPredictionUiHelper.styleBannerCard(predictionLayout, predictionStatus, active = false)
+                                        predictionTitle.text = prediction.title?.takeIf { it.isNotBlank() }
+                                            ?: getString(R.string.channel_points_prediction_fallback_title)
+                                        pollPredictionUiHelper.populatePredictionOutcomeButtons(predictionOutcomes, prediction, clickable = false)
+                                        if (prediction.isResolved()) {
+                                            val resultText = buildResolvedPredictionResultText(prediction)
+                                            if (resultText != null) {
                                                 predictionStatus.visibility = View.VISIBLE
-                                                predictionStatus.text = getString(R.string.prediction_refunded)
+                                                predictionStatus.text = resultText
+                                            } else {
+                                                predictionStatus.text = ""
+                                                predictionStatus.visibility = View.GONE
                                             }
+                                        } else {
+                                            predictionStatus.visibility = View.VISIBLE
+                                            predictionStatus.text = getString(R.string.prediction_refunded)
                                         }
-                                        else -> {
-                                            predictionLayout.visibility = View.GONE
-                                            predictionOutcomes.removeAllViews()
-                                            viewModel.predictionSecondsLeft.value = null
-                                            viewModel.predictionTimer?.cancel()
-                                            viewModel.predictionClosed = true
-                                        }
+                                    }
+                                    else -> {
+                                        predictionLayout.visibility = View.GONE
+                                        predictionOutcomes.removeAllViews()
+                                        predictionStatus.text = ""
+                                        viewModel.clearUnsupportedPrediction()
                                     }
                                 }
                             }
@@ -2422,12 +2403,12 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            viewModel.predictionSecondsLeft.collectLatest {
-                                if (it != null) {
-                                    predictionStatus.text = getString(R.string.remaining_time, DateUtils.formatElapsedTime(it.toLong()))
-                                    if (it <= 0) {
-                                        viewModel.predictionSecondsLeft.value = null
-                                    }
+                            viewModel.predictionSecondsLeft.collectLatest { seconds ->
+                                if (viewModel.prediction.value?.isActive() == true) {
+                                    bindCountdownStatus(predictionStatus, seconds)
+                                }
+                                if (seconds != null && seconds <= 0) {
+                                    viewModel.predictionSecondsLeft.value = null
                                 }
                             }
                         }
@@ -2549,6 +2530,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             val args = requireArguments()
             val channelId = args.getString(KEY_CHANNEL_ID)
             val channelLogin = args.getString(KEY_CHANNEL_LOGIN)
+            skipNextResumeRewardsRefresh = !isResumed
             refreshKickRewardState()
             if (args.getBoolean(KEY_IS_LIVE)) {
                 viewModel.startLive(requireContext().prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp"), channelId, channelLogin, args.getString(KEY_CHANNEL_NAME), args.getString(KEY_STREAM_ID))
@@ -2582,7 +2564,11 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         val args = requireArguments()
         val channelId = args.getString(KEY_CHANNEL_ID)
         val channelLogin = args.getString(KEY_CHANNEL_LOGIN)
-        refreshKickRewardState()
+        if (skipNextResumeRewardsRefresh) {
+            skipNextResumeRewardsRefresh = false
+        } else {
+            refreshKickRewardState()
+        }
         if (args.getBoolean(KEY_IS_LIVE) && !isLiveRewound) {
             viewModel.resumeLive(channelId, channelLogin)
         } else if (isLiveRewound) {
@@ -2728,6 +2714,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             channelName = channelName,
             streamId = streamId
         )
+        refreshKickRewardState()
     }
 
     fun startReplayChatLoad(seekPosition: Long? = null, forceNewSession: Boolean = false) {
@@ -3097,8 +3084,11 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             val channelId = args.getString(KEY_CHANNEL_ID)
             val channelLogin = args.getString(KEY_CHANNEL_LOGIN)
             refreshKickRewardState()
-            if (args.getBoolean(KEY_IS_LIVE)) {
+            if (args.getBoolean(KEY_IS_LIVE) && !isLiveRewound) {
                 viewModel.resumeLive(channelId, channelLogin)
+            } else if (isLiveRewound) {
+                val currentPos = (parentFragment as? PlayerFragment)?.getChatPosition() ?: 0L
+                startLiveRewind(null, currentPos)
             } else {
                 viewModel.resumeReplay(
                     channelId = channelId,
@@ -3115,6 +3105,11 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                 )
             }
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        skipNextResumeRewardsRefresh = false
     }
 
     override fun onStop() {
@@ -3262,6 +3257,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         private const val KEY_KICK_REPLAY_URL = "kickReplayUrl"
         private const val KEY_IS_CLIP_REPLAY = "isClipReplay"
         private const val KEY_SOURCE = "source"
+        private const val KEY_VERIFY_CHANNEL_LIVE = "verifyChannelLive"
         private val LIVE_CHAT_RENDER_SETTING_KEYS = setOf(
             AppConstants.CHAT_TIMESTAMPS,
             AppConstants.CHAT_TIMESTAMP_FORMAT,
@@ -3286,7 +3282,14 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             AppConstants.CHAT_ZEROWIDTH,
         )
 
-        fun newInstance(channelId: String?, channelLogin: String?, channelName: String?, streamId: String?, source: String? = null): ChatFragment {
+        fun newInstance(
+            channelId: String?,
+            channelLogin: String?,
+            channelName: String?,
+            streamId: String?,
+            source: String? = null,
+            verifyChannelLive: Boolean = false,
+        ): ChatFragment {
             return ChatFragment().apply {
                 arguments = Bundle().apply {
                     putBoolean(KEY_IS_LIVE, true)
@@ -3295,6 +3298,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     putString(KEY_CHANNEL_NAME, channelName)
                     putString(KEY_STREAM_ID, streamId)
                     putString(KEY_SOURCE, source)
+                    putBoolean(KEY_VERIFY_CHANNEL_LIVE, verifyChannelLive)
                 }
             }
         }
