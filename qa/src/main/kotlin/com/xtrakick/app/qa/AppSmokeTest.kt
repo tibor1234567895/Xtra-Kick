@@ -78,8 +78,12 @@ class AppSmokeTest {
         app.requirePreference("live_notifications").click()
 
         val denyButton = By.res(Pattern.compile("com\\.(?:android|google\\.android)\\.permissioncontroller:id/permission_deny_button"))
-        app.requireObject(denyButton).click()
-        assertTrue(app.device.wait(Until.gone(denyButton), TestApp.UI_TIMEOUT_MS))
+        app.requireObject(denyButton)
+        app.await("Notification permission dialog remained visible after denial") {
+            app.device.waitForIdle(1_000L)
+            app.device.findObject(denyButton)?.click()
+            app.device.wait(Until.gone(denyButton), 1_000L) == true
+        }
         assertFalse(app.permissionGranted(Manifest.permission.POST_NOTIFICATIONS))
         app.device.wait(Until.findObject(app.label("battery_optimization_later")), 2_000L)?.click()
         app.requirePreference("live_notifications")
