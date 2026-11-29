@@ -11,6 +11,7 @@ import android.text.Editable
 import android.view.View
 import android.widget.EditText
 import androidx.fragment.app.Fragment
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -63,6 +64,27 @@ class InputEmoteRendererTest {
         }
     }
 
+    @Test
+    fun wideEmotePreservesAspectRatioAtFullHeight() {
+        Robolectric.buildActivity(Activity::class.java).setup().visible().use { controller ->
+            val input = EditText(controller.get())
+            controller.get().setContentView(input)
+            input.setText("ome5")
+            val renderer = InputEmoteRenderer(Fragment(), input, "4") { emptyMap() }
+            val wideDrawable = AnimatedDrawable(intrinsicW = 96, intrinsicH = 32)
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                renderer,
+                "addSpan",
+                ClassParameter.from(Editable::class.java, input.editableText),
+                ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                ClassParameter.from(Int::class.javaPrimitiveType, 4),
+                ClassParameter.from(Drawable::class.java, wideDrawable),
+            )
+            assertEquals(wideDrawable.bounds.height() * 3, wideDrawable.bounds.width())
+            renderer.detach()
+        }
+    }
+
     private fun addSpan(renderer: InputEmoteRenderer, input: EditText, drawable: Drawable) {
         ReflectionHelpers.callInstanceMethod<Unit>(renderer, "addSpan",
             ClassParameter.from(Editable::class.java, input.editableText),
@@ -72,8 +94,13 @@ class InputEmoteRendererTest {
         )
     }
 
-    private class AnimatedDrawable : Drawable(), Animatable {
+    private class AnimatedDrawable(
+        private val intrinsicW: Int = -1,
+        private val intrinsicH: Int = -1,
+    ) : Drawable(), Animatable {
         private var running = false
+        override fun getIntrinsicWidth() = intrinsicW
+        override fun getIntrinsicHeight() = intrinsicH
         override fun start() { running = true }
         override fun stop() { running = false }
         override fun isRunning() = running

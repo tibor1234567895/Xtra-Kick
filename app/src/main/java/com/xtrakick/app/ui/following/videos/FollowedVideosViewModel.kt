@@ -3,6 +3,8 @@ package com.xtrakick.app.ui.following.videos
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.paging.LoadState
+import androidx.paging.LoadStates
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -22,10 +24,9 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.debounce
-import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -46,13 +47,35 @@ class FollowedVideosViewModel @Inject constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val videos = refreshGeneration.flatMapLatest { (generation, forceRefresh) ->
-        flow {
+        channelFlow {
+            val loadingStates = LoadStates(
+                refresh = LoadState.Loading,
+                prepend = LoadState.NotLoading(endOfPaginationReached = true),
+                append = LoadState.NotLoading(endOfPaginationReached = false),
+            )
             if (generation == 0) {
-                repository.cachedVideos().takeIf { it.isNotEmpty() }?.let { emit(PagingData.from(it.take(30))) }
+                repository.cachedVideos().takeIf { it.isNotEmpty() }?.let {
+                    send(PagingData.from(it.take(30), sourceLoadStates = loadingStates))
+                }
             }
-            emitAll(Pager(PagingConfig(pageSize = 30, initialLoadSize = 30, prefetchDistance = 3)) {
-                repository.pagingSource(forceRefresh, { partialFailure.value = it }, context.getString(R.string.videos_load_failed))
-            }.flow)
+            val failureMessage = context.getString(R.string.videos_load_failed)
+            val prefetch = repository.prefetchFollowedChannels(
+                forceRefresh = forceRefresh,
+                failureMessage = failureMessage,
+                onProgress = { snapshot ->
+                    send(PagingData.from(snapshot, sourceLoadStates = loadingStates))
+                },
+            )
+            if (prefetch.ran) {
+                partialFailure.value = prefetch.partialFailure
+            }
+            Pager(PagingConfig(pageSize = 30, initialLoadSize = 30, prefetchDistance = 3)) {
+                repository.pagingSource(
+                    forceRefresh = forceRefresh && !prefetch.ran,
+                    onPartialFailure = { partialFailure.value = prefetch.partialFailure || it },
+                    failureMessage = failureMessage,
+                )
+            }.flow.collect { send(it) }
         }
     }.cachedIn(viewModelScope)
 

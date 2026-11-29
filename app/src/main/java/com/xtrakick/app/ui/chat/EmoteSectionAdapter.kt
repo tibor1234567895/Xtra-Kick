@@ -2,8 +2,8 @@ package com.xtrakick.app.ui.chat
 
 import android.graphics.drawable.Animatable
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
-import android.widget.ImageView
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
@@ -16,6 +16,8 @@ class EmoteSectionAdapter(
     private val fragment: Fragment,
     private val onToggle: (EmotePickerSection) -> Unit,
     private val onEmoteClick: (Emote) -> Unit,
+    private val onEmoteLongClick: ((View, Emote) -> Unit)? = null,
+    private val onClearRecent: (() -> Unit)? = null,
     private val emoteQuality: String,
 ) : ListAdapter<EmotePickerListItem, RecyclerView.ViewHolder>(
     object : DiffUtil.ItemCallback<EmotePickerListItem>() {
@@ -89,6 +91,13 @@ class EmoteSectionAdapter(
         recyclerView.setRecycledViewPool(sharedRecycledViewPool)
     }
 
+    var pinnedEmoteNames: Set<String> = emptySet()
+        set(value) {
+            if (field == value) return
+            field = value
+            notifyDataSetChanged()
+        }
+
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): RecyclerView.ViewHolder {
         return when (viewType) {
             VIEW_TYPE_HEADER -> SectionHeaderViewHolder(
@@ -103,27 +112,27 @@ class EmoteSectionAdapter(
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val item = getItem(position)) {
             is EmotePickerListItem.SectionHeader -> (holder as SectionHeaderViewHolder).bind(item.section)
-            is EmotePickerListItem.EmoteEntry -> (holder as EmoteViewHolder).bind(item.emote)
+            is EmotePickerListItem.EmoteEntry -> (holder as EmoteViewHolder).bind(item)
         }
     }
 
     override fun onViewAttachedToWindow(holder: RecyclerView.ViewHolder) {
         super.onViewAttachedToWindow(holder)
         if (holder is EmoteViewHolder && holder.itemView.isShown) {
-            ((holder.itemView as? ImageView)?.drawable as? Animatable)?.start()
+            (holder.imageView.drawable as? Animatable)?.start()
         }
     }
 
     override fun onViewDetachedFromWindow(holder: RecyclerView.ViewHolder) {
         super.onViewDetachedFromWindow(holder)
         if (holder is EmoteViewHolder) {
-            ((holder.itemView as? ImageView)?.drawable as? Animatable)?.stop()
+            (holder.imageView.drawable as? Animatable)?.stop()
         }
     }
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         if (holder is EmoteViewHolder) {
-            ((holder.itemView as? ImageView)?.drawable as? Animatable)?.stop()
+            (holder.imageView.drawable as? Animatable)?.stop()
         }
         super.onViewRecycled(holder)
     }
@@ -135,19 +144,46 @@ class EmoteSectionAdapter(
             binding.sectionTitle.text = item.title
             binding.sectionChevron.rotation = if (item.expanded) 180f else 0f
             binding.sectionHeader.setOnClickListener { onToggle(item) }
+            val clearAction = onClearRecent
+            if (item.showClearAction && clearAction != null) {
+                binding.sectionAction.visibility = View.VISIBLE
+                binding.sectionAction.setOnClickListener { clearAction() }
+            } else {
+                binding.sectionAction.visibility = View.GONE
+                binding.sectionAction.setOnClickListener(null)
+            }
         }
     }
 
     inner class EmoteViewHolder(
         private val binding: FragmentEmotesListItemBinding,
     ) : RecyclerView.ViewHolder(binding.root) {
-        fun bind(item: Emote) {
+        val imageView = binding.emoteImage
+
+        fun bind(entry: EmotePickerListItem.EmoteEntry) {
+            val item = entry.emote
+            binding.emoteImage.contentDescription = item.name
+            val showPin = entry.sectionKey == "recent" &&
+                item.name != null &&
+                item.name in pinnedEmoteNames
+            binding.pinIndicator.visibility = if (showPin) View.VISIBLE else View.GONE
             EmoteImageLoader.bind(
-                imageView = binding.root,
+                imageView = binding.emoteImage,
                 fragment = fragment,
                 item = item,
                 emoteQuality = emoteQuality,
                 clickListener = onEmoteClick,
+            )
+            val longClick = onEmoteLongClick
+            binding.emoteImage.setOnLongClickListener(
+                if (longClick != null) {
+                    View.OnLongClickListener {
+                        longClick(binding.root, item)
+                        true
+                    }
+                } else {
+                    null
+                }
             )
         }
     }

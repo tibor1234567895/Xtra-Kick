@@ -25,6 +25,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -37,6 +38,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.PopupMenu
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import androidx.core.content.ContextCompat
 import androidx.core.content.res.use
 import androidx.core.graphics.ColorUtils
@@ -128,6 +131,15 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         )
     }
 
+    private val chatIdentityUiHelper by lazy {
+        KickChatIdentityUiHelper(
+            fragment = this,
+            viewModel = viewModel,
+            getChannelId = { arguments?.getString(KEY_CHANNEL_ID) },
+            getChannelLogin = ::currentChannelLogin,
+        )
+    }
+
     private val pollPredictionUiHelper by lazy {
         KickPollPredictionUiHelper(
             fragment = this,
@@ -172,6 +184,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     private var showChatStatus = false
     private var recentEmotes = emptyList<RecentEmote>()
     private var quickEmotesAdapter: QuickEmotesAdapter? = null
+    private var suppressQuickEmotesReorder = false
     private var inputEmoteRenderer: InputEmoteRenderer? = null
     private var delayBadgeActive = false
     private var roomModeBadgeText: String? = null
@@ -206,6 +219,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         }
         when (key) {
             AppConstants.CHAT_QUICK_EMOTES -> updateQuickEmotesBar()
+            AppConstants.CHAT_QUICK_EMOTES_SIZE -> refreshQuickEmotes()
             AppConstants.CHAT_RENDER_INPUT_EMOTES -> inputEmoteRenderer?.setEnabled(
                 messagingEnabled && requireContext().prefs().getBoolean(AppConstants.CHAT_RENDER_INPUT_EMOTES, true)
             )
@@ -390,6 +404,8 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                 fragment = this,
                 onToggle = ::toggleEmoteSection,
                 onEmoteClick = ::appendEmote,
+                onEmoteLongClick = { anchor, emote -> showEmoteActionsMenu(anchor, emote, fromQuickBar = false) },
+                onClearRecent = ::confirmClearRecentEmotes,
                 emoteQuality = requireContext().prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4",
             )
         }
@@ -439,12 +455,18 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         refreshEmotePickerSections()
     }
 
+    private fun pinnedEmoteNames(): Set<String> =
+        recentEmotes.mapNotNullTo(HashSet()) { if (it.isPinned) it.name else null }
+
     private fun refreshEmotePickerSections() {
         val adapter = emoteSectionAdapter ?: return
         val hasQuery = emoteSearchQuery.isNotBlank()
+        val hasUnpinnedRecent = recentEmotes.any { !it.isPinned }
+        adapter.pinnedEmoteNames = pinnedEmoteNames()
         val sections = viewModel.getEmotePickerSections(recentEmotes, emoteSearchQuery).map { section ->
             section.copy(
-                expanded = if (hasQuery) true else emoteSectionExpansion[section.key] ?: section.expandedByDefault
+                expanded = if (hasQuery) true else emoteSectionExpansion[section.key] ?: section.expandedByDefault,
+                showClearAction = !hasQuery && section.key == "recent" && hasUnpinnedRecent,
             )
         }
         adapter.submitSections(sections)
@@ -1332,6 +1354,49 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         val scrollContent = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
+        if (currentChatSource().equals(AppConstants.KICK, true) && AuthStateHelper.isKickLoggedIn(context)) {
+            scrollContent.addView(LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(14.dp(), 12.dp(), 14.dp(), 12.dp())
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 14.dp().toFloat()
+                    setColor(pillSurface)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    bottomMargin = 12.dp()
+                }
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    addView(TextView(context).apply {
+                        text = getString(R.string.chat_identity_title)
+                        setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleSmall)
+                        setTypeface(typeface, Typeface.BOLD)
+                    })
+                    addView(TextView(context).apply {
+                        text = getString(R.string.chat_identity_subtitle)
+                        setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodySmall)
+                        setTextColor(onSurfaceVariant)
+                    })
+                })
+                addView(TextView(context).apply {
+                    text = getString(R.string.chat_identity_edit)
+                    setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelLarge)
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(primaryColor)
+                    setPadding(12.dp(), 0, 0, 0)
+                })
+                setOnClickListener {
+                    channelPointsDialog?.dismiss()
+                    chatIdentityUiHelper.showChatIdentityDialog()
+                }
+            })
+        }
         val content = LinearLayout(context).apply {
             orientation = if (useWidePanels) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
@@ -1887,6 +1952,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                                 ImageClickedDialog.newInstance(url, name, format, isAnimated, source, thirdParty, emoteId).show(this@ChatFragment.childFragmentManager, "imageDialog")
                             }
                         },
+                        messageSpacingDp = liveSettings.messageSpacingDp,
                     )
                     recyclerView.let {
                         it.adapter = adapter
@@ -1993,13 +2059,6 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         emoteQuality = requireContext().prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4",
                         lookup = { viewModel.getEmoteLookupMap() },
                     ).also { it.attach() }
-                    editText.setOnKeyListener { _, keyCode, event ->
-                        if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_ENTER) {
-                            sendMessage()
-                        } else {
-                            false
-                        }
-                    }
                     clear.setOnClickListener {
                         val text = editText.text.toString().trimEnd()
                         editText.setText(text.substring(0, max(text.lastIndexOf(' '), 0)))
@@ -2012,7 +2071,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         true
                     }
                     replyView.visibility = View.GONE
-                    send.setOnClickListener { sendMessage() }
+                    bindComposerSendListeners()
                     emotes.setOnClickListener {
                         if (emoteMenu.isGone) {
                             toggleEmoteMenu(true)
@@ -2872,6 +2931,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
 
     fun toggleEmoteMenu(enable: Boolean) {
         if (enable) {
+            suppressQuickEmotesReorder = false
             hideAutoComplete()
             binding.emoteMenu.visibility = View.VISIBLE
             EmoteImageLoader.unfreezeAll(binding.emoteMenu)
@@ -2897,16 +2957,20 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     }
 
     fun appendEmote(emote: Emote) {
+        suppressQuickEmotesReorder = false
         binding.editText.text.append(emote.name).append(' ')
     }
 
     private fun setupQuickEmotesBar() {
         val binding = _binding ?: return
         if (quickEmotesAdapter == null) {
+            val prefs = requireContext().prefs()
             quickEmotesAdapter = QuickEmotesAdapter(
                 fragment = this,
                 onEmoteClick = ::onQuickEmoteClick,
-                emoteQuality = requireContext().prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4",
+                onEmoteLongClick = { anchor, emote -> showEmoteActionsMenu(anchor, emote, fromQuickBar = true) },
+                emoteQuality = prefs.getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4",
+                emoteSizeDp = prefs.getInt(AppConstants.CHAT_QUICK_EMOTES_SIZE, QuickEmotesAdapter.DEFAULT_EMOTE_SIZE_DP),
             )
         }
         binding.quickEmotesBar.itemAnimator = null
@@ -2918,19 +2982,39 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     }
 
     fun refreshQuickEmotes() {
-        val quality = if (isAdded) {
-            requireContext().prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4"
-        } else {
-            null
-        }
+        val prefs = if (isAdded) requireContext().prefs() else null
+        val quality = prefs?.getString(AppConstants.CHAT_IMAGE_QUALITY, "4")
         if (quality != null) {
             quickEmotesAdapter?.emoteQuality = quality
             inputEmoteRenderer?.emoteQuality = quality
         }
+        if (prefs != null) {
+            quickEmotesAdapter?.emoteSizeDp = prefs.getInt(
+                AppConstants.CHAT_QUICK_EMOTES_SIZE,
+                QuickEmotesAdapter.DEFAULT_EMOTE_SIZE_DP,
+            )
+        }
+        val adapter = quickEmotesAdapter ?: return
+        adapter.pinnedEmoteNames = pinnedEmoteNames()
+        val resolvedRecents = viewModel.getResolvedRecentEmotes(recentEmotes)
+        val listToSubmit = if (suppressQuickEmotesReorder && adapter.currentList.isNotEmpty() && resolvedRecents.isNotEmpty()) {
+            // Keep existing visual order while tapping quick emotes, but still refresh
+            // resolved emote metadata if catalogs finish loading.
+            val byName = resolvedRecents.associateBy { it.name }
+            adapter.currentList.map { existing -> byName[existing.name] ?: existing }
+        } else {
+            resolvedRecents
+        }
+        val layoutManager = _binding?.quickEmotesBar?.layoutManager as? LinearLayoutManager
+        val wasAtStart = !suppressQuickEmotesReorder &&
+            (layoutManager == null || layoutManager.findFirstVisibleItemPosition() <= 1)
         // Visibility must be recomputed AFTER the async list diff commits, or the bar
         // stays hidden the first time recents become non-empty (stale currentList).
-        quickEmotesAdapter?.submitList(viewModel.getResolvedRecentEmotes(recentEmotes)) {
+        adapter.submitList(listToSubmit) {
             updateQuickEmotesBar()
+            if (wasAtStart) {
+                _binding?.quickEmotesBar?.scrollToPosition(0)
+            }
         }
     }
 
@@ -2951,21 +3035,104 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     }
 
     private fun onQuickEmoteClick(emote: Emote) {
+        suppressQuickEmotesReorder = true
         if (requireContext().prefs().getBoolean(AppConstants.CHAT_QUICK_EMOTES_INSTANT, true)) {
             sendQuickEmote(emote)
         } else {
-            appendEmote(emote)
+            binding.editText.text.append(emote.name).append(' ')
         }
+    }
+
+    private fun showEmoteActionsMenu(anchor: View, emote: Emote, fromQuickBar: Boolean) {
+        if (!isAdded) return
+        val emoteName = emote.name?.takeIf { it.isNotBlank() } ?: return
+        val entry = recentEmotes.firstOrNull { it.name == emoteName }
+        val isPinned = entry?.isPinned == true
+        val firstPinnedName = if (isPinned) {
+            recentEmotes.asSequence()
+                .filter { it.isPinned }
+                .minByOrNull { it.pinOrder ?: Int.MAX_VALUE }
+                ?.name
+        } else {
+            null
+        }
+        val popup = PopupMenu(requireContext(), anchor)
+        var nextId = 1
+        val moveToFrontId = if (isPinned && emoteName != firstPinnedName) nextId++ else null
+        val pinToggleId = nextId++
+        val removeId = if (entry != null) nextId++ else null
+        val clearId = if (fromQuickBar && recentEmotes.any { !it.isPinned }) nextId++ else null
+
+        if (moveToFrontId != null) {
+            popup.menu.add(0, moveToFrontId, 0, R.string.emote_move_to_front)
+        }
+        popup.menu.add(
+            0,
+            pinToggleId,
+            1,
+            if (isPinned) R.string.emote_unpin else R.string.emote_pin_to_start,
+        )
+        if (removeId != null) {
+            popup.menu.add(0, removeId, 2, R.string.emote_remove_from_recent)
+        }
+        if (clearId != null) {
+            popup.menu.add(0, clearId, 3, R.string.emote_recent_clear)
+        }
+        popup.setOnMenuItemClickListener { menuItem ->
+            when (menuItem.itemId) {
+                moveToFrontId -> {
+                    suppressQuickEmotesReorder = false
+                    viewModel.movePinnedEmoteToFront(emoteName)
+                    true
+                }
+                pinToggleId -> {
+                    suppressQuickEmotesReorder = false
+                    if (isPinned) {
+                        viewModel.unpinRecentEmote(emoteName)
+                    } else {
+                        viewModel.pinRecentEmote(emoteName)
+                    }
+                    true
+                }
+                removeId -> {
+                    suppressQuickEmotesReorder = false
+                    viewModel.removeRecentEmote(emoteName)
+                    true
+                }
+                clearId -> {
+                    confirmClearRecentEmotes()
+                    true
+                }
+                else -> false
+            }
+        }
+        popup.show()
+    }
+
+    private fun confirmClearRecentEmotes() {
+        if (!isAdded) return
+        MaterialAlertDialogBuilder(requireContext())
+            .setTitle(R.string.emote_recent_clear_title)
+            .setMessage(R.string.emote_recent_clear_message)
+            .setPositiveButton(R.string.emote_recent_clear) { _, _ ->
+                suppressQuickEmotesReorder = false
+                viewModel.clearUnpinnedRecentEmotes()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun sendQuickEmote(emote: Emote) {
         val binding = _binding ?: return
         val name = emote.name?.trim().orEmpty()
         if (name.isEmpty()) return
+        val keepKeyboardOpen = requireContext().prefs().getBoolean(AppConstants.CHAT_KEEP_KEYBOARD_OPEN, false)
         with(binding) {
             hideAutoComplete()
-            (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(editText.windowToken, 0)
-            editText.clearFocus()
+            if (!keepKeyboardOpen) {
+                (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(editText.windowToken, 0)
+                editText.clearFocus()
+            }
             toggleEmoteMenu(false)
             dismissActiveReply()
             viewModel.send(
@@ -3078,10 +3245,14 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     }
 
     private fun sendMessage(replyId: String? = null): Boolean {
+        val keepKeyboardOpen = requireContext().prefs().getBoolean(AppConstants.CHAT_KEEP_KEYBOARD_OPEN, false)
+        suppressQuickEmotesReorder = false
         with(binding) {
             hideAutoComplete()
-            (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(editText.windowToken, 0)
-            editText.clearFocus()
+            if (!keepKeyboardOpen) {
+                (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(editText.windowToken, 0)
+                editText.clearFocus()
+            }
             toggleEmoteMenu(false)
             dismissActiveReply()
             val text = editText.text.trim()
@@ -3163,14 +3334,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     getString(R.string.replying_to_message, name, "")
                 }
                 replyClose.setOnClickListener { dismissActiveReply() }
-                send.setOnClickListener { sendMessage(replyId) }
-                editText.setOnKeyListener { _, keyCode, event ->
-                    if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_ENTER) {
-                        sendMessage(replyId)
-                    } else {
-                        false
-                    }
-                }
+                bindComposerSendListeners(replyId)
             }
             editText.apply {
                 requestFocus()
@@ -3179,17 +3343,30 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         }
     }
 
-    private fun dismissActiveReply() {
+    private fun bindComposerSendListeners(replyId: String? = null) {
         val binding = _binding ?: return
-        binding.replyView.visibility = View.GONE
-        binding.send.setOnClickListener { sendMessage() }
+        binding.send.setOnClickListener { sendMessage(replyId) }
         binding.editText.setOnKeyListener { _, keyCode, event ->
             if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_ENTER) {
-                sendMessage()
+                sendMessage(replyId)
             } else {
                 false
             }
         }
+        binding.editText.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendMessage(replyId)
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun dismissActiveReply() {
+        val binding = _binding ?: return
+        binding.replyView.visibility = View.GONE
+        bindComposerSendListeners()
     }
 
     override fun onCopyMessageClicked(message: String) {
@@ -3269,6 +3446,8 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         giftTrainAdapter = null
         channelPointsDialog?.dismiss()
         channelPointsDialog = null
+        chatIdentityUiHelper.dismiss()
+        suppressQuickEmotesReorder = false
         _binding?.emoteSections?.adapter = null
         emoteSectionAdapter = null
         _binding?.recyclerView?.adapter = null
@@ -3329,6 +3508,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             animateGifs = prefs.getBoolean(AppConstants.ANIMATED_EMOTES, true),
             animatedEmoteFps = prefs.getString(AppConstants.CHAT_ANIMATED_EMOTE_FPS, "15")?.toIntOrNull()?.coerceIn(5, 60) ?: 15,
             enableOverlayEmotes = prefs.getBoolean(AppConstants.CHAT_ZEROWIDTH, true),
+            messageSpacingDp = prefs.getInt(AppConstants.CHAT_MESSAGE_SPACING, ChatAdapter.DEFAULT_MESSAGE_SPACING_DP).coerceIn(0, 12),
         )
     }
 
@@ -3411,6 +3591,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             AppConstants.CHAT_TEXT_SIZE,
             AppConstants.CHAT_EMOTE_SIZE,
             AppConstants.CHAT_BADGE_SIZE,
+            AppConstants.CHAT_MESSAGE_SPACING,
             AppConstants.ANIMATED_EMOTES,
             AppConstants.CHAT_ANIMATED_EMOTE_FPS,
             AppConstants.CHAT_ZEROWIDTH,

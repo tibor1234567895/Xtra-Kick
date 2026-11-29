@@ -421,3 +421,37 @@ class KickMessageBadge(
     val image: JsonElement? = null,
     val icon: JsonElement? = null,
 )
+
+data class KickChatIdentityBadge(
+    val key: String,
+    val label: String,
+    val isV2: Boolean,
+    val isGlobal: Boolean,
+    val isLocked: Boolean,
+    val selected: Boolean,
+    val imageUrl: String?,
+)
+
+data class KickChatIdentityState(
+    val color: String,
+    val badges: List<KickChatIdentityBadge>,
+    val channelId: String = "",
+    val userId: String = "",
+) {
+    companion object {
+        const val MAX_BADGES_PER_CATEGORY = 4
+
+        val COLORS = listOf(
+            "#00F1FF", "#4CFF75", "#55FFC7", "#6F87FF",
+            "#AAA9FF", "#BDFF28", "#E26EFF", "#E4D88F",
+            "#E5FFAB", "#FEA0CF", "#FF2C56", "#FF4117",
+            "#FF55B3", "#FFA600", "#FFAE76", "#FFFFFF",
+        )
+
+        val ORDERED_GLOBAL_BADGES = listOf("trainwreckstv", "staff", "sidekick", "verified")
+        val ORDERED_CHANNEL_BADGES = listOf("broadcaster", "moderator", "vip", "og", "subscriber", "founder", "sub_gifter")
+        val GLOBAL_BADGE_ORDER: Map<String, Int> = ORDERED_GLOBAL_BADGES.withIndex().associate { it.value to it.index }
+        val CHANNEL_BADGE_ORDER: Map<String, Int> = ORDERED_CHANNEL_BADGES.withIndex().associate { it.value to it.index }
+        val LOCKED_BADGES = setOf("staff", "broadcaster", "moderator", "sidekick")
+    }
+}

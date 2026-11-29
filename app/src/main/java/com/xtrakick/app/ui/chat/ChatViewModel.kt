@@ -34,6 +34,7 @@ import com.xtrakick.app.model.chat.ChatBadge
 import com.xtrakick.app.model.chat.ChatEmote
 import com.xtrakick.app.model.chat.GiftedSubInfo
 import com.xtrakick.app.model.chat.KicksDonation
+import com.xtrakick.app.model.kick.KickChatIdentityState
 import com.xtrakick.app.model.kick.KickMessage
 import com.xtrakick.app.model.kick.KickOfficialReward
 import com.xtrakick.app.repository.KickAuthRequestException
@@ -600,6 +601,59 @@ class ChatViewModel @Inject constructor(
     private fun getKickAccountLogin(): String? {
         return applicationContext.tokenPrefs().getString(AppConstants.KICK_USER_LOGIN, null)?.takeIf { it.isNotBlank() }
             ?: applicationContext.tokenPrefs().getString(AppConstants.USERNAME, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun getKickDisplayUsername(): String? = getKickAccountLogin()
+
+    private suspend fun resolveKickIdentityTargets(
+        channelId: String?,
+        channelLogin: String?,
+    ): Pair<String, String> {
+        val slugOrId = checkNotNull(
+            channelLogin?.trim()?.takeIf { it.isNotBlank() }
+                ?: channelId?.trim()?.takeIf { it.isNotBlank() }
+        ) { "Channel unavailable" }
+        val resolvedChannelId = checkNotNull(
+            runCatching { kickRepository.getChannel(slugOrId).id?.toString() }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: channelId?.trim()?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
+        ) { "Channel ID unavailable" }
+        val resolvedUserId = checkNotNull(
+            getKickAccountId()?.trim()?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
+                ?: kickRepository.getKickWebUserId()
+        ) { "Kick account unavailable" }
+        return resolvedChannelId to resolvedUserId
+    }
+
+    suspend fun loadKickChatIdentity(
+        channelId: String?,
+        channelLogin: String?,
+    ): KickChatIdentityState = withContext(Dispatchers.IO) {
+        val (resolvedChannelId, resolvedUserId) = resolveKickIdentityTargets(channelId, channelLogin)
+        val chatScopeId = currentKickChatroomId
+            ?: channelId?.trim()?.takeIf { it.isNotBlank() }
+            ?: resolvedChannelId
+        kickRepository.getKickChatIdentity(
+            channelId = resolvedChannelId,
+            userId = resolvedUserId,
+            chatScopeId = chatScopeId,
+        )
+    }
+
+    suspend fun saveKickChatIdentity(
+        resolvedChannelId: String,
+        resolvedUserId: String,
+        badgesV1: List<String>,
+        badgesV2: List<String>,
+        color: String,
+    ) = withContext(Dispatchers.IO) {
+        kickRepository.updateKickChatIdentity(
+            channelId = resolvedChannelId,
+            userId = resolvedUserId,
+            badgesV1 = badgesV1,
+            badgesV2 = badgesV2,
+            color = color,
+        )
     }
     val userEmotesUpdated = MutableSharedFlow<Unit>()
     val thirdPartyEmotesUpdated = MutableSharedFlow<Unit>()
@@ -1243,6 +1297,36 @@ class ChatViewModel @Inject constructor(
     fun loadRecentEmotes() {
         viewModelScope.launch {
             hasRecentEmotes.value = playerRepository.loadRecentEmotes().isNotEmpty()
+        }
+    }
+
+    fun pinRecentEmote(name: String) {
+        viewModelScope.launch {
+            playerRepository.pinRecentEmote(name)
+        }
+    }
+
+    fun unpinRecentEmote(name: String) {
+        viewModelScope.launch {
+            playerRepository.unpinRecentEmote(name)
+        }
+    }
+
+    fun movePinnedEmoteToFront(name: String) {
+        viewModelScope.launch {
+            playerRepository.movePinnedEmoteToFront(name)
+        }
+    }
+
+    fun removeRecentEmote(name: String) {
+        viewModelScope.launch {
+            playerRepository.removeRecentEmote(name)
+        }
+    }
+
+    fun clearUnpinnedRecentEmotes() {
+        viewModelScope.launch {
+            playerRepository.clearUnpinnedRecentEmotes()
         }
     }
 

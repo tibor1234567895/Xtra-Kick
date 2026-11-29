@@ -130,6 +130,58 @@ class FollowedVideosRepositoryTest {
         }
     }
 
+    @Test fun bareArrayResponseKeepsAllVideosWhenKickIgnoresTheRequestedLimit() = runBlocking {
+        follows.saveFollow(LocalFollowChannel(userLogin = "a"))
+        linkedVideoBody = (1..26).joinToString(prefix = "[", postfix = "]") { index ->
+            """{"id":"vod-$index","created_at":"2026-11-${index.toString().padStart(2, '0')} 12:00:00",
+                "thumbnail":{"src":"https://images.kick.com/thumb.webp"}}"""
+        }
+        val source = repository.pagingSource(true, {}, "failed")
+        val first = source.load(PagingSource.LoadParams.Refresh<Int>(null, 10, false)) as PagingSource.LoadResult.Page
+        val rest = source.load(PagingSource.LoadParams.Append(first.nextKey!!, 30, false)) as PagingSource.LoadResult.Page
+        assertEquals((26 downTo 1).map { "vod-$it" }, (first.data + rest.data).map { it.id })
+        assertNull(rest.nextKey)
+    }
+
+    @Test fun cursorResponseKeepsAllVideosCoveredByTheNextCursor() = runBlocking {
+        val videos = (1..40).joinToString(prefix = "[", postfix = "]") { index ->
+            """{"id":"vod-$index","thumbnail":{"src":"https://images.kick.com/thumb.webp"}}"""
+        }
+        linkedVideoBody = """{"data":{"videos":$videos},"next_cursor":"next"}"""
+        val page = kick.getChannelVideosPage("a", limit = 30)!!
+        assertEquals((1..40).map { "vod-$it" }, page.videos.map { it.id })
+        assertEquals("next", page.nextCursor)
+    }
+
+    @Test fun failedPrefetchCanRetryAfterConnectivityRecovers() = runBlocking {
+        (1..20).forEach { follows.saveFollow(LocalFollowChannel(userLogin = "channel$it")) }
+        fail = true
+        val prefetch = repository.prefetchFollowedChannels(true, "failed") {}
+        assertTrue(prefetch.ran)
+        assertTrue(prefetch.partialFailure)
+        val source = repository.pagingSource(false, {}, "failed")
+        val refresh = PagingSource.LoadParams.Refresh<Int>(null, 30, false)
+        assertTrue(source.load(refresh) is PagingSource.LoadResult.Error)
+        fail = false
+        val beforeRetry = calls.get()
+        val retried = source.load(refresh) as PagingSource.LoadResult.Page
+        assertEquals(beforeRetry + 20, calls.get())
+        assertEquals((1..20).map { "channel$it-vod" }.toSet(), retried.data.map { it.id }.toSet())
+        assertEquals(20, repository.cachedVideos().size)
+    }
+
+    @Test fun successfulPrefetchIsReusedWithoutDuplicateNetworkRequests() = runBlocking {
+        (1..20).forEach { follows.saveFollow(LocalFollowChannel(userLogin = "channel$it")) }
+        val prefetch = repository.prefetchFollowedChannels(true, "failed") {}
+        assertTrue(prefetch.ran)
+        assertFalse(prefetch.partialFailure)
+        assertEquals(20, calls.get())
+        val result = repository.pagingSource(false, {}, "failed")
+            .load(PagingSource.LoadParams.Refresh<Int>(null, 30, false)) as PagingSource.LoadResult.Page
+        assertEquals(20, result.data.size)
+        assertEquals(20, calls.get())
+    }
+
     @Test fun legacyNumericHistoryIsFoundWhenOpeningTheSameBroadcastThroughItsUuidLink() = runBlocking {
         val uuid = "ab50658c-3257-4bbc-a1a0-fa82a30c3f70"
         linkedVideoBody = """{

@@ -20,7 +20,7 @@ import com.xtrakick.app.model.ui.VodBookmarkIgnoredUser
 
 @Database(
     entities = [OfflineVideo::class, RecentEmote::class, VideoPosition::class, VideoPositionAlias::class, LocalFollowChannel::class, LocalFollowGame::class, Bookmark::class, VodBookmarkIgnoredUser::class, SortChannel::class, SortGame::class, ShownNotification::class, NotificationUser::class, SavedFilter::class, RecentSearch::class, MutedChatUser::class],
-    version = 40
+    version = 41
 )
 abstract class AppDatabase : RoomDatabase() {
 

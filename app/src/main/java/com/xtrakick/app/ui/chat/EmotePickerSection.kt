@@ -8,4 +8,5 @@ data class EmotePickerSection(
     val emotes: List<Emote>,
     val expanded: Boolean = true,
     val expandedByDefault: Boolean = true,
+    val showClearAction: Boolean = false,
 )

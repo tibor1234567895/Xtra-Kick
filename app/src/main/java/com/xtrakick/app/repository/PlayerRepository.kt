@@ -552,6 +552,26 @@ class PlayerRepository @Inject constructor(
         recentEmotes.ensureMaxSizeAndInsert(list)
     }
 
+    suspend fun pinRecentEmote(name: String) = withContext(Dispatchers.IO) {
+        recentEmotes.pinEmote(name, System.currentTimeMillis())
+    }
+
+    suspend fun unpinRecentEmote(name: String) = withContext(Dispatchers.IO) {
+        recentEmotes.unpinEmote(name)
+    }
+
+    suspend fun movePinnedEmoteToFront(name: String) = withContext(Dispatchers.IO) {
+        recentEmotes.movePinnedEmoteToFront(name)
+    }
+
+    suspend fun removeRecentEmote(name: String) = withContext(Dispatchers.IO) {
+        recentEmotes.deleteByName(name)
+    }
+
+    suspend fun clearUnpinnedRecentEmotes() = withContext(Dispatchers.IO) {
+        recentEmotes.clearUnpinned()
+    }
+
     fun loadVideoPositions() = videoPositions.getAll()
 
     suspend fun getVideoPosition(id: String, uuid: String? = null, videoRecordId: String? = null) = withContext(Dispatchers.IO) {

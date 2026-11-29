@@ -94,6 +94,7 @@ class ChatAdapter(
     private val replyClickListener: (() -> Unit)?,
     private val replyModeClickListener: ((ChatMessage) -> Unit)?,
     private val imageClickListener: ((String?, String?, String?, Boolean?, Int?, Boolean?, String?) -> Unit)?,
+    private var messageSpacingDp: Int = DEFAULT_MESSAGE_SPACING_DP,
 ) : ListAdapter<ChatMessage, ChatAdapter.ViewHolder>(object : DiffUtil.ItemCallback<ChatMessage>() {
     override fun areItemsTheSame(oldItem: ChatMessage, newItem: ChatMessage): Boolean =
         oldItem === newItem || (oldItem.id != null && oldItem.id == newItem.id && oldItem.isReply == newItem.isReply)
@@ -111,6 +112,7 @@ class ChatAdapter(
 
     companion object {
         const val PAYLOAD_REFORMAT = "payload_reformat"
+        const val DEFAULT_MESSAGE_SPACING_DP = 3
     }
 
     private var selectedMessage: ChatMessage? = null
@@ -145,6 +147,7 @@ class ChatAdapter(
         val animateGifs: Boolean,
         val animatedEmoteFps: Int,
         val enableOverlayEmotes: Boolean,
+        val messageSpacingDp: Int = DEFAULT_MESSAGE_SPACING_DP,
     )
 
     private fun renderConfigSignature(): Long {
@@ -178,6 +181,7 @@ class ChatAdapter(
         result = 31L * result + (if (enableOverlayEmotes) 1 else 0)
         result = 31L * result + (if (enableAlternatingLineShadows) 1 else 0)
         result = 31L * result + alternatingLineShadowStrength
+        result = 31L * result + messageSpacingDp
         return result
     }
 
@@ -223,6 +227,7 @@ class ChatAdapter(
         animateGifs = animateGifs,
         animatedEmoteFps = animatedEmoteFps,
         enableOverlayEmotes = enableOverlayEmotes,
+        messageSpacingDp = messageSpacingDp,
     )
 
     fun updateLiveSettings(settings: LiveSettings): Boolean {
@@ -255,6 +260,7 @@ class ChatAdapter(
         }
         animateGifs = settings.animateGifs
         enableOverlayEmotes = settings.enableOverlayEmotes
+        messageSpacingDp = settings.messageSpacingDp
         invalidateFormatting()
         return true
     }
@@ -556,7 +562,7 @@ class ChatAdapter(
             val isRewardRedemption = chatMessage.reward?.title != null
             val density = textView.resources.displayMetrics.density
             val hPadding = (6f * density).toInt()
-            val vPaddingNormal = (2.5f * density).toInt()
+            val vPaddingNormal = (messageSpacingDp.coerceIn(0, 12) * density).toInt()
             val isPrecededByReplyPreview = currentPosition > 0 &&
                 ChatListParityUtils.sharesVisualBlockWithPrevious(messages, currentPosition)
             val isKicksDonation = chatMessage.kicksDonation != null
@@ -596,7 +602,7 @@ class ChatAdapter(
                     }
                     chatMessage.isReply -> {
                         containerView.setBackgroundColor(resolvedBackgroundColor)
-                        val topPad = (3f * density).toInt()
+                        val topPad = vPaddingNormal
                         val bottomPad = (1f * density).toInt()
                         setPaddingRelative(hPadding, topPad, hPadding, bottomPad)
                     }

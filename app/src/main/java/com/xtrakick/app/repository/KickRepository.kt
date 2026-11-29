@@ -30,6 +30,8 @@ import com.xtrakick.app.model.kick.KickBrowsePage
 import com.xtrakick.app.model.kick.KickBrowseLivestream
 import com.xtrakick.app.model.kick.KickBrowseLanguageCodes
 import com.xtrakick.app.model.kick.KickChannelResponse
+import com.xtrakick.app.model.kick.KickChatIdentityBadge
+import com.xtrakick.app.model.kick.KickChatIdentityState
 import com.xtrakick.app.model.kick.KickChannelLink
 import com.xtrakick.app.model.kick.KickChannelLivestream
 import com.xtrakick.app.model.kick.KickLiveNotificationEvent
@@ -2931,6 +2933,183 @@ class KickRepository @Inject constructor(
         Log.i(pointsDebugTag, "channel points redeem succeeded slug=$normalizedChannelSlug rewardId=$normalizedRewardId")
     }
 
+    suspend fun getKickWebUserId(): String? = withContext(Dispatchers.IO) {
+        val root = runCatching {
+            json.parseToJsonElement(executeKickWebSessionRequest("https://kick.com/api/v1/user")) as? JsonObject
+        }.getOrNull()
+        (root?.get("id") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+    }
+
+    private fun kickChatIdentityUrl(channelId: String, userId: String): Pair<String, String> {
+        val normalizedChannelId = channelId.trim().takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("channel id is required")
+        val normalizedUserId = userId.trim().takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("user id is required")
+        val url = "https://kick.com/api/v2/channels/${urlEncode(normalizedChannelId)}/users/${urlEncode(normalizedUserId)}/identity"
+        return normalizedChannelId to url
+    }
+
+    suspend fun getKickChatIdentity(
+        channelId: String,
+        userId: String,
+        chatScopeId: String? = null,
+    ): KickChatIdentityState {
+        val (normalizedChannelId, url) = kickChatIdentityUrl(channelId, userId)
+        val raw = executeKickWebSessionRequest(url, method = "GET")
+        return parseKickChatIdentityResponse(
+            raw = raw,
+            chatScopeId = chatScopeId ?: normalizedChannelId,
+            channelId = normalizedChannelId,
+            userId = userId.trim(),
+        )
+    }
+
+    internal fun buildKickChatIdentityUpdateBody(
+        badgesV1: List<String>,
+        badgesV2: List<String>,
+        color: String,
+    ): String {
+        return buildJsonObject {
+            put("badges", JsonArray(badgesV1.map { JsonPrimitive(it) }))
+            put(
+                "badges_v2",
+                JsonArray(badgesV2.map { name -> buildJsonObject { put("name", JsonPrimitive(name)) } })
+            )
+            put("color", JsonPrimitive(color))
+        }.toString()
+    }
+
+    suspend fun updateKickChatIdentity(
+        channelId: String,
+        userId: String,
+        badgesV1: List<String>,
+        badgesV2: List<String>,
+        color: String,
+    ) {
+        val (_, url) = kickChatIdentityUrl(channelId, userId)
+        val body = buildKickChatIdentityUpdateBody(badgesV1, badgesV2, color)
+        executeKickWebSessionRequest(url, body = body, method = "PUT")
+    }
+
+    private fun extractDirectKickBadgeUrl(badge: KickMessageBadge): String? {
+        return badge.badgeImageUrl
+            ?: extractImageUrl(badge.badgeImage)
+            ?: badge.imageUrl
+            ?: extractImageUrl(badge.image)
+            ?: badge.iconUrl
+            ?: extractImageUrl(badge.icon)
+            ?: badge.badgeUrl
+            ?: badge.src
+            ?: badge.url
+    }
+
+    internal fun parseKickChatIdentityResponse(
+        raw: String,
+        chatScopeId: String? = null,
+        channelId: String = "",
+        userId: String = "",
+    ): KickChatIdentityState {
+        val root = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+        val dataObj = root?.get("data") as? JsonObject
+        val identityObj = (dataObj?.get("identity") as? JsonObject)
+            ?: (root?.get("identity") as? JsonObject)
+            ?: dataObj
+            ?: root
+        val hasIdentityFields = identityObj != null &&
+            ("color" in identityObj || "badges" in identityObj || "badges_v2" in identityObj)
+        val identity = if (hasIdentityFields) {
+            runCatching { json.decodeFromJsonElement<KickMessageIdentity>(identityObj) }.getOrNull()
+        } else {
+            null
+        } ?: throw IOException("Invalid chat identity response")
+        val color = identity.color?.trim()?.takeIf { it.isNotBlank() }
+            ?: KickChatIdentityState.COLORS.first()
+
+        val seen = HashSet<String>()
+        val badges = mutableListOf<KickChatIdentityBadge>()
+
+        fun resolveUrl(badge: KickMessageBadge, key: String): String? {
+            val version = resolveKickBadgeVersion(badge)
+            val normalized = normalizeKickBadgeType(key)
+            if (prefersInlineKickBadgeArt(normalized)) {
+                resolveKickInlineBadgeUrl(normalized, version)?.let { return it }
+            }
+            val direct = extractDirectKickBadgeUrl(badge)
+            if (!direct.isNullOrBlank()) return direct
+            return resolveKickBadgeUrl(key, version, chatScopeId)
+                ?: resolveKickInlineBadgeUrl(normalized, version)
+        }
+
+        fun formatLabel(badge: KickMessageBadge, key: String): String {
+            return badge.text?.trim()?.takeIf { it.isNotBlank() }
+                ?: key.replace('_', ' ').replace('-', ' ')
+                    .split(' ')
+                    .filter { it.isNotBlank() }
+                    .joinToString(" ") { part ->
+                        part.replaceFirstChar { ch ->
+                            if (ch.isLowerCase()) ch.titlecase(Locale.ROOT) else ch.toString()
+                        }
+                    }
+        }
+
+        identity.badgesV2.orEmpty().forEach { badge ->
+            val key = (badge.name ?: badge.type)?.trim()?.takeIf { it.isNotBlank() } ?: return@forEach
+            val normKey = key.lowercase(Locale.ROOT)
+            if (!seen.add(normKey)) return@forEach
+            val isLocked = normKey in KickChatIdentityState.LOCKED_BADGES
+            val isGlobal = normKey !in KickChatIdentityState.CHANNEL_BADGE_ORDER
+            badges += KickChatIdentityBadge(
+                key = key,
+                label = formatLabel(badge, key),
+                isV2 = true,
+                isGlobal = isGlobal,
+                isLocked = isLocked,
+                selected = isLocked || badge.selected == true || badge.active == true,
+                imageUrl = resolveUrl(badge, key),
+            )
+        }
+
+        identity.badges.orEmpty().forEach { badge ->
+            val key = badge.type?.trim()?.takeIf { it.isNotBlank() } ?: return@forEach
+            val normKey = key.lowercase(Locale.ROOT)
+            if (!seen.add(normKey)) return@forEach
+            val isLocked = normKey in KickChatIdentityState.LOCKED_BADGES
+            val isGlobal = normKey in KickChatIdentityState.GLOBAL_BADGE_ORDER
+            badges += KickChatIdentityBadge(
+                key = key,
+                label = formatLabel(badge, key),
+                isV2 = false,
+                isGlobal = isGlobal,
+                isLocked = isLocked,
+                selected = isLocked || badge.active == true || badge.selected == true,
+                imageUrl = resolveUrl(badge, key),
+            )
+        }
+
+        val sortedBadges = badges.sortedWith(
+            compareBy<KickChatIdentityBadge>(
+                { !it.isGlobal },
+                {
+                    val norm = it.key.lowercase(Locale.ROOT)
+                    val orderMap = if (it.isGlobal) {
+                        KickChatIdentityState.GLOBAL_BADGE_ORDER
+                    } else {
+                        KickChatIdentityState.CHANNEL_BADGE_ORDER
+                    }
+                    orderMap[norm] ?: Int.MAX_VALUE
+                },
+                { it.label.lowercase(Locale.ROOT) },
+            )
+        )
+
+        return KickChatIdentityState(
+            color = color,
+            badges = sortedBadges,
+            channelId = channelId,
+            userId = userId,
+        )
+    }
+
     private inline fun <reified T> decodeKickOfficialRealtimePayload(messageJson: String): T? {
         runCatching { json.decodeFromString<T>(messageJson) }.getOrNull()?.let { return it }
         val root = runCatching { json.parseToJsonElement(messageJson) }.getOrNull() ?: return null
@@ -3203,7 +3382,8 @@ class KickRepository @Inject constructor(
                     channelLogin = login,
                     channelName = channelName,
                     channelLogo = channelLogo,
-                    limit = pageSize,
+                    // Kick may ignore the requested page size; its cursor covers the whole response.
+                    limit = Int.MAX_VALUE,
                     webThumbnails = webThumbnails,
                 )
                 return KickVideoPage(
@@ -5178,16 +5358,9 @@ class KickRepository @Inject constructor(
             val normalizedType = normalizeKickBadgeType(type)
             val channelSpecificBadge = isKickChannelSpecificBadgeType(normalizedType)
             val version = resolveKickBadgeVersion(badge)
-            val directImageUrl = badge.badgeImageUrl
-                ?: extractImageUrl(badge.badgeImage)
-                ?: badge.imageUrl
-                ?: extractImageUrl(badge.image)
-                ?: badge.iconUrl
-                ?: extractImageUrl(badge.icon)
-                ?: badge.badgeUrl
-                ?: badge.src
-                ?: badge.url
-            if (!directImageUrl.isNullOrBlank()) {
+            val preferInlineArt = prefersInlineKickBadgeArt(normalizedType)
+            val directImageUrl = extractDirectKickBadgeUrl(badge)
+            if (!preferInlineArt && !directImageUrl.isNullOrBlank()) {
                 kickBadgeTypeCandidates(type).forEach { candidate ->
                     if (isKickChannelSpecificBadgeType(candidate)) {
                         if (effectiveChatScopeId != null) {
@@ -5201,15 +5374,19 @@ class KickRepository @Inject constructor(
                     }
                 }
             }
-            val catalogImageUrl = resolveKickBadgeUrl(type, version, effectiveChatScopeId)
-            val inlineImageUrl = if (directImageUrl.isNullOrBlank() && catalogImageUrl.isNullOrBlank()) {
+            val catalogImageUrl = if (preferInlineArt) {
+                null
+            } else {
+                resolveKickBadgeUrl(type, version, effectiveChatScopeId)
+            }
+            val inlineImageUrl = if (preferInlineArt || (directImageUrl.isNullOrBlank() && catalogImageUrl.isNullOrBlank())) {
                 resolveKickInlineBadgeUrl(normalizedType, version)
             } else {
                 null
             }
             val selection = selectKickBadgeUrl(
                 isChannelSpecific = channelSpecificBadge,
-                directImageUrl = directImageUrl,
+                directImageUrl = if (preferInlineArt) null else directImageUrl,
                 catalogImageUrl = catalogImageUrl,
                 inlineImageUrl = inlineImageUrl
             )
@@ -6198,6 +6375,7 @@ class KickRepository @Inject constructor(
                 ?: badge.url
                 ?: return@forEach
             kickBadgeTypeCandidates(type).forEach { candidate ->
+                if (prefersInlineKickBadgeArt(candidate)) return@forEach
                 if (isKickChannelSpecificBadgeType(candidate) && scopeIds.isNotEmpty()) {
                     scopeIds.forEach { scopeId ->
                         val scopedKey = "kick:chat:$scopeId:$candidate:$version"
@@ -6243,6 +6421,12 @@ class KickRepository @Inject constructor(
             kickBadgeUrls["kick:$candidate:1"]?.takeIf { !isFallbackBadgeUrl(it) }?.let { return it }
             kickBadgeUrls["kick:$candidate:default"]?.takeIf { !isFallbackBadgeUrl(it) }?.let { return it }
         }
+        // The platform founder badge was cached under the plain "founder" key by older builds.
+        if (isKickPlatformFounderBadge(type)) {
+            kickBadgeUrls["kick:founder:$version"]?.takeIf { !isFallbackBadgeUrl(it) }?.let { return it }
+            kickBadgeUrls["kick:founder:1"]?.takeIf { !isFallbackBadgeUrl(it) }?.let { return it }
+            kickBadgeUrls["kick:founder:default"]?.takeIf { !isFallbackBadgeUrl(it) }?.let { return it }
+        }
         return null
     }
 
@@ -6268,6 +6452,31 @@ class KickRepository @Inject constructor(
         } catch (_: Exception) {
             false
         }
+    }
+
+    /**
+     * Kick renders the channel founder badge from bundled artwork; the badge catalog and
+     * chat payloads only carry the global platform founder badge (`kick_founder22`), so the
+     * inline gold artwork must always win for channel founder badges.
+     */
+    private fun prefersInlineKickBadgeArt(normalizedType: String): Boolean {
+        return normalizedType == "founder"
+    }
+
+    private fun isKickPlatformFounderBadge(type: String): Boolean {
+        return try {
+            normalizeKickBadgeType(type) == "kick_founder"
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Older builds cached the global platform founder badge under channel-scoped founder
+     * keys, so those entries render the wrong artwork for channel founder badges.
+     */
+    private fun isStaleChannelFounderBadgeKey(key: String): Boolean {
+        return key.startsWith("kick:chat:") && key.contains(":founder:")
     }
 
     private fun resolveClosestChannelScopedBadgeUrl(chatScopeId: String, candidate: String, requestedVersion: String): String? {
@@ -6418,6 +6627,9 @@ class KickRepository @Inject constructor(
         } catch (_: Exception) {
             type.trim().lowercase(Locale.ROOT).replace('-', '_').replace(' ', '_').trim('_')
         }
+        // Kick's platform founder badge ("kick_founder22") is a global badge and must
+        // not collapse into a channel's founder badge ("founder").
+        if (normalized.startsWith("kick_founder")) return "kick_founder"
         return when (normalized) {
             "sub", "subscription", "subscribers" -> "subscriber"
             "subgift", "sub_gift", "gift_sub", "gift_subscriber", "subscriber_gifter", "subscription_gifter", "gifter" -> "sub_gifter"
@@ -6891,13 +7103,14 @@ class KickRepository @Inject constructor(
         context.prefs().edit().putString(kickBadgeCacheKey, payload).apply()
     }
 
-    private fun restoreKickBadgeCacheFromDisk() {
+    internal fun restoreKickBadgeCacheFromDisk() {
         val raw = context.prefs().getString(kickBadgeCacheKey, null) ?: return
         runCatching {
             json.parseToJsonElement(raw).jsonObject
         }.onSuccess { root ->
             val entries = root["entries"] as? JsonObject
             entries?.forEach { (key, value) ->
+                if (isStaleChannelFounderBadgeKey(key)) return@forEach
                 val url = (value as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@forEach
                 if (isFallbackBadgeUrl(url)) return@forEach
                 kickBadgeUrls[key] = url

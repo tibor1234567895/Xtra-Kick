@@ -224,6 +224,7 @@ object KickFeatureParsingUtils {
         return when {
             normalized.contains("moderator") || normalized == "mod" || normalized == "mods" -> "moderator"
             normalized.contains("verified") -> "verified"
+            normalized.startsWith("kick_founder") -> "kick_founder"
             normalized.contains("founder") -> "founder"
             normalized.contains("vip") -> "vip"
             normalized.contains("staff") || normalized.contains("admin") -> "staff"

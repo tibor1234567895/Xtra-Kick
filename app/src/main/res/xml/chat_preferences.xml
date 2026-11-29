@@ -40,6 +40,16 @@
         app:useSimpleSummaryProvider="true" />
 
     <SeekBarPreference
+        android:defaultValue="3"
+        android:key="chat_message_spacing"
+        android:max="12"
+        android:title="@string/chat_message_spacing"
+        app:iconSpaceReserved="false"
+        app:min="0"
+        app:showSeekBarValue="true"
+        app:singleLineTitle="false" />
+
+    <SeekBarPreference
         android:defaultValue="30"
         android:key="chatWidth"
         android:persistent="false"
@@ -316,11 +326,30 @@
         app:iconSpaceReserved="false"
         app:singleLineTitle="false" />
 
+    <SeekBarPreference
+        android:defaultValue="34"
+        android:dependency="chat_quick_emotes"
+        android:key="chat_quick_emotes_size"
+        android:max="56"
+        android:title="@string/quick_emotes_bar_size"
+        app:iconSpaceReserved="false"
+        app:min="24"
+        app:showSeekBarValue="true"
+        app:singleLineTitle="false" />
+
     <SwitchPreferenceCompat
         android:defaultValue="true"
         android:key="chat_render_input_emotes"
         android:summary="@string/render_input_emotes_summary"
         android:title="@string/render_input_emotes"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="false"
+        android:key="chat_keep_keyboard_open"
+        android:summary="@string/chat_keep_keyboard_open_summary"
+        android:title="@string/chat_keep_keyboard_open"
         app:iconSpaceReserved="false"
         app:singleLineTitle="false" />
 

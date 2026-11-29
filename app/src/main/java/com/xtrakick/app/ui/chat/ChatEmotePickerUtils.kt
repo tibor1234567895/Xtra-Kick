@@ -38,7 +38,11 @@ object ChatEmotePickerUtils {
         emoteLookup: Map<String, Emote>,
     ): List<Emote> {
         return recentEmotes
-            .sortedByDescending { it.usedAt }
+            .sortedWith(
+                compareBy<RecentEmote> { if (it.isPinned) 0 else 1 }
+                    .thenBy { it.pinOrder ?: Int.MAX_VALUE }
+                    .thenByDescending { it.usedAt }
+            )
             .mapNotNull { recentEmote -> emoteLookup[recentEmote.name] }
             .distinctBy { it.name }
     }

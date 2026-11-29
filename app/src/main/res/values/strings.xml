@@ -202,8 +202,33 @@
     <string name="quick_emotes_bar_summary">Show your recently used emotes in a bar above the chat input</string>
     <string name="quick_emotes_instant_send">Instant emote send</string>
     <string name="quick_emotes_instant_send_summary">Tap a quick emote to send it immediately. Turn off to add it to your message instead</string>
+    <string name="quick_emotes_bar_size">Quick emotes bar size</string>
     <string name="render_input_emotes">Render emotes in message input</string>
     <string name="render_input_emotes_summary">Show emote images instead of plain names while typing a message</string>
+    <string name="chat_keep_keyboard_open">Keep keyboard open after sending</string>
+    <string name="chat_keep_keyboard_open_summary">Keep the keyboard and text field active after sending a chat message</string>
+    <string name="chat_message_spacing">Message spacing</string>
+    <string name="chat_identity_title">Chat identity</string>
+    <string name="chat_identity_subtitle">Customize your badges and username color</string>
+    <string name="chat_identity_edit">Edit</string>
+    <string name="chat_identity_loading">Loading chat identity…</string>
+    <string name="chat_identity_load_failed">Could not load chat identity for this channel.</string>
+    <string name="chat_identity_preview_sample">Hello chat!</string>
+    <string name="chat_identity_preview_format" translatable="false">: %1$s</string>
+    <string name="chat_identity_default_username">You</string>
+    <string name="chat_identity_color_title">Username color</string>
+    <string name="chat_identity_badges_title">Badges</string>
+    <string name="chat_identity_badges_limit_hint">Select up to %1$d badges per section to display in chat.</string>
+    <string name="chat_identity_badges_limit_reached">You can select up to %1$d badges in this section.</string>
+    <string name="chat_identity_no_badges">No badges available for this channel.</string>
+    <string name="chat_identity_global_badges">Global badges</string>
+    <string name="chat_identity_channel_badges">Channel badges</string>
+    <string name="chat_identity_badge_locked">Always shown</string>
+    <string name="chat_identity_badge_active">Selected</string>
+    <string name="chat_identity_save">Save</string>
+    <string name="chat_identity_saving">Saving…</string>
+    <string name="chat_identity_saved">Chat identity updated</string>
+    <string name="chat_identity_save_failed">Could not update chat identity</string>
     <string name="last_broadcast_date">Last broadcast %s</string>
     <string name="followed_at">Followed at %s</string>
     <string name="following_label">Following</string>
@@ -1239,6 +1264,13 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="language_german" translatable="false">Deutsch</string>
     <string name="language_turkish" translatable="false">Türkçe</string>
     <string name="emote_section_recent">Recent</string>
+    <string name="emote_recent_clear">Clear</string>
+    <string name="emote_recent_clear_title">Clear recent emotes?</string>
+    <string name="emote_recent_clear_message">Removes unpinned recent emotes. Pinned emotes will stay.</string>
+    <string name="emote_pin_to_start">Pin emote</string>
+    <string name="emote_unpin">Unpin emote</string>
+    <string name="emote_move_to_front">Move to first</string>
+    <string name="emote_remove_from_recent">Remove from recent</string>
     <string name="emote_section_collectibles">Collectibles</string>
     <string name="emote_section_global">Global</string>
     <string name="widget_live_badge">LIVE</string>

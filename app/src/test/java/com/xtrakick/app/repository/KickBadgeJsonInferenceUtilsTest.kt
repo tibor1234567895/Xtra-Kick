@@ -19,6 +19,12 @@ class KickBadgeJsonInferenceUtilsTest {
     }
 
     @Test
+    fun `keeps platform founder badge separate from channel founder badge`() {
+        assertEquals("kick_founder", inferKickBadgeTypeFromJsonPath(listOf("badges", "kick_founder22")))
+        assertEquals("founder", inferKickBadgeTypeFromJsonPath(listOf("badges", "founder")))
+    }
+
+    @Test
     fun `returns null for non badge paths`() {
         assertNull(inferKickBadgeTypeFromJsonPath(listOf("chatroom", "users", "0")))
     }

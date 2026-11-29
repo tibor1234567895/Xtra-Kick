@@ -20,6 +20,8 @@ import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.request.target
+import coil3.size.Dimension
+import coil3.size.Size
 import com.xtrakick.app.BuildConfig
 import com.xtrakick.app.model.chat.Emote
 import com.xtrakick.app.ui.view.CenteredImageSpan
@@ -221,7 +223,7 @@ class InputEmoteRenderer(
     ) {
         val builder = ImageRequest.Builder(context)
             .data(url)
-            .size(sizePx, sizePx)
+            .size(Size(Dimension.Undefined, Dimension(sizePx)))
             .crossfade(false)
             .httpHeaders(NetworkHeaders.Builder().apply { add("User-Agent", "Xtra/" + BuildConfig.VERSION_NAME) }.build())
             .target(
@@ -279,7 +281,15 @@ class InputEmoteRenderer(
         // Two in-flight loads for the same repeated token can both land here before
         // the next full re-scan; never stack a second span over an already-spanned range.
         if (editable.getSpans(start, end, ImageSpan::class.java).isNotEmpty()) return
-        drawable.bounds = Rect(0, 0, sizePx, sizePx)
+        val intrinsicWidth = drawable.intrinsicWidth
+        val intrinsicHeight = drawable.intrinsicHeight
+        val widthPx = if (intrinsicWidth > 0 && intrinsicHeight > 0) {
+            ((sizePx.toFloat() * intrinsicWidth) / intrinsicHeight).toInt()
+                .coerceIn((sizePx / 2).coerceAtLeast(1), sizePx * MAX_WIDE_ASPECT_RATIO)
+        } else {
+            sizePx
+        }
+        drawable.bounds = Rect(0, 0, widthPx, sizePx)
         editable.setSpan(CenteredImageSpan(drawable), start, end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
         (drawable as? Animatable)?.let { animation ->
             if (animationsFrozen || !editText.isShown) animation.stop() else animation.start()
@@ -297,6 +307,7 @@ class InputEmoteRenderer(
     companion object {
         /** Emote image height relative to the input text size. */
         private const val EMOTE_SCALE = 1.25f
+        private const val MAX_WIDE_ASPECT_RATIO = 4
 
         private const val DRAWABLE_CACHE_MAX = 48
     }

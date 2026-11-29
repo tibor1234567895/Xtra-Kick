@@ -57,6 +57,29 @@ class ChatEmotePickerUtilsTest {
     }
 
     @Test
+    fun testResolveRecentEmotes_pinsAppearFirstInPinOrderThenRecentsByUsedAt() {
+        val lookup = mapOf(
+            "PinFirst" to Emote(name = "PinFirst", kickId = "1"),
+            "PinSecond" to Emote(name = "PinSecond", kickId = "2"),
+            "RecentNew" to Emote(name = "RecentNew", kickId = "3"),
+            "RecentOld" to Emote(name = "RecentOld", kickId = "4"),
+        )
+        val recent = listOf(
+            RecentEmote("RecentOld", usedAt = 100L),
+            RecentEmote("PinSecond", usedAt = 500L, pinOrder = 2),
+            RecentEmote("RecentNew", usedAt = 900L),
+            RecentEmote("PinFirst", usedAt = 10L, pinOrder = 0),
+        )
+
+        val resolved = ChatEmotePickerUtils.resolveRecentEmotes(recent, lookup)
+
+        assertEquals(
+            listOf("PinFirst", "PinSecond", "RecentNew", "RecentOld"),
+            resolved.map { it.name },
+        )
+    }
+
+    @Test
     fun lookupKeepsFirstNamedEmoteInProviderOrder() {
         val user = Emote(name = "Shared", kickId = "user")
         val firstKick = Emote(name = "Kick", kickId = "first")

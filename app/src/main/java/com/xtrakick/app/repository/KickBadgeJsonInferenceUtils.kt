@@ -30,6 +30,7 @@ private fun inferKickBadgeTypeFromPathSegment(segment: String): String? {
         normalized in SUBSCRIBER_KEYWORDS -> "subscriber"
         normalized in FOUNDER_KEYWORDS -> "founder"
         normalized in SUB_GIFTER_KEYWORDS -> "sub_gifter"
+        normalized.startsWith("kick_founder") -> "kick_founder"
         normalized.contains("founder") -> "founder"
         normalized.contains("gift") && normalized.contains("sub") -> "sub_gifter"
         normalized.contains("gifter") -> "sub_gifter"

@@ -102,7 +102,66 @@ class FollowedVideosDataSourceTest {
         assertNull(retried.nextKey)
     }
 
-    @Test fun largeFollowListsUseAtMostThreeRequestsAndDoNotSkipChannels() = runBlocking {
+    @Test fun reportsCursorFailureWhileFillingTheInitialPage() = runBlocking {
+        var partial = false
+        val source = FollowedVideosDataSource(
+            loadFollows = { listOf(LocalFollowChannel(userLogin = "a")) },
+            loadPage = { _, cursor ->
+                if (cursor != null) throw IOException("cursor failed")
+                page(video("a3", 3), cursor = "next")
+            }, onPartialFailure = { partial = it }, failureMessage = "failed",
+        )
+        val result = source.load(refresh()) as PagingSource.LoadResult.Page
+        assertEquals(listOf("a3"), result.data.map { it.id })
+        assertTrue(partial)
+    }
+
+    @Test fun failedCursorWithNoCompletedVideosReturnsAnErrorAndCanRetry() = runBlocking {
+        var fail = true
+        val source = FollowedVideosDataSource(
+            loadFollows = { listOf(LocalFollowChannel(userLogin = "a")) },
+            loadPage = { _, cursor ->
+                if (cursor == null) page(Video(id = "live", isLive = true), cursor = "next")
+                else if (fail) throw IOException("cursor failed") else page(video("a3", 3))
+            }, onPartialFailure = {}, failureMessage = "failed",
+        )
+        assertTrue(source.load(refresh()) is PagingSource.LoadResult.Error)
+        fail = false
+        val retried = source.load(refresh()) as PagingSource.LoadResult.Page
+        assertEquals(listOf("a3"), retried.data.map { it.id })
+    }
+
+    @Test fun successfulCursorPagesDoNotDiluteTheFailedChannelCount() = runBlocking {
+        var partial = false
+        val source = FollowedVideosDataSource(
+            loadFollows = { listOf(LocalFollowChannel(userLogin = "a")) },
+            loadPage = { _, cursor ->
+                val index = cursor?.toInt() ?: 0
+                if (index == 5) throw IOException("cursor failed")
+                page(video("a$index", 25 - index), cursor = (index + 1).toString())
+            }, onPartialFailure = { partial = it }, failureMessage = "failed",
+        )
+        val result = source.load(refresh(10)) as PagingSource.LoadResult.Page
+        assertEquals((0..4).map { "a$it" }, result.data.map { it.id })
+        assertTrue(partial)
+    }
+
+    @Test fun initialFailureDoesNotHideCompletedVideosBehindAnotherChannelsLiveOnlyPage() = runBlocking {
+        var partial = false
+        val source = FollowedVideosDataSource(
+            loadFollows = { listOf(LocalFollowChannel(userLogin = "a"), LocalFollowChannel(userLogin = "b")) },
+            loadPage = { follow, cursor ->
+                if (follow.userLogin == "a") throw IOException("channel failed")
+                if (cursor == null) page(Video(id = "live", isLive = true), cursor = "next")
+                else page(video("b3", 3))
+            }, onPartialFailure = { partial = it }, failureMessage = "failed",
+        )
+        val result = source.load(refresh()) as PagingSource.LoadResult.Page
+        assertEquals(listOf("b3"), result.data.map { it.id })
+        assertTrue(partial)
+    }
+
+    @Test fun largeFollowListsRespectConcurrencyCapAndDoNotSkipChannels() = runBlocking {
         val active = AtomicInteger()
         val peak = AtomicInteger()
         val calls = AtomicInteger()
@@ -120,7 +179,23 @@ class FollowedVideosDataSourceTest {
         val result = source.load(refresh(150)) as PagingSource.LoadResult.Page
         assertEquals(120, result.data.size)
         assertEquals(120, calls.get())
-        assertTrue(peak.get() <= 3)
+        assertTrue(peak.get() <= FollowedVideosDataSource.MAX_CONCURRENT_REQUESTS)
+    }
+
+    @Test fun isolatedChannelFailureInLargeFollowListDoesNotTriggerPartialFailureBanner() = runBlocking {
+        var partial = false
+        val source = FollowedVideosDataSource(
+            loadFollows = { (1..20).map { LocalFollowChannel(userLogin = "channel$it") } },
+            loadPage = { follow, _ ->
+                if (follow.userLogin == "channel1") throw IOException("404")
+                page(video(follow.userLogin!!, 1))
+            },
+            onPartialFailure = { partial = it },
+            failureMessage = "failed",
+        )
+        val result = source.load(refresh(30)) as PagingSource.LoadResult.Page
+        assertEquals(19, result.data.size)
+        assertFalse(partial)
     }
 
     @Test fun emptyAndFailedFeedsHaveDifferentResultsAndRepeatedCursorsTerminate() = runBlocking {

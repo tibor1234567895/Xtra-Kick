@@ -27,6 +27,23 @@
             android:maxLines="1"
             android:textAppearance="?attr/textAppearanceTitleSmall" />
 
+        <TextView
+            android:id="@+id/sectionAction"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:clickable="true"
+            android:focusable="true"
+            android:minHeight="32dp"
+            android:gravity="center"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:text="@string/emote_recent_clear"
+            android:textAppearance="?attr/textAppearanceLabelLarge"
+            android:textColor="?attr/colorPrimary"
+            android:visibility="gone" />
+
         <ImageView
             android:id="@+id/sectionChevron"
             android:layout_width="20dp"

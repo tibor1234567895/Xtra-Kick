@@ -16,7 +16,11 @@ class RecentEmote(
     val name: String,
     @ColumnInfo(name = "used_at")
     val usedAt: Long,
+    @ColumnInfo(name = "pin_order")
+    val pinOrder: Int? = null,
 ) {
+    val isPinned: Boolean
+        get() = pinOrder != null
 
     companion object {
         const val MAX_SIZE = 50

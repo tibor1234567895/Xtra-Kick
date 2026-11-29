@@ -345,6 +345,11 @@ class DatabaseModule {
                         db.execSQL("INSERT OR REPLACE INTO `video_position_aliases` (`alias`, `videoId`) SELECT `uuid`, `id` FROM `video_positions` WHERE `uuid` IS NOT NULL")
                     }
                 },
+                object : Migration(40, 41) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        addColumnIfMissing(db, "recent_emotes", "pin_order", "INTEGER DEFAULT NULL")
+                    }
+                },
             )
             // Migrations only cover 9->38, and schemas/ still holds snapshots for 1, 2 and 8.
             // A database at any of those versions would throw on first open. No installed base

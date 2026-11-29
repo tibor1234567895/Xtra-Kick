@@ -1,11 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ImageView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="28dp"
-    android:layout_height="28dp"
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="wrap_content"
+    android:layout_height="34dp"
     android:layout_marginTop="4dp"
     android:layout_marginBottom="4dp"
     android:layout_marginStart="3dp"
     android:layout_marginLeft="3dp"
     android:layout_marginEnd="3dp"
-    android:layout_marginRight="3dp"
-    android:contentDescription="@null" />
+    android:layout_marginRight="3dp">
+
+    <ImageView
+        android:id="@+id/emoteImage"
+        android:layout_width="wrap_content"
+        android:layout_height="match_parent"
+        android:adjustViewBounds="true"
+        android:scaleType="fitCenter"
+        android:contentDescription="@null" />
+
+    <ImageView
+        android:id="@+id/pinIndicator"
+        android:layout_width="11dp"
+        android:layout_height="11dp"
+        android:layout_gravity="top|end"
+        android:contentDescription="@null"
+        android:importantForAccessibility="no"
+        android:src="@drawable/outline_push_pin_black_24"
+        android:visibility="gone"
+        app:tint="?attr/colorPrimary" />
+</FrameLayout>

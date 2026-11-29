@@ -31,12 +31,16 @@ class FollowedVideosDataSource(
         val videos: ArrayDeque<TimedVideo> = ArrayDeque(),
         var cursor: String? = null,
         var exhausted: Boolean = false,
+        var failed: Boolean = false,
         val visited: MutableSet<String?> = mutableSetOf(),
     ) {
         fun copyForLoad() = copy(videos = ArrayDeque(videos), visited = visited.toMutableSet())
     }
 
     companion object {
+        const val MAX_CONCURRENT_REQUESTS = 8
+        private const val PARTIAL_FAILURE_MIN_PERCENT = 25
+
         val NEWEST_FIRST: Comparator<Video> = compareByDescending<Video> {
             it.uploadDate?.let(KickApiHelper::parseIso8601DateUTC) ?: Long.MIN_VALUE
         }.thenBy { it.uuid ?: it.id.orEmpty() }
@@ -49,11 +53,16 @@ class FollowedVideosDataSource(
             uploadedAt = uploadDate?.let(KickApiHelper::parseIso8601DateUTC) ?: Long.MIN_VALUE,
             tieKey = uuid ?: id.orEmpty(),
         )
+
+        internal fun shouldReportPartialFailure(failedCount: Int, totalCount: Int): Boolean {
+            if (failedCount <= 0 || totalCount <= 0) return false
+            return failedCount * 100 >= totalCount * PARTIAL_FAILURE_MIN_PERCENT
+        }
     }
 
     private var channels: List<Channel>? = null
     private var emitted = emptySet<String>()
-    private val requests = Semaphore(3)
+    private val requests = Semaphore(MAX_CONCURRENT_REQUESTS)
 
     override suspend fun load(params: LoadParams<Int>): LoadResult<Int, Video> {
         if (params is LoadParams.Prepend) return LoadResult.Page(emptyList(), null, params.key)
@@ -62,7 +71,6 @@ class FollowedVideosDataSource(
             val working = channels?.map { it.copyForLoad() } ?: loadFollows()
                 .filter { !it.userLogin.isNullOrBlank() }
                 .distinctBy { it.userLogin!!.trim().lowercase(Locale.ROOT) }.map { Channel(it) }
-            var partialFailure = false
             suspend fun fillEmptyChannels() {
                 val empty = working.filter { it.videos.isEmpty() && !it.exhausted }
                 if (empty.isEmpty()) return
@@ -78,7 +86,8 @@ class FollowedVideosDataSource(
                                 } catch (error: Exception) {
                                     if (!initial) throw error
                                     channel.exhausted = true
-                                    return@withPermit false
+                                    channel.failed = true
+                                    return@withPermit
                                 }
                                 channel.visited.add(cursor)
                                 channel.videos.addAll(
@@ -88,16 +97,11 @@ class FollowedVideosDataSource(
                                 )
                                 channel.cursor = result.page.nextCursor?.takeIf { it.isNotBlank() && it !in channel.visited }
                                 channel.exhausted = channel.cursor == null
-                                !result.stale
+                                channel.failed = channel.failed || result.stale
                             }
                         }
-                    }.awaitAll().also { results -> if (results.any { !it }) partialFailure = true }
+                    }.awaitAll()
                 }
-            }
-            fillEmptyChannels()
-            val allChannelsEmpty = working.isNotEmpty() && working.all { it.videos.isEmpty() }
-            if (initial && allChannelsEmpty && partialFailure) {
-                throw IOException(failureMessage)
             }
             val seen = emitted.toMutableSet()
             val videos = mutableListOf<Video>()
@@ -120,10 +124,14 @@ class FollowedVideosDataSource(
                     break
                 }
             }
+            val failedCount = working.count { it.failed }
+            if (initial && videos.isEmpty() && failedCount > 0) {
+                throw IOException(failureMessage)
+            }
             channels = working
             emitted = seen
             if (initial) {
-                onPartialFailure(partialFailure)
+                onPartialFailure(shouldReportPartialFailure(failedCount, working.size))
                 onInitialLoaded()
             }
             val next = if (working.any { it.videos.isNotEmpty() || !it.exhausted }) (params.key ?: 0) + videos.size else null
