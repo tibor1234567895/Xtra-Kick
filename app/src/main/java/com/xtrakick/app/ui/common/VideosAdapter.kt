@@ -47,7 +47,8 @@ class VideosAdapter(
             oldItem.viewCount == newItem.viewCount &&
                     oldItem.thumbnailUrl == newItem.thumbnailUrl &&
                     oldItem.title == newItem.title &&
-                    oldItem.duration == newItem.duration
+                    oldItem.duration == newItem.duration && oldItem.isLive == newItem.isLive &&
+                    oldItem.uuid == newItem.uuid && oldItem.videoRecordId == newItem.videoRecordId
     }) {
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PagingViewHolder {
@@ -59,15 +60,17 @@ class VideosAdapter(
         holder.bind(getItem(position))
     }
 
-    private var positionsById: Map<Long, Long> = emptyMap()
+    private var positionsById: Map<String, VideoPosition> = emptyMap()
 
     fun setVideoPositions(positions: List<VideoPosition>) {
         val previous = positionsById
-        positionsById = positions.asReversed().associate { it.id to it.position }
+        positionsById = VideoPosition.index(positions)
         if (positionsById == previous) return
         for (index in 0 until itemCount) {
-            val id = peek(index)?.id?.toLongOrNull() ?: continue
-            if (previous[id] != positionsById[id]) notifyItemChanged(index)
+            val item = peek(index) ?: continue
+            val oldPosition = VideoPosition.findPosition(previous, item.id, item.uuid, item.videoRecordId)
+            val newPosition = VideoPosition.findPosition(positionsById, item.id, item.uuid, item.videoRecordId)
+            if (oldPosition != newPosition) notifyItemChanged(index)
         }
     }
 
@@ -87,10 +90,10 @@ class VideosAdapter(
             with(binding) {
                 if (item != null) {
                     val context = fragment.requireContext()
-                    val getDuration = item.duration?.let { KickApiHelper.getDuration(it) }
-                    val position = item.id?.toLongOrNull()?.let(positionsById::get)
+                    val getDuration = item.duration?.takeUnless { item.isLive }?.let { KickApiHelper.getDuration(it) }?.takeIf { it > 0L }
+                    val position = VideoPosition.findPosition(positionsById, item.id, item.uuid, item.videoRecordId)
                     root.setOnClickListener {
-                        (fragment.activity as MainActivity).startVideo(item, position)
+                        (fragment.activity as MainActivity).startVideo(item, null)
                     }
                     root.setOnLongClickListener { showDownloadDialog(item); true }
                     loadThumbnail(item.thumbnail, item.channelLogo)
@@ -122,18 +125,14 @@ class VideosAdapter(
                     } else {
                         duration.visibility = View.GONE
                     }
-                    if (item.type != null) {
-                        val text = KickApiHelper.getType(context, item.type)
-                        if (text != null) {
-                            type.visibility = View.VISIBLE
-                            type.text = text
-                        } else {
-                            type.visibility = View.GONE
-                        }
+                    val typeLabel = if (item.isLive) context.getString(R.string.live) else KickApiHelper.getType(context, item.type)
+                    if (typeLabel != null) {
+                        type.visibility = View.VISIBLE
+                        type.text = typeLabel
                     } else {
                         type.visibility = View.GONE
                     }
-                    if (position != null && getDuration != null && getDuration > 0L) {
+                    if (position != null && getDuration != null) {
                         progressBar.progress = (position / (getDuration * 10)).toInt()
                         progressBar.visibility = View.VISIBLE
                     } else {

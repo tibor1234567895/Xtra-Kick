@@ -20,6 +20,7 @@ import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.following.channels.FollowedChannelsFragment
 import com.xtrakick.app.ui.following.games.FollowedGamesFragment
 import com.xtrakick.app.ui.following.streams.FollowedStreamsFragment
+import com.xtrakick.app.ui.following.videos.FollowedVideosFragment
 import com.xtrakick.app.ui.login.LoginActivity
 import com.xtrakick.app.ui.main.KickDailyRewardDialog
 import com.xtrakick.app.ui.main.MainActivity
@@ -174,6 +175,7 @@ class FollowMediaFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
                         "0" -> getString(R.string.games)
                         "1" -> getString(R.string.live)
                         "2" -> getString(R.string.channels)
+                        "3" -> getString(R.string.videos)
                         else -> getString(R.string.live)
                     }
                 }.toTypedArray().ifEmpty { arrayOf(getString(R.string.live)) })
@@ -212,11 +214,7 @@ class FollowMediaFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
                         appBar.setLiftable(false)
                         appBar.background = null
                     }
-                    if (f is Sortable) {
-                        f.setupSortBar(sortBar)
-                    } else {
-                        sortBar.root.visibility = View.GONE
-                    }
+                    syncSortBar(f)
                 }
             }, false)
             ViewCompat.setOnApplyWindowInsetsListener(view) { _, windowInsets ->
@@ -234,6 +232,7 @@ class FollowMediaFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
             "0" -> FollowedGamesFragment()
             "1" -> FollowedStreamsFragment()
             "2" -> FollowedChannelsFragment()
+            "3" -> FollowedVideosFragment()
             else -> FollowedStreamsFragment()
         }
     }
@@ -249,9 +248,19 @@ class FollowMediaFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
             transaction.add(R.id.fragmentContainer, onSpinnerItemSelected(tabs, position), tag)
         } else {
             transaction.show(fragment)
+            syncSortBar(fragment)
         }
         transaction.commit()
         previousItem = position
+    }
+
+    private fun syncSortBar(fragment: Fragment) {
+        val sortBar = _binding?.sortBar ?: return
+        if (fragment is Sortable) {
+            fragment.setupSortBar(sortBar)
+        } else {
+            sortBar.root.visibility = View.GONE
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

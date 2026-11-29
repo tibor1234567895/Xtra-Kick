@@ -8,6 +8,16 @@ import org.junit.Test
 
 class KickLinkRouterTest {
 
+    @Test fun invalidVodTimestampsFallBackToHistoryWhileExplicitZeroIsPreserved() {
+        fun offset(value: String) = (KickLinkRouter.parse("https://kick.com/video/123?t=$value") as KickLink.Video).offsetMs
+        assertEquals(0L, offset("0"))
+        assertEquals(0L, offset("0s"))
+        assertNull(offset("invalid"))
+        assertNull(offset("-1"))
+        assertNull(offset("9223372036854775807"))
+        assertNull(offset("9999999999999999999999999h"))
+    }
+
     @Test
     fun externalClipLinkPreservesTheFullIdentifier() {
         val clip = KickLinkRouter.parse("https://kick.com/capped/clips/clip_01M6AYFE19H181D7YM0R043GTE") as KickLink.Clip

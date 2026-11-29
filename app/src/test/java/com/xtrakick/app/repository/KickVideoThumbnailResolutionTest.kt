@@ -141,6 +141,8 @@ class KickVideoThumbnailResolutionTest {
         val page = repository.getChannelVideosPage("xqc", limit = 20)!!
         val finished = page.videos.single { it.id == "140270814" }
         val live = page.videos.single { it.id == "140060512" }
+        assertFalse(finished.isLive)
+        assertTrue(live.isLive)
 
         assertEquals(
             "https://web.kick.com/api/v1/videos/01a214cb-42f8-75cd-b00f-f083ea893dfd/thumbnails/20508500.jpeg?cwt=signed1",

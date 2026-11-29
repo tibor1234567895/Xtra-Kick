@@ -193,6 +193,12 @@
     <string name="user_staff">Personel</string>
     <string name="uptime">%s süredir yayında</string>
     <string name="recentMsg_enable">Son mesajları yükle</string>
+    <string name="quick_emotes_bar">Hızlı emote çubuğu</string>
+    <string name="quick_emotes_bar_summary">Son kullandığın emoteleri sohbet giriş alanının üzerinde bir çubukta gösterir</string>
+    <string name="quick_emotes_instant_send">Anında emote gönderimi</string>
+    <string name="quick_emotes_instant_send_summary">Hızlı bir emote\'e dokunarak anında gönder. Mesajına eklemek için bu seçeneği kapat</string>
+    <string name="render_input_emotes">Mesaj giriş alanında emote göster</string>
+    <string name="render_input_emotes_summary">Mesaj yazarken düz metin yerine emote görsellerini gösterir</string>
     <string name="last_broadcast_date">Son yayın %s</string>
     <string name="followed_at">Takip tarihi: %s</string>
     <string name="following_label">Takip Ediliyor</string>
@@ -1324,4 +1330,5 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="clip_sort_duration">Süre</string>
     <string name="clip_sort_recent_limit">Tarihe veya süreye göre sıralama, seçilen dönemdeki en yeni %d klibi kapsar.</string>
     <string name="cd_scroll_to_top">Yukarı kaydır</string>
+    <string name="followed_videos_partial_failure">Bazı kanallar yenilenemedi. Mevcut videolar gösteriliyor.</string>
 </resources>

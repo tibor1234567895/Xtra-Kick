@@ -1207,7 +1207,7 @@ class ChatViewModel @Inject constructor(
         }).distinctBy { it.name }
     }
 
-    private fun getEmoteLookupMap(): Map<String, Emote> {
+    fun getEmoteLookupMap(): Map<String, Emote> {
         val userEmotesCopy = synchronized(userEmotes) { userEmotes.toList() }
         return ChatEmotePickerUtils.buildEmoteLookupMap(
             userEmotes = userEmotesCopy,

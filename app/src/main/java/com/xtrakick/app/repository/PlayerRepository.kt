@@ -554,12 +554,12 @@ class PlayerRepository @Inject constructor(
 
     fun loadVideoPositions() = videoPositions.getAll()
 
-    suspend fun getVideoPosition(id: Long) = withContext(Dispatchers.IO) {
-        videoPositions.getById(id)
+    suspend fun getVideoPosition(id: String, uuid: String? = null, videoRecordId: String? = null) = withContext(Dispatchers.IO) {
+        videoPositions.getByIds(listOfNotNull(id, uuid, videoRecordId)).firstOrNull()
     }
 
-    suspend fun saveVideoPosition(position: VideoPosition) = withContext(Dispatchers.IO) {
-        videoPositions.insert(position)
+    suspend fun saveVideoPosition(position: VideoPosition, otherIds: List<String> = emptyList()) = withContext(Dispatchers.IO) {
+        videoPositions.save(position, otherIds)
     }
 
     suspend fun deleteVideoPositions() = withContext(Dispatchers.IO) {

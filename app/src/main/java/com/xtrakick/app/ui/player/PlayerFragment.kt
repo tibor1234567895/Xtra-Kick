@@ -2007,11 +2007,6 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                     clipStartTimeStr
                                 }
 
-                                if (prefs.getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
-                                    videoId.toLongOrNull()?.let { id ->
-                                        viewModel.savePosition(id, offset)
-                                    }
-                                }
                                 (requireActivity() as MainActivity).startVideo(
                                     Video(
                                         id = videoId,
@@ -2637,6 +2632,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                     targetView.visibility = View.VISIBLE
                     prefs.edit { putBoolean(AppConstants.KEY_CHAT_BAR_VISIBLE, true) }
                 }
+                chatFragment?.onChatBarVisibilityChanged()
             } else {
                 val current = prefs.getBoolean(AppConstants.KEY_CHAT_BAR_VISIBLE, true)
                 prefs.edit { putBoolean(AppConstants.KEY_CHAT_BAR_VISIBLE, !current) }
@@ -4007,13 +4003,14 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 val explicitOffset = requireArguments().getLong(KEY_OFFSET).takeIf { it != -1L }
                 val ignoreSaved = requireArguments().getBoolean(KEY_IGNORE_SAVED_POSITION)
                 if (ignoreSaved || explicitOffset != null) {
+                    viewModel.pendingVideoSeek = true
                     requireArguments().putBoolean(KEY_IGNORE_SAVED_POSITION, false)
                     requireArguments().putLong(KEY_OFFSET, -1)
                     playVideo(skipAccessToken, explicitOffset ?: 0L)
                 } else if (prefs.getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
-                    val id = requireArguments().getString(KEY_VIDEO_ID)?.toLongOrNull()
+                    val id = requireArguments().getString(KEY_VIDEO_ID)?.takeIf { it.isNotBlank() }
                     if (id != null) {
-                        viewModel.getVideoPosition(id)
+                        viewModel.getVideoPosition(id, requireArguments().getString(KEY_VIDEO_UUID), requireArguments().getString(KEY_VIDEO_RECORD_ID))
                     } else {
                         playVideo(skipAccessToken, 0L)
                     }
@@ -4593,9 +4590,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         when (videoType) {
             VIDEO -> {
                 if (prefs.getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
-                    requireArguments().getString(KEY_VIDEO_ID)?.toLongOrNull()?.let { id ->
+                    requireArguments().getString(KEY_VIDEO_ID)?.takeIf { it.isNotBlank() }?.let { id ->
                         getChatPosition()?.let { position ->
-                            viewModel.saveVideoPosition(id, position)
+                            viewModel.saveVideoPosition(id, position, requireArguments().getString(KEY_VIDEO_UUID), requireArguments().getString(KEY_VIDEO_RECORD_ID))
                         }
                     }
                 }
@@ -5012,6 +5009,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             KEY_TYPE to VIDEO,
             KEY_VIDEO_ID to item.id,
             KEY_VIDEO_UUID to (item.uuid ?: item.slug),
+            KEY_VIDEO_RECORD_ID to item.videoRecordId,
             KEY_VOD_ID to item.vodId,
             KEY_VIDEO_SOURCE to (item.source ?: AppConstants.KICK),
             KEY_TITLE to item.title,
@@ -5176,6 +5174,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         protected const val KEY_FORCE_STANDARD_LIVE_ENGINE = "forceStandardLiveEngine"
         protected const val KEY_VIDEO_ID = "videoId"
         protected const val KEY_VIDEO_UUID = "videoUuid"
+        protected const val KEY_VIDEO_RECORD_ID = "videoRecordId"
         protected const val KEY_VOD_ID = "vodId"
         protected const val KEY_VIDEO_SOURCE = "videoSource"
         protected const val KEY_CLIP_REPLAY_START_TIME = "clipReplayStartTime"

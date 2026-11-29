@@ -177,6 +177,16 @@
                 android:contentDescription="@string/close" />
         </LinearLayout>
 
+        <androidx.recyclerview.widget.RecyclerView
+            android:id="@+id/quickEmotesBar"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/quick_emotes_bar_background"
+            android:clipToPadding="false"
+            android:overScrollMode="ifContentScrolls"
+            android:visibility="gone"
+            tools:visibility="visible" />
+
         <LinearLayout
             android:id="@+id/messageView"
             android:layout_width="match_parent"

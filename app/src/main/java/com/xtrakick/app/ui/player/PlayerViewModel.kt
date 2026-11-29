@@ -68,6 +68,7 @@ class PlayerViewModel @Inject constructor(
     val videoUploadDate = MutableStateFlow<String?>(null)
     var backupQualities: List<String>? = null
     var playbackPosition: Long? = null
+    var pendingVideoSeek = false
     val savedPosition = MutableStateFlow<Long?>(null)
     val isBookmarked = MutableStateFlow<Boolean?>(null)
     var shouldRetry = true
@@ -434,26 +435,23 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    fun getVideoPosition(id: Long) {
+    fun getVideoPosition(id: String, uuid: String? = null, videoRecordId: String? = null) {
         viewModelScope.launch {
-            savedPosition.value = playerRepository.getVideoPosition(id)?.position ?: 0
+            savedPosition.value = playerRepository.getVideoPosition(id, uuid, videoRecordId)?.position ?: 0
         }
     }
 
-    fun saveVideoPosition(id: Long, position: Long) {
+    fun saveVideoPosition(id: String, position: Long, uuid: String? = null, videoRecordId: String? = null) {
         if (loaded.value) {
+            val saved = VideoPosition(id, position, uuid)
             viewModelScope.launch {
-                playerRepository.saveVideoPosition(VideoPosition(id, position))
+                playerRepository.saveVideoPosition(saved, listOfNotNull(videoRecordId))
             }
         }
     }
 
     val resolutionChangeFlow = playerRepository.resolutionChangeFlow
     val qualityChangeFlow = playerRepository.qualityChangeFlow
-
-    suspend fun savePosition(id: Long, position: Long) {
-        playerRepository.saveVideoPosition(VideoPosition(id, position))
-    }
 
     fun checkBookmark(id: String) {
         viewModelScope.launch {

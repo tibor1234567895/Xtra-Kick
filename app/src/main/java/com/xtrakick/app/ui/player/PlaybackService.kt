@@ -312,6 +312,15 @@ class PlaybackService : MediaSessionService() {
     private var backgroundPrepareRetryCount = 0
     private var videoId: Long? = null
     private var currentVideoIdString: String? = null
+    private var currentVideoUuid: String? = null
+    private var currentVideoRecordId: String? = null
+
+    private fun clearCurrentVideo() {
+        videoId = null
+        currentVideoIdString = null
+        currentVideoUuid = null
+        currentVideoRecordId = null
+    }
     private var playbackUsageId: String? = null
     private var offlineVideoId: Int? = null
     private lateinit var activeLatencyConfig: LiveLatencyConfig
@@ -698,7 +707,7 @@ class PlaybackService : MediaSessionService() {
                                     clearActiveLiveChannel()
                                 }
                                 stopIdleTimer()
-                                videoId = null
+                                clearCurrentVideo()
                                 offlineVideoId = null
                                 // A new stream gets its own full retry budget: a partial
                                 // count from the previous stream must not shorten it.
@@ -803,7 +812,7 @@ class PlaybackService : MediaSessionService() {
                                     ?: newId?.toString()
                                 playbackUsageId = "video:${newIdString ?: uri}"
                                 val isSameVideo = !newIdString.isNullOrBlank() && newIdString == currentVideoIdString
-                                val position = if (isSameVideo && session.player.currentMediaItem != null) {
+                                val position = if (isSameVideo && session.player.currentMediaItem != null && !customCommand.customExtras.getBoolean(FORCE_VIDEO_SEEK)) {
                                     session.player.currentPosition
                                 } else {
                                     customCommand.customExtras.getLong(PLAYBACK_POSITION)
@@ -815,6 +824,8 @@ class PlaybackService : MediaSessionService() {
                                 stopIdleTimer()
                                 videoId = newId
                                 currentVideoIdString = newIdString
+                                currentVideoUuid = customCommand.customExtras.getString(VIDEO_UUID)
+                                currentVideoRecordId = customCommand.customExtras.getString(VIDEO_RECORD_ID)
                                 offlineVideoId = null
                                 // A new item gets its own full retry budget.
                                 if (backgroundPrepareRetryCount > 0) backgroundPrepareRetryCount = 0
@@ -854,8 +865,7 @@ class PlaybackService : MediaSessionService() {
                                 val channelName = customCommand.customExtras.getString(CHANNEL_NAME)
                                 val channelLogo = customCommand.customExtras.getString(CHANNEL_LOGO)
                                 watchOwner.clearMetadata()
-                                videoId = null
-                                currentVideoIdString = null
+                                clearCurrentVideo()
                                 offlineVideoId = null
                                 prefs().edit { putString(AppConstants.LAST_PLAYBACK_ENGINE, "media3") }
                                 clearActiveLiveChannel()
@@ -915,7 +925,7 @@ class PlaybackService : MediaSessionService() {
                                 prefs().edit { putString(AppConstants.LAST_PLAYBACK_ENGINE, "media3") }
                                 clearActiveLiveChannel()
                                 stopIdleTimer()
-                                videoId = null
+                                clearCurrentVideo()
                                 offlineVideoId = newId
                                 // A new item gets its own full retry budget.
                                 if (backgroundPrepareRetryCount > 0) backgroundPrepareRetryCount = 0
@@ -1105,11 +1115,13 @@ class PlaybackService : MediaSessionService() {
         mediaSession?.player?.let { player ->
             if (!player.currentTracks.isEmpty && prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
                 val position = player.currentPosition
-                val vid = videoId
+                val vid = currentVideoIdString
+                val saved = vid?.let { VideoPosition(it, position, currentVideoUuid) }
+                val otherIds = listOfNotNull(currentVideoRecordId)
                 val offId = offlineVideoId
                 positionWriter.enqueue {
-                    if (vid != null) {
-                        playerRepository.saveVideoPosition(VideoPosition(vid, position))
+                    if (saved != null) {
+                        playerRepository.saveVideoPosition(saved, otherIds)
                     } else if (offId != null) {
                         offlineRepository.updateVideoPosition(offId, position)
                     }
@@ -1125,11 +1137,12 @@ class PlaybackService : MediaSessionService() {
                 val savedPosition = lastSavedPosition
                 if (savedPosition == null || currentPosition - savedPosition !in 0..2000) {
                     lastSavedPosition = currentPosition
-                    val vid = videoId
+                    val saved = currentVideoIdString?.let { VideoPosition(it, currentPosition, currentVideoUuid) }
+                    val otherIds = listOfNotNull(currentVideoRecordId)
                     val offId = offlineVideoId
                     positionWriter.enqueue {
-                        if (vid != null) {
-                            playerRepository.saveVideoPosition(VideoPosition(vid, currentPosition))
+                        if (saved != null) {
+                            playerRepository.saveVideoPosition(saved, otherIds)
                         } else if (offId != null) {
                             offlineRepository.updateVideoPosition(offId, currentPosition)
                         }
@@ -1333,6 +1346,9 @@ class PlaybackService : MediaSessionService() {
         const val URI = "uri"
         const val VIDEO_ID = "videoId"
         const val VIDEO_ID_STRING = "videoIdString"
+        const val VIDEO_UUID = "videoUuid"
+        const val VIDEO_RECORD_ID = "videoRecordId"
+        const val FORCE_VIDEO_SEEK = "forceVideoSeek"
         const val CLIP_ID = "clipId"
         const val PLAYBACK_POSITION = "playbackPosition"
         const val TITLE = "title"

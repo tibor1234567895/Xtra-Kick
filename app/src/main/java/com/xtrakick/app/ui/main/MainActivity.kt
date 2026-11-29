@@ -516,11 +516,6 @@ class MainActivity : BaseStateActivity() {
                                 closePlayer()
                             }
                             startVideo(video, offset, offset != null)
-                            if (prefs.getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
-                                video.id.toLongOrNull()?.let { id ->
-                                    viewModel.savePosition(id, offset ?: 0)
-                                }
-                            }
                         }
                         viewModel.video.value = null
                     }

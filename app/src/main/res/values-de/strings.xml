@@ -193,6 +193,12 @@
     <string name="user_staff">Mitarbeiter</string>
     <string name="uptime">%s online</string>
     <string name="recentMsg_enable">Kürzliche Nachrichten laden</string>
+    <string name="quick_emotes_bar">Schnell-Emote-Leiste</string>
+    <string name="quick_emotes_bar_summary">Zeigt deine zuletzt verwendeten Emotes in einer Leiste über dem Chateingabefeld</string>
+    <string name="quick_emotes_instant_send">Emotes sofort senden</string>
+    <string name="quick_emotes_instant_send_summary">Tippe auf ein Schnell-Emote, um es sofort zu senden. Deaktiviere die Option, um es stattdessen an deine Nachricht anzuhängen</string>
+    <string name="render_input_emotes">Emotes in der Nachrichteneingabe anzeigen</string>
+    <string name="render_input_emotes_summary">Zeigt beim Schreiben einer Nachricht Emote-Bilder statt reinem Text</string>
     <string name="last_broadcast_date">Letzter Stream %s</string>
     <string name="followed_at">Gefolgt seit %s</string>
     <string name="following_label">Gefolgt</string>
@@ -1322,4 +1328,5 @@
     <string name="clip_sort_duration">Dauer</string>
     <string name="clip_sort_recent_limit">Nach Datum oder Dauer lassen sich bis zu %d der neuesten Clips im gewählten Zeitraum sortieren.</string>
     <string name="cd_scroll_to_top">Nach oben scrollen</string>
+    <string name="followed_videos_partial_failure">Einige Kanäle konnten nicht aktualisiert werden. Verfügbare Videos werden angezeigt.</string>
 </resources>

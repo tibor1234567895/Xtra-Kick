@@ -26,7 +26,6 @@ import com.xtrakick.app.util.UpdateDownloadProgress
 import com.xtrakick.app.util.fetchAppUpdateResult
 import com.xtrakick.app.util.fetchAppUpdateText
 import com.xtrakick.app.util.shouldForceAppUpdateCheck
-import com.xtrakick.app.model.VideoPosition
 import com.xtrakick.app.model.kick.auth.KickBackendIntrospectRequest
 import com.xtrakick.app.model.ui.Clip
 import com.xtrakick.app.model.ui.Game
@@ -240,10 +239,6 @@ class MainViewModel @Inject constructor(
                 }
             }
         }
-    }
-
-    suspend fun savePosition(id: Long, position: Long) {
-        playerRepository.saveVideoPosition(VideoPosition(id, position))
     }
 
     fun loadClip(clipId: String?, channelLogin: String? = null) {

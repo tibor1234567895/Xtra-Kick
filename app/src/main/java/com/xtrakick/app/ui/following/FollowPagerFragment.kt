@@ -258,7 +258,9 @@ class FollowPagerFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
             viewPager.adapter = adapter
             viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) {
+                    if (tabs.getOrNull(position) == "3") sortBar.root.visibility = View.GONE
                     viewPager.doOnLayout {
+                        if (viewPager.currentItem != position) return@doOnLayout
                         childFragmentManager.findFragmentByTag("f${position}")?.let { fragment ->
                             if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
                                 fragment.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
@@ -293,6 +295,7 @@ class FollowPagerFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
                     "0" -> getString(R.string.games)
                     "1" -> getString(R.string.live)
                     "2" -> getString(R.string.channels)
+                    "3" -> getString(R.string.videos)
                     else -> getString(R.string.live)
                 }
             }.attach()

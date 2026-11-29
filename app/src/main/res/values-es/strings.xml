@@ -193,6 +193,12 @@
     <string name="user_staff">Staff</string>
     <string name="uptime">%s en vivo</string>
     <string name="recentMsg_enable">Cargar mensajes recientes</string>
+    <string name="quick_emotes_bar">Barra de emotes rápidos</string>
+    <string name="quick_emotes_bar_summary">Muestra tus emotes usados recientemente en una barra sobre el campo de chat</string>
+    <string name="quick_emotes_instant_send">Envío instantáneo de emotes</string>
+    <string name="quick_emotes_instant_send_summary">Toca un emote rápido para enviarlo al instante. Desactívalo para añadirlo a tu mensaje</string>
+    <string name="render_input_emotes">Mostrar emotes en el campo de mensaje</string>
+    <string name="render_input_emotes_summary">Muestra las imágenes de los emotes en lugar de texto mientras escribes un mensaje</string>
     <string name="last_broadcast_date">Última transmisión %s</string>
     <string name="followed_at">Seguido el %s</string>
     <string name="following_label">Siguiendo</string>
@@ -1329,4 +1335,5 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="clip_sort_duration">Duración</string>
     <string name="clip_sort_recent_limit">Por fecha o duración se ordenan hasta %d clips recientes del periodo seleccionado.</string>
     <string name="cd_scroll_to_top">Volver arriba</string>
+    <string name="followed_videos_partial_failure">No se pudieron actualizar algunos canales. Se muestran los vídeos disponibles.</string>
 </resources>

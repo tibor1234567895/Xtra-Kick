@@ -218,10 +218,22 @@ object KickLinkRouter {
         return null
     }
 
+    private val offsetRegex = Regex("(?:(\\d+)h)?(?:(\\d+)m)?(?:(\\d+)s)?", RegexOption.IGNORE_CASE)
+
     private fun extractOffsetMs(params: Map<String, String>): Long? {
-        val timeParam = params["t"] ?: params["time"] ?: return null
-        val durationSec = KickApiHelper.getDuration(timeParam)
-        return if (durationSec != null && durationSec >= 0) durationSec * 1000L else null
+        val timeParam = (params["t"] ?: params["time"])?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return try {
+            val seconds = if (timeParam.all { it.isDigit() }) {
+                timeParam.toLongOrNull() ?: return null
+            } else {
+                val match = offsetRegex.matchEntire(timeParam) ?: return null
+                val parts = match.groupValues.drop(1).map { it.ifEmpty { "0" }.toLongOrNull() ?: return null }
+                Math.addExact(Math.addExact(Math.multiplyExact(parts[0], 3600L), Math.multiplyExact(parts[1], 60L)), parts[2])
+            }
+            Math.multiplyExact(seconds, 1000L)
+        } catch (_: ArithmeticException) {
+            null
+        }
     }
 
     private fun isValidIdentifier(id: String): Boolean {

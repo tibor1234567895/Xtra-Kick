@@ -2959,6 +2959,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             settleChatOpen(open = true, animate = !isPortrait)
             targetView?.visibility = View.VISIBLE
             prefs.edit { putBoolean(AppConstants.KEY_CHAT_BAR_VISIBLE, true) }
+            chatFrag?.onChatBarVisibilityChanged()
             return
         }
         if (targetView != null) {
@@ -2978,6 +2979,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
                 targetView.visibility = View.VISIBLE
                 prefs.edit { putBoolean(AppConstants.KEY_CHAT_BAR_VISIBLE, true) }
             }
+            chatFrag?.onChatBarVisibilityChanged()
         } else {
             val currentlyVisible = prefs.getBoolean(AppConstants.KEY_CHAT_BAR_VISIBLE, true)
             prefs.edit { putBoolean(AppConstants.KEY_CHAT_BAR_VISIBLE, !currentlyVisible) }

@@ -152,6 +152,25 @@ class Media3FragmentTest {
         target.networkMonitor = com.xtrakick.app.util.NetworkMonitor(appContext)
     }
 
+    @Test fun explicitVodSeekAndUuidAreSentOnceAndDoNotAffectQualityChanges() {
+        attachForModeChanges()
+        fragment.arguments = Bundle().apply {
+            putString("videoId", "123")
+            putString("videoUuid", "video-uuid")
+            putString("videoRecordId", "456")
+        }
+        playbackModel.pendingVideoSeek = true
+        fragment.startVideo("https://stream.kick.com/vod/master.m3u8", 0L, true)
+        val first = playback.commands.last { it.customAction == PlaybackService.START_VIDEO }.customExtras
+        assertTrue(first.getBoolean(PlaybackService.FORCE_VIDEO_SEEK))
+        assertEquals("video-uuid", first.getString(PlaybackService.VIDEO_UUID))
+        assertEquals("456", first.getString(PlaybackService.VIDEO_RECORD_ID))
+        assertEquals(0L, first.getLong(PlaybackService.PLAYBACK_POSITION))
+        assertFalse(playbackModel.pendingVideoSeek)
+        fragment.startVideo("https://stream.kick.com/vod/master.m3u8", 1000L, true)
+        assertFalse(playback.commands.last().customExtras.getBoolean(PlaybackService.FORCE_VIDEO_SEEK))
+    }
+
     @Test
     @Config(sdk = [28])
     fun restoringChatOnlyStopsPlaybackWithoutRestartingItsClock() {

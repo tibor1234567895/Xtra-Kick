@@ -171,6 +171,8 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     private var lastMessageDialogOpenedAt = 0L
     private var showChatStatus = false
     private var recentEmotes = emptyList<RecentEmote>()
+    private var quickEmotesAdapter: QuickEmotesAdapter? = null
+    private var inputEmoteRenderer: InputEmoteRenderer? = null
     private var delayBadgeActive = false
     private var roomModeBadgeText: String? = null
     private var lastRoomStateSignature: String? = null
@@ -202,8 +204,13 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         if (key in LIVE_CHAT_RENDER_SETTING_KEYS) {
             refreshLiveChatRenderSettings()
         }
-        if (key == AppConstants.CHAT_DISABLE_GIFT_TRAIN_BANNER) {
-            viewModel.dismissGiftTrain()
+        when (key) {
+            AppConstants.CHAT_QUICK_EMOTES -> updateQuickEmotesBar()
+            AppConstants.CHAT_RENDER_INPUT_EMOTES -> inputEmoteRenderer?.setEnabled(
+                messagingEnabled && requireContext().prefs().getBoolean(AppConstants.CHAT_RENDER_INPUT_EMOTES, true)
+            )
+            AppConstants.CHAT_IMAGE_QUALITY -> refreshQuickEmotes()
+            AppConstants.CHAT_DISABLE_GIFT_TRAIN_BANNER -> viewModel.dismissGiftTrain()
         }
     }
 
@@ -1979,6 +1986,13 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         updateAutoComplete(text)
                     })
                     editText.setTokenizer(spaceTokenizer)
+                    inputEmoteRenderer?.detach()
+                    inputEmoteRenderer = InputEmoteRenderer(
+                        fragment = this@ChatFragment,
+                        editText = editText,
+                        emoteQuality = requireContext().prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4",
+                        lookup = { viewModel.getEmoteLookupMap() },
+                    ).also { it.attach() }
                     editText.setOnKeyListener { _, keyCode, event ->
                         if (event.action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_ENTER) {
                             sendMessage()
@@ -2021,6 +2035,8 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                             viewModel.recentEmotes.collectLatest {
                                 recentEmotes = it
                                 refreshEmotePickerSections()
+                                refreshQuickEmotes()
+                                inputEmoteRenderer?.refresh()
                             }
                         }
                     }
@@ -2028,6 +2044,8 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.userEmotesUpdated.collectLatest {
                                 refreshEmotePickerSections()
+                                refreshQuickEmotes()
+                                inputEmoteRenderer?.refresh()
                             }
                         }
                     }
@@ -2035,6 +2053,8 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.thirdPartyEmotesUpdated.collectLatest {
                                 refreshEmotePickerSections()
+                                refreshQuickEmotes()
+                                inputEmoteRenderer?.refresh()
                             }
                         }
                     }
@@ -2042,6 +2062,8 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.kickEmoteGroups.collectLatest {
                                 refreshEmotePickerSections()
+                                refreshQuickEmotes()
+                                inputEmoteRenderer?.refresh()
                             }
                         }
                     }
@@ -2637,6 +2659,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                 }
                 viewModel.loadRecentEmotes()
                 setupEmotePicker()
+                setupQuickEmotesBar()
                 messagingEnabled = true
             } else {
                 messageView.visibility = View.GONE
@@ -2646,6 +2669,29 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                 messagingEnabled = false
             }
         }
+        refreshQuickEmotes()
+        inputEmoteRenderer?.setEnabled(messagingEnabled && ctx.prefs().getBoolean(AppConstants.CHAT_RENDER_INPUT_EMOTES, true))
+        updateInputEmoteFreeze()
+    }
+
+    /**
+     * Player/PoV hosts toggle the input row's visibility directly (bypassing
+     * updateMessagingState), so they call this to re-sync the quick emotes bar
+     * and the input span freeze state with the new visibility.
+     */
+    fun onChatBarVisibilityChanged() {
+        refreshQuickEmotes()
+        updateInputEmoteFreeze()
+    }
+
+    // Input spans decode otherwise-invisible animated emotes while the input row is
+    // hidden (e.g. chat bar hidden in player context); freeze them like the bar.
+    private fun updateInputEmoteFreeze() {
+        val binding = _binding ?: return
+        inputEmoteRenderer?.setAnimationsFrozen(
+            !binding.messageView.isVisible || adapter?.animationsFrozen == true ||
+                !viewLifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        )
     }
 
     fun reconnect() {
@@ -2751,6 +2797,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     /** Stops animated emote decoding while the chat panel is invisible. */
     fun freezeEmoteAnimations() {
         adapter?.animationsFrozen = true
+        inputEmoteRenderer?.setAnimationsFrozen(true)
         _binding?.let { EmoteImageLoader.freezeAll(it.root) }
     }
 
@@ -2758,6 +2805,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     fun unfreezeEmoteAnimations() {
         adapter?.animationsFrozen = false
         _binding?.let { EmoteImageLoader.unfreezeAll(it.root) }
+        updateInputEmoteFreeze()
     }
 
     fun seekTo(position: Long) {
@@ -2831,6 +2879,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             EmoteImageLoader.freezeAll(binding.emoteMenu)
             binding.emoteMenu.visibility = View.GONE
         }
+        updateQuickEmotesBar()
         toggleBackPressedCallback(enable)
     }
 
@@ -2849,6 +2898,87 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
 
     fun appendEmote(emote: Emote) {
         binding.editText.text.append(emote.name).append(' ')
+    }
+
+    private fun setupQuickEmotesBar() {
+        val binding = _binding ?: return
+        if (quickEmotesAdapter == null) {
+            quickEmotesAdapter = QuickEmotesAdapter(
+                fragment = this,
+                onEmoteClick = ::onQuickEmoteClick,
+                emoteQuality = requireContext().prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4",
+            )
+        }
+        binding.quickEmotesBar.itemAnimator = null
+        if (binding.quickEmotesBar.layoutManager == null) {
+            binding.quickEmotesBar.layoutManager = LinearLayoutManager(requireContext(), LinearLayoutManager.HORIZONTAL, false)
+            binding.quickEmotesBar.adapter = quickEmotesAdapter
+            binding.quickEmotesBar.addOnScrollListener(scrollActivityListener())
+        }
+    }
+
+    fun refreshQuickEmotes() {
+        val quality = if (isAdded) {
+            requireContext().prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4"
+        } else {
+            null
+        }
+        if (quality != null) {
+            quickEmotesAdapter?.emoteQuality = quality
+            inputEmoteRenderer?.emoteQuality = quality
+        }
+        // Visibility must be recomputed AFTER the async list diff commits, or the bar
+        // stays hidden the first time recents become non-empty (stale currentList).
+        quickEmotesAdapter?.submitList(viewModel.getResolvedRecentEmotes(recentEmotes)) {
+            updateQuickEmotesBar()
+        }
+    }
+
+    private fun updateQuickEmotesBar() {
+        val binding = _binding ?: return
+        val show = isAdded && messagingEnabled &&
+            binding.messageView.isVisible &&
+            !emoteMenuIsVisible() &&
+            requireContext().prefs().getBoolean(AppConstants.CHAT_QUICK_EMOTES, true) &&
+            quickEmotesAdapter?.currentList?.isNotEmpty() == true
+        if (show) {
+            binding.quickEmotesBar.visibility = View.VISIBLE
+            EmoteImageLoader.unfreezeAll(binding.quickEmotesBar)
+        } else {
+            EmoteImageLoader.freezeAll(binding.quickEmotesBar)
+            binding.quickEmotesBar.visibility = View.GONE
+        }
+    }
+
+    private fun onQuickEmoteClick(emote: Emote) {
+        if (requireContext().prefs().getBoolean(AppConstants.CHAT_QUICK_EMOTES_INSTANT, true)) {
+            sendQuickEmote(emote)
+        } else {
+            appendEmote(emote)
+        }
+    }
+
+    private fun sendQuickEmote(emote: Emote) {
+        val binding = _binding ?: return
+        val name = emote.name?.trim().orEmpty()
+        if (name.isEmpty()) return
+        with(binding) {
+            hideAutoComplete()
+            (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(editText.windowToken, 0)
+            editText.clearFocus()
+            toggleEmoteMenu(false)
+            dismissActiveReply()
+            viewModel.send(
+                message = name,
+                replyId = null,
+                networkLibrary = requireContext().prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp"),
+                channelId = requireArguments().getString(KEY_CHANNEL_ID),
+                channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
+                useApiCommands = requireContext().prefs().getBoolean(AppConstants.DEBUG_API_COMMANDS, true),
+            )
+            followChatTail = true
+            scrollChatToBottom(synchronized(viewModel.chatMessages) { viewModel.chatMessages.lastIndex })
+        }
     }
 
     private fun hideAutoComplete() {
@@ -3114,6 +3244,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
 
     override fun onStop() {
         super.onStop()
+        inputEmoteRenderer?.setAnimationsFrozen(true)
         // Battery optimization: always disconnect live chat when fragment not visible.
         // onResume will re-establish via resumeLive(). Previously kept socket alive
         // when PLAYER_KEEP_CHAT_OPEN was true, holding radio even with no visible chat.
@@ -3145,6 +3276,9 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         ChatAdapterUtils.clearViewCaches()
         _binding?.autoCompleteRecyclerView?.adapter = null
         autoCompleteAdapter = null
+        inputEmoteRenderer?.detach()
+        inputEmoteRenderer = null
+        quickEmotesAdapter = null
         pinnedGiftUiHelper.resetPinnedGiftUiState()
         _binding = null
     }

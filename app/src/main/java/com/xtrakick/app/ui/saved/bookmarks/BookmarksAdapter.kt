@@ -64,13 +64,13 @@ class BookmarksAdapter(
         holder.bind(getItem(position))
     }
 
-    private var positions: List<VideoPosition>? = null
+    private var positions: Map<String, VideoPosition> = emptyMap()
 
     fun setVideoPositions(positions: List<VideoPosition>) {
-        this.positions = positions
-        if (itemCount != 0) {
-            notifyDataSetChanged()
-        }
+        val previous = this.positions
+        this.positions = VideoPosition.index(positions)
+        if (this.positions == previous || itemCount == 0) return
+        notifyDataSetChanged()
     }
 
     private var ignored: List<VodBookmarkIgnoredUser>? = null
@@ -121,7 +121,7 @@ class BookmarksAdapter(
                         )
                     }
                     val getDuration = item.duration?.let { KickApiHelper.getDuration(it) }
-                    val position = item.videoId?.toLongOrNull()?.let { id -> positions?.find { it.id == id }?.position }
+                    val position = VideoPosition.findPosition(positions, item.videoId)
                     val ignore = ignored?.find { it.userId == item.userId } != null
                     val userType = item.userType ?: item.userBroadcasterType
                     root.setOnClickListener {
@@ -142,7 +142,7 @@ class BookmarksAdapter(
                                 type = item.type,
                                 duration = item.duration,
                                 animatedPreviewURL = item.animatedPreviewURL,
-                            ), position
+                            ), null
                         )
                     }
                     root.setOnLongClickListener { deleteVideo(item); true }

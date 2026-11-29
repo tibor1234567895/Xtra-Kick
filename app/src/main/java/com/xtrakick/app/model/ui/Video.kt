@@ -4,8 +4,10 @@ import android.os.Parcelable
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.KickApiHelper
 import kotlinx.parcelize.Parcelize
+import kotlinx.serialization.Serializable
 
 @Parcelize
+@Serializable
 class Video(
     val id: String? = null,
     val source: String? = AppConstants.KICK,
@@ -28,6 +30,8 @@ class Video(
     val uuid: String? = null,
     val slug: String? = null,
     val vodId: String? = null,
+    val isLive: Boolean = false,
+    val videoRecordId: String? = null,
 ) : Parcelable {
 
     val thumbnail: String?

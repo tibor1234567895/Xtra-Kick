@@ -5,6 +5,7 @@ import androidx.viewpager2.adapter.FragmentStateAdapter
 import com.xtrakick.app.ui.following.channels.FollowedChannelsFragment
 import com.xtrakick.app.ui.following.games.FollowedGamesFragment
 import com.xtrakick.app.ui.following.streams.FollowedStreamsFragment
+import com.xtrakick.app.ui.following.videos.FollowedVideosFragment
 import kotlin.math.max
 
 class FollowPagerAdapter(
@@ -17,6 +18,7 @@ class FollowPagerAdapter(
             "0" -> FollowedGamesFragment()
             "1" -> FollowedStreamsFragment()
             "2" -> FollowedChannelsFragment()
+            "3" -> FollowedVideosFragment()
             else -> FollowedStreamsFragment()
         }
     }

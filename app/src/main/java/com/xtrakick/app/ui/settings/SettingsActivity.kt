@@ -557,6 +557,7 @@ class SettingsActivity : BaseStateActivity() {
                             "0" -> getString(R.string.games)
                             "1" -> getString(R.string.live)
                             "2" -> getString(R.string.channels)
+                            "3" -> getString(R.string.videos)
                             else -> getString(R.string.live)
                         },
                         default = split[1] != "0",

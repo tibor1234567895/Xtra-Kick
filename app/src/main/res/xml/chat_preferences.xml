@@ -300,6 +300,31 @@
         app:singleLineTitle="false" />
 
     <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="chat_quick_emotes"
+        android:summary="@string/quick_emotes_bar_summary"
+        android:title="@string/quick_emotes_bar"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:dependency="chat_quick_emotes"
+        android:key="chat_quick_emotes_instant"
+        android:summary="@string/quick_emotes_instant_send_summary"
+        android:title="@string/quick_emotes_instant_send"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="chat_render_input_emotes"
+        android:summary="@string/render_input_emotes_summary"
+        android:title="@string/render_input_emotes"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
         android:defaultValue="false"
         android:key="chat_disable"
         android:title="@string/disable_chat"

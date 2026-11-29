@@ -328,6 +328,23 @@ class DatabaseModule {
                         addColumnIfMissing(db, "sort_game", "clipSort", "TEXT DEFAULT NULL")
                     }
                 },
+                object : Migration(38, 39) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE `video_positions_new` (`id` TEXT NOT NULL, `position` INTEGER NOT NULL, `uuid` TEXT, `updatedAt` INTEGER NOT NULL, PRIMARY KEY(`id`))")
+                        db.execSQL("INSERT INTO `video_positions_new` (`id`, `position`, `updatedAt`) SELECT CAST(`id` AS TEXT), `position`, 0 FROM `video_positions`")
+                        db.execSQL("DROP TABLE `video_positions`")
+                        db.execSQL("ALTER TABLE `video_positions_new` RENAME TO `video_positions`")
+                        db.execSQL("CREATE INDEX `index_video_positions_uuid` ON `video_positions` (`uuid`)")
+                    }
+                },
+                object : Migration(39, 40) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `video_position_aliases` (`alias` TEXT NOT NULL, `videoId` TEXT NOT NULL, PRIMARY KEY(`alias`))")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_video_position_aliases_videoId` ON `video_position_aliases` (`videoId`)")
+                        db.execSQL("INSERT OR REPLACE INTO `video_position_aliases` (`alias`, `videoId`) SELECT `id`, `id` FROM `video_positions`")
+                        db.execSQL("INSERT OR REPLACE INTO `video_position_aliases` (`alias`, `videoId`) SELECT `uuid`, `id` FROM `video_positions` WHERE `uuid` IS NOT NULL")
+                    }
+                },
             )
             // Migrations only cover 9->38, and schemas/ still holds snapshots for 1, 2 and 8.
             // A database at any of those versions would throw on first open. No installed base

@@ -3144,6 +3144,7 @@ class KickRepository @Inject constructor(
         limit: Int = 30,
         cursor: String? = null,
         enrichThumbnails: Boolean = true,
+        forceRefresh: Boolean = false,
     ): KickVideoPage? {
         val normalizedSlug = channelSlug.trim().lowercase(Locale.ROOT)
         fun cachedChannel(): KickChannelResponse? =
@@ -3151,7 +3152,7 @@ class KickRepository @Inject constructor(
                 ?: channelId?.trim()?.takeIf { it.isNotBlank() }?.let { channelCache[it]?.second }
 
         val cacheKey = "$normalizedSlug:$channelId:$limit:${cursor.orEmpty()}:$enrichThumbnails"
-        videoPagesCache[cacheKey]?.let { (cachedAt, page) ->
+        videoPagesCache[cacheKey]?.takeUnless { forceRefresh }?.let { (cachedAt, page) ->
             if (System.currentTimeMillis() - cachedAt <= livestreamCacheTtlMs) {
                 val cachedLogo = cachedChannel()?.user?.profileImage?.takeIf { it.isNotBlank() }
                 if (cachedLogo != null) {
@@ -3630,9 +3631,11 @@ class KickRepository @Inject constructor(
         return arrays.flatMap { array -> array.asSequence() }
             .mapNotNull { element ->
                 val item = element as? JsonObject ?: return@mapNotNull null
-                val id = item.primitiveOrNull("id")
-                    ?: item.primitiveOrNull("video_id")
+                val id = item.objOrNull("livestream")?.primitiveOrNull("id")
                     ?: item.primitiveOrNull("livestream_id")
+                    ?: item.primitiveOrNull("live_stream_id")
+                    ?: item.primitiveOrNull("id")
+                    ?: item.primitiveOrNull("video_id")
                     ?: return@mapNotNull null
                 val uuid = item.objOrNull("video")?.primitiveOrNull("uuid")
                     ?: item.primitiveOrNull("uuid")
@@ -3717,6 +3720,9 @@ class KickRepository @Inject constructor(
                     thumbnailUrl = thumbnail,
                     viewCount = viewCount,
                     type = "ARCHIVE",
+                    isLive = item.isLiveFlag(),
+                    videoRecordId = item.objOrNull("video")?.primitiveOrNull("id")
+                        ?: item.primitiveOrNull("id")?.takeUnless { it == id },
                     duration = duration,
                     gameId = category?.first,
                     gameSlug = category?.second,
@@ -4424,8 +4430,11 @@ class KickRepository @Inject constructor(
             val obj = (root as? JsonObject)?.objOrNull("data") ?: root as? JsonObject ?: continue
             val resolvedUrl = extractKickVideoUrl(obj)
             if (resolvedUrl.isNullOrBlank()) continue
-            val resolvedId = obj.primitiveOrNull("id") ?: obj.primitiveOrNull("video_id") ?: id
             val livestream = obj.objOrNull("livestream")
+            val resolvedId = livestream?.primitiveOrNull("id")
+                ?: obj.primitiveOrNull("livestream_id")
+                ?: obj.primitiveOrNull("live_stream_id")
+                ?: obj.primitiveOrNull("id") ?: obj.primitiveOrNull("video_id") ?: id
             val channel = obj.objOrNull("channel") ?: livestream?.objOrNull("channel")
             val user = channel?.objOrNull("user") ?: obj.objOrNull("user")
             val channelLoginResolved = channel?.primitiveOrNull("slug")
@@ -4463,6 +4472,9 @@ class KickRepository @Inject constructor(
                     ?: obj.primitiveOrNull("preview_thumbnail_url"),
                 viewCount = obj.intOrNull("views") ?: obj.intOrNull("view_count") ?: obj.intOrNull("viewer_count") ?: livestream?.intOrNull("viewer_count"),
                 type = "ARCHIVE",
+                isLive = obj.isLiveFlag() || livestream?.isLiveFlag() == true,
+                videoRecordId = obj.objOrNull("video")?.primitiveOrNull("id")
+                    ?: obj.primitiveOrNull("id")?.takeUnless { it == resolvedId },
                 duration = videoDurationSeconds(obj) ?: livestream?.let(::videoDurationSeconds),
                 gameId = category?.primitiveOrNull("id"),
                 gameSlug = category?.primitiveOrNull("slug"),
