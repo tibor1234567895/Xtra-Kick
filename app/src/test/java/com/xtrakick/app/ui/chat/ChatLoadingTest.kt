@@ -156,6 +156,49 @@ class ChatLoadingTest {
             com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.EMOTES_ONLY, false))
     }
 
+    @Test fun chatRestrictionsUseHintsWithoutAddingDuplicateTimelineNotices() {
+        val evaluate = ChatViewModel::class.java.getDeclaredMethod("evaluateChatRestriction",
+            String::class.java, String::class.java).apply { isAccessible = true }
+        val modes = listOf(
+            com.xtrakick.app.model.chat.RoomState("1", null, null, null, null),
+            com.xtrakick.app.model.chat.RoomState(null, null, null, null, "1"),
+            com.xtrakick.app.model.chat.RoomState(null, "0", null, null, null),
+            com.xtrakick.app.model.chat.RoomState(null, "10", null, null, null),
+        )
+        for (mode in modes) {
+            viewModel.roomState.value = mode
+            evaluate.invoke(viewModel, "test", "Test")
+            shadowOf(Looper.getMainLooper()).idle()
+            assertNotNull(viewModel.chatRestriction.value)
+            assertTrue(viewModel.chatMessages.isEmpty())
+        }
+        viewModel.roomState.value = com.xtrakick.app.model.chat.RoomState(null, null, null, null, null)
+        evaluate.invoke(viewModel, "test", "Test")
+        assertNull(viewModel.chatRestriction.value)
+    }
+
+    @Test fun sendRestrictionMessagesStayConciseAndKeepConfiguredDurations() {
+        val format = ChatViewModel::class.java.getDeclaredMethod("formatKickChatSendError", Throwable::class.java,
+            com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason::class.java, Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        val cases = mapOf(
+            com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.SUBSCRIBERS_ONLY to "This chat is subscribers-only.",
+            com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.FOLLOWERS_ONLY to "This chat is followers-only.",
+            com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.RATE_LIMITED to "You are sending messages too quickly.",
+            com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.BOT_PROTECTION to "Bot protection is active.",
+        )
+        for ((restriction, expected) in cases) {
+            assertEquals(expected, format.invoke(viewModel, java.io.IOException("rejected"), restriction, true))
+        }
+        viewModel.roomState.value = com.xtrakick.app.model.chat.RoomState(null, null, null, "5", null)
+        assertEquals("Slow mode: 5 seconds between messages.",
+            format.invoke(viewModel, java.io.IOException("slow mode"), com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.SLOW_MODE, false))
+        viewModel.roomState.value = com.xtrakick.app.model.chat.RoomState(null, "10", null, null, null)
+        val expected = context.getString(com.xtrakick.app.R.string.kick_chat_send_followers_for,
+            com.xtrakick.app.util.KickApiHelper.getDurationFromSeconds(context, "600"))
+        assertEquals(expected, format.invoke(viewModel, java.io.IOException("followers only"), com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.FOLLOWERS_ONLY, false))
+    }
+
     private val context = RuntimeEnvironment.getApplication()
     private val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
     private val executor = Executors.newSingleThreadExecutor()

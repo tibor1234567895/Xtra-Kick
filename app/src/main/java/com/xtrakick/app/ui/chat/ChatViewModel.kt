@@ -197,7 +197,6 @@ class ChatViewModel @Inject constructor(
     private var kickUserRelationshipJob: Job? = null
     @Volatile
     private var isFetchingUserRelationship = false
-    private var lastEmittedRestrictionMessage: String? = null
     private var currentChatChannelName: String? = null
     private var currentChatChannelLogin: String? = null
 
@@ -861,16 +860,7 @@ class ChatViewModel @Inject constructor(
         }
 
         chatRestriction.value = restriction
-        if (restriction != null && restriction.reason != KickChatSendErrorMapper.Reason.EMOTES_ONLY &&
-            restriction.message != lastEmittedRestrictionMessage
-        ) {
-            lastEmittedRestrictionMessage = restriction.message
-            viewModelScope.launch {
-                onMessage(ChatMessage(systemMsg = restriction.message))
-            }
-        } else if (restriction == null) {
-            lastEmittedRestrictionMessage = null
-        }
+
     }
 
     private fun loadKickInitialRoomStateIfNeeded(channelId: String?, channelLogin: String?, forceRefresh: Boolean = false) {
@@ -3783,7 +3773,6 @@ class ChatViewModel @Inject constructor(
         isFetchingUserRelationship = false
         channelUserRelationship.value = null
         chatRestriction.value = null
-        lastEmittedRestrictionMessage = null
         autoReconnect = false
     }
 
