@@ -4,7 +4,8 @@ import os
 import subprocess
 import sys
 
-MAX_EXISTING_BYTES = 300_000_000
+# Leave roughly 100 MB for uploads within the 500 MB Free artifact allowance.
+MAX_EXISTING_BYTES = 400_000_000
 
 
 def main():
