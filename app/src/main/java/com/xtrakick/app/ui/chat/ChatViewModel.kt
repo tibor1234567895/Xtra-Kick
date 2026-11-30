@@ -861,7 +861,9 @@ class ChatViewModel @Inject constructor(
         }
 
         chatRestriction.value = restriction
-        if (restriction != null && restriction.message != lastEmittedRestrictionMessage) {
+        if (restriction != null && restriction.reason != KickChatSendErrorMapper.Reason.EMOTES_ONLY &&
+            restriction.message != lastEmittedRestrictionMessage
+        ) {
             lastEmittedRestrictionMessage = restriction.message
             viewModelScope.launch {
                 onMessage(ChatMessage(systemMsg = restriction.message))

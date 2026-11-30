@@ -335,7 +335,7 @@
     <string name="irc_notice_msg_channel_blocked">Deine Nachricht wurde nicht gesendet, da dein Konto in diesem Kanal nicht berechtigt ist.</string>
     <string name="irc_notice_msg_channel_suspended">Dieser Kanal existiert nicht oder wurde gesperrt.</string>
     <string name="irc_notice_msg_duplicate">Deine Nachricht wurde nicht gesendet, da sie mit deiner vorherigen Nachricht vor weniger als 30 Sekunden identisch ist.</string>
-    <string name="irc_notice_msg_emoteonly">Dieser Chat ist im Nur-Emotes-Modus. Du findest verfügbare Emotes über das Smiley-Symbol im Eingabefeld.</string>
+    <string name="irc_notice_msg_emoteonly">Dieser Chat erlaubt nur Emotes.</string>
     <string name="irc_notice_msg_followersonly">Dieser Chat ist im Follower-Modus (%s).</string>
     <string name="irc_notice_msg_followersonly_followed">Dieser Chat ist im Follower-Modus (%1$s). Du folgst seit %2$s. Folge weiter, um chatten zu können!</string>
     <string name="irc_notice_msg_followersonly_zero">Dieser Chat ist im Nur-Follower-Modus.</string>

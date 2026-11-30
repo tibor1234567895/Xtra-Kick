@@ -139,6 +139,23 @@ class ChatLoadingTest {
         }
     }
 
+    @Test fun emoteOnlyModeUsesHintWithoutDuplicatingTheSendErrorInChat() {
+        viewModel.roomState.value = com.xtrakick.app.model.chat.RoomState("1", null, null, null, null)
+        val evaluate = ChatViewModel::class.java.getDeclaredMethod("evaluateChatRestriction",
+            String::class.java, String::class.java).apply { isAccessible = true }
+        evaluate.invoke(viewModel, "test", "Test")
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.EMOTES_ONLY,
+            viewModel.chatRestriction.value?.reason)
+        assertEquals(context.getString(com.xtrakick.app.R.string.room_emote), viewModel.chatRestriction.value?.inputHint)
+        assertTrue(viewModel.chatMessages.isEmpty())
+        val format = ChatViewModel::class.java.getDeclaredMethod("formatKickChatSendError", Throwable::class.java,
+            com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason::class.java, Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        assertEquals("This chat is emote-only.", format.invoke(viewModel, java.io.IOException("emote only"),
+            com.xtrakick.app.util.chat.KickChatSendErrorMapper.Reason.EMOTES_ONLY, false))
+    }
+
     private val context = RuntimeEnvironment.getApplication()
     private val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
     private val executor = Executors.newSingleThreadExecutor()

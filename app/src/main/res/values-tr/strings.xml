@@ -335,7 +335,7 @@
     <string name="irc_notice_msg_channel_blocked">Hesabınızın bu kanaldaki durumu uygun olmadığı için mesajınız gönderilmedi.</string>
     <string name="irc_notice_msg_channel_suspended">Bu kanal mevcut değil veya askıya alınmış.</string>
     <string name="irc_notice_msg_duplicate">Mesajınız 30 saniyeden kısa bir süre önce gönderdiğiniz önceki mesajla aynı olduğu için gönderilmedi.</string>
-    <string name="irc_notice_msg_emoteonly">Bu oda yalnızca ifadeler modundadır. Kullanabileceğiniz ifadeleri sohbet metin alanındaki gülen yüzden bulabilirsiniz.</string>
+    <string name="irc_notice_msg_emoteonly">Bu sohbette yalnızca ifadeler kullanılabilir.</string>
     <string name="irc_notice_msg_followersonly">Bu oda %s süreli takipçiler modundadır.</string>
     <string name="irc_notice_msg_followersonly_followed">Bu oda %1$s süreli takipçiler modundadır. %2$s süredir takip ediyorsunuz. Sohbet etmek için takipte kalın!</string>
     <string name="irc_notice_msg_followersonly_zero">Bu oda yalnızca takipçiler modundadır.</string>

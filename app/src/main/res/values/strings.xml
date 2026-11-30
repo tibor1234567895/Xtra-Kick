@@ -341,7 +341,7 @@
     <string name="irc_notice_msg_channel_blocked">Your message was not sent because your account is not in good standing in this channel.</string>
     <string name="irc_notice_msg_channel_suspended">This channel does not exist or has been suspended.</string>
     <string name="irc_notice_msg_duplicate">Your message was not sent because it is identical to the previous one you sent, less than 30 seconds ago.</string>
-    <string name="irc_notice_msg_emoteonly">This room is in emote-only mode. You can find your currently available emoticons using the smiley in the chat text area.</string>
+    <string name="irc_notice_msg_emoteonly">This chat is emote-only.</string>
     <string name="irc_notice_msg_followersonly">This room is in %s followers-only mode.</string>
     <string name="irc_notice_msg_followersonly_followed">This room is in %1$s followers-only mode. You have been following for %2$s. Continue following to chat!</string>
     <string name="irc_notice_msg_followersonly_zero">This room is in followers-only mode.</string>

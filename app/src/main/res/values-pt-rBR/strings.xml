@@ -335,7 +335,7 @@
     <string name="irc_notice_msg_channel_blocked">Sua mensagem não foi enviada porque sua conta não está em situação regular neste canal.</string>
     <string name="irc_notice_msg_channel_suspended">Este canal não existe ou foi suspenso.</string>
     <string name="irc_notice_msg_duplicate">Sua mensagem não foi enviada porque é idêntica à mensagem anterior, enviada há menos de 30 segundos.</string>
-    <string name="irc_notice_msg_emoteonly">Esta sala está no modo somente emotes. Você pode ver os emotes disponíveis tocando no ícone de carinha na área de texto do chat.</string>
+    <string name="irc_notice_msg_emoteonly">Este chat permite apenas emotes.</string>
     <string name="irc_notice_msg_followersonly">Esta sala está no modo somente para seguidores há %s.</string>
     <string name="irc_notice_msg_followersonly_followed">Esta sala está no modo somente para seguidores há %1$s. Você segue o canal há %2$s. Continue seguindo para conversar!</string>
     <string name="irc_notice_msg_followersonly_zero">Esta sala está no modo somente para seguidores.</string>

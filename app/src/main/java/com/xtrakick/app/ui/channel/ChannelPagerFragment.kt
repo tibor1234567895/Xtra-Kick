@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.doOnAttach
 import androidx.core.view.doOnLayout
 import androidx.core.view.isVisible
 import androidx.core.view.marginBottom
@@ -520,6 +521,7 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                                     val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
                                     toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
                                     collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
+                                    if (tabs.getOrNull(position) == "3") appBar.setExpanded(false, false)
                                 }
                             } else {
                                 sortBar.root.visibility = View.GONE
@@ -528,6 +530,7 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                                     val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
                                     toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
                                     collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
+                                    if (tabs.getOrNull(position) == "3") appBar.setExpanded(false, false)
                                 }
                             }
                         }
@@ -561,6 +564,7 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                 }
                 windowInsets
             }
+            view.doOnAttach { ViewCompat.requestApplyInsets(it) }
         }
     }
 
