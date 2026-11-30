@@ -53,6 +53,7 @@ import com.xtrakick.app.util.chat.ChatListParityUtils
 import com.xtrakick.app.util.chat.ChatReplayPacing
 import com.xtrakick.app.util.chat.KickCentrifugoChatWebSocket
 import com.xtrakick.app.util.chat.KickChatSendErrorMapper
+import com.xtrakick.app.util.chat.OptimisticChatTracker
 import com.xtrakick.app.util.chat.StvEmotePrefetcher
 import com.xtrakick.app.util.chat.StvEventApiUtils
 import com.xtrakick.app.util.chat.StvEventApiWebSocket
@@ -61,6 +62,8 @@ import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -91,6 +94,7 @@ import java.util.LinkedHashSet
 import java.util.Locale
 import java.util.PriorityQueue
 import java.util.TimeZone
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
@@ -147,7 +151,7 @@ internal fun shouldFetchKickHistoryPage(cursor: String?, minTimestampMs: Long?):
 
 private val outgoingKickEmoteRegex = Regex("\\[emote:\\d+:[^\\]]+]|:([a-zA-Z0-9_-]+):|(?<!\\S)([a-zA-Z0-9_-]+)(?!\\S)")
 
-internal fun encodeKickChatMessage(message: String, emotes: List<Emote>): String {
+internal fun buildKickEmoteTokenMap(emotes: List<Emote>): Map<String, String> {
     val tokensByName = HashMap<String, String>()
     emotes.forEach { emote ->
         if (emote.thirdParty) return@forEach
@@ -155,12 +159,19 @@ internal fun encodeKickChatMessage(message: String, emotes: List<Emote>): String
         val id = emote.kickId?.toLongOrNull()?.takeIf { it > 0 } ?: return@forEach
         tokensByName.putIfAbsent(name, "[emote:$id:$name]")
     }
+    return tokensByName
+}
+
+internal fun encodeKickChatMessage(message: String, tokensByName: Map<String, String>): String {
     if (tokensByName.isEmpty()) return message
     return outgoingKickEmoteRegex.replace(message) { match ->
         val name = match.groups[1]?.value ?: match.groups[2]?.value ?: return@replace match.value
         tokensByName[name] ?: match.value
     }
 }
+
+internal fun encodeKickChatMessage(message: String, emotes: List<Emote>): String =
+    encodeKickChatMessage(message, buildKickEmoteTokenMap(emotes))
 
 @HiltViewModel
 class ChatViewModel @Inject constructor(
@@ -270,6 +281,16 @@ class ChatViewModel @Inject constructor(
         return false
     }
     private val kickBroadcasterUserIds = ConcurrentHashMap<String, Long>()
+    private val optimisticChatTracker = OptimisticChatTracker()
+    private val chatSendMutex = Mutex()
+    @Volatile
+    private var kickEmoteTokenMap: Map<String, String> = emptyMap()
+    @Volatile
+    private var cachedOwnKickColor: String? = null
+    @Volatile
+    private var cachedOwnKickBadges: List<Badge>? = null
+    @Volatile
+    private var cachedOwnKickUserName: String? = null
     private var kickReplayFallbackEnabled = false
     private var kickReplayIsClip = false
     private var kickReplayIsPlaying: () -> Boolean = { false }
@@ -425,12 +446,12 @@ class ChatViewModel @Inject constructor(
     val channelPointRewardsAvailable = MutableStateFlow(false)
     val channelPointsSummary = MutableStateFlow(ChannelPointsSummary())
 
-    val newMessage = MutableSharedFlow<Triple<ChatMessage, Int, Int>>()
+    val newMessage = MutableSharedFlow<Triple<ChatMessage, Int, Int>>(extraBufferCapacity = 64)
     val addMessages = MutableSharedFlow<Pair<List<ChatMessage>, Int>>(replay = 1, extraBufferCapacity = 1)
     val appendMessages = MutableSharedFlow<Pair<List<ChatMessage>, Int>>()
     val removeMessages = MutableSharedFlow<Int>()
     val updateUserMessages = MutableSharedFlow<String>()
-    val updateMessages = MutableSharedFlow<List<ChatMessage>>()
+    val updateMessages = MutableSharedFlow<List<ChatMessage>>(extraBufferCapacity = 16)
     val liveLatencyMs = MutableStateFlow(0L)
     val kickViewerCount = MutableStateFlow<Pair<Int, Long>?>(null)
 
@@ -654,6 +675,13 @@ class ChatViewModel @Inject constructor(
             badgesV2 = badgesV2,
             color = color,
         )
+        color.trim().takeIf { it.isNotBlank() }?.let { cachedOwnKickColor = it }
+    }
+
+    fun warmUpChatSendConnection() {
+        viewModelScope.launch {
+            kickRepository.warmUpChatSendConnection()
+        }
     }
     val userEmotesUpdated = MutableSharedFlow<Unit>()
     val thirdPartyEmotesUpdated = MutableSharedFlow<Unit>()
@@ -1063,6 +1091,7 @@ class ChatViewModel @Inject constructor(
             }
         }
         kickEmoteGroups.value = emptyList()
+        rebuildKickEmoteTokenMap()
         if (!channelLogin.isNullOrBlank()) {
             nativeEmoteLoadJob = viewModelScope.launch {
                 suspend fun publish(groups: List<KickRepository.KickEmoteGroup>) {
@@ -1075,6 +1104,7 @@ class ChatViewModel @Inject constructor(
                         reloadMessages.value = true
                         thirdPartyEmotesUpdated.emit(Unit)
                     }
+                    rebuildKickEmoteTokenMap()
                 }
                 try {
                     val subscriberAccess = async {
@@ -1612,7 +1642,7 @@ class ChatViewModel @Inject constructor(
         candidates.forEach { candidate ->
             kickBroadcasterUserIds[candidate]?.let { return it }
             val resolved = try {
-                kickRepository.getChannel(candidate).userId
+                kickRepository.getChannel(candidate).let { it.userId ?: it.user?.id }
             } catch (_: Exception) {
                 null
             }
@@ -1712,7 +1742,31 @@ class ChatViewModel @Inject constructor(
             val existingAll = allEmotes.toHashSet()
             added.forEach { it.name?.let { name -> if (existingAll.add(name)) allEmotes.add(name) } }
         }
+        rebuildKickEmoteTokenMap()
         return true
+    }
+
+    private fun rebuildKickEmoteTokenMap() {
+        val combined = HashMap<String, String>()
+        kickEmoteGroups.value.forEach { group ->
+            group.emotes.forEach { emote ->
+                if (!emote.thirdParty) {
+                    val name = emote.name?.takeIf { it.isNotBlank() } ?: return@forEach
+                    val id = emote.kickId?.toLongOrNull()?.takeIf { it > 0 } ?: return@forEach
+                    combined.putIfAbsent(name, "[emote:$id:$name]")
+                }
+            }
+        }
+        synchronized(thirdPartyEmotes) {
+            thirdPartyEmotes.forEach { emote ->
+                if (!emote.thirdParty) {
+                    val name = emote.name?.takeIf { it.isNotBlank() } ?: return@forEach
+                    val id = emote.kickId?.toLongOrNull()?.takeIf { it > 0 } ?: return@forEach
+                    combined.putIfAbsent(name, "[emote:$id:$name]")
+                }
+            }
+        }
+        kickEmoteTokenMap = combined
     }
 
     private data class KickClipEmitStats(
@@ -2323,6 +2377,288 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    private fun isOwnIncomingMessage(message: ChatMessage): Boolean {
+        if (message.isReply) return false
+        val ownId = getKickAccountId()?.trim()?.takeIf { it.isNotBlank() }
+        val msgId = message.userId?.trim()?.takeIf { it.isNotBlank() }
+        if (ownId != null && msgId != null) return ownId == msgId
+        val ownLogin = getKickAccountLogin()?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        val msgLogin = (message.userLogin ?: message.userName)?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        return ownLogin.equals(msgLogin, ignoreCase = true)
+    }
+
+    private fun cacheOwnIdentityFromMessage(message: ChatMessage) {
+        if (!isOwnIncomingMessage(message)) return
+        message.color?.trim()?.takeIf { it.isNotBlank() }?.let { cachedOwnKickColor = it }
+        message.badges?.let { cachedOwnKickBadges = it }
+        message.userName?.trim()?.takeIf { it.isNotBlank() }?.let { cachedOwnKickUserName = it }
+    }
+
+    private suspend fun reconcileOptimisticEcho(
+        match: OptimisticChatTracker.EchoMatch,
+        serverMessage: ChatMessage,
+    ) {
+        val entry = match.entry
+        val wasDeleted = synchronized(rawChatMessages) {
+            rawChatMessages.any { (it.id == entry.localId || it.id == entry.serverMessageId) && it.isDeleted }
+        }
+        val confirmedMessage = if (wasDeleted) createDeletedMessage(serverMessage) else serverMessage
+        val replyPreview = buildReplyPreviewMessage(confirmedMessage)
+        fun matchesPending(candidate: ChatMessage): Boolean =
+            !candidate.isReply && (
+                candidate.id == entry.localId ||
+                    (entry.serverMessageId != null && candidate.id == entry.serverMessageId)
+                )
+        fun matchesPendingReply(candidate: ChatMessage): Boolean =
+            candidate.isReply && entry.replyPreviewLocalId != null && candidate.id == entry.replyPreviewLocalId
+
+        val inPlaceUpdates: List<ChatMessage>? = synchronized(rawChatMessages) {
+            synchronized(chatMessages) {
+                val visibleIdx = chatMessages.indexOfLast(::matchesPending)
+                val noConfirmedAfter = visibleIdx != -1 &&
+                    (visibleIdx + 1 until chatMessages.size).all { chatMessages[it].isPending }
+                val upgradeInPlace = visibleIdx != -1 && (match.keepInPlace || noConfirmedAfter)
+
+                if (upgradeInPlace) {
+                    val updated = mutableListOf<ChatMessage>()
+                    confirmedMessage.visualParitySlot = chatMessages[visibleIdx].visualParitySlot
+                    chatMessages[visibleIdx] = confirmedMessage
+                    updated += confirmedMessage
+
+                    val visibleReplyIdx = if (entry.replyPreviewLocalId != null) {
+                        chatMessages.indexOfLast(::matchesPendingReply)
+                    } else {
+                        -1
+                    }
+                    if (visibleReplyIdx != -1) {
+                        val existingReply = chatMessages[visibleReplyIdx]
+                        val confirmedReply = (replyPreview ?: existingReply.copyContent(isPending = false))
+                            .also { it.visualParitySlot = existingReply.visualParitySlot }
+                        chatMessages[visibleReplyIdx] = confirmedReply
+                        updated += confirmedReply
+                    }
+
+                    val rawIdx = rawChatMessages.indexOfLast(::matchesPending)
+                    if (rawIdx != -1) rawChatMessages[rawIdx] = confirmedMessage
+                    if (entry.replyPreviewLocalId != null) {
+                        val rawReplyIdx = rawChatMessages.indexOfLast(::matchesPendingReply)
+                        if (rawReplyIdx != -1) {
+                            rawChatMessages[rawReplyIdx] = replyPreview ?: rawChatMessages[rawReplyIdx].copyContent(isPending = false)
+                        }
+                    }
+                    updated
+                } else {
+                    rawChatMessages.removeAll { matchesPending(it) || matchesPendingReply(it) }
+                    chatMessages.removeAll { matchesPending(it) || matchesPendingReply(it) }
+                    val toAppend = buildList {
+                        if (replyPreview != null) add(replyPreview)
+                        add(confirmedMessage)
+                    }
+                    toAppend.forEach { msg ->
+                        rawChatMessages.add(msg)
+                        var removeCount = 0
+                        while (rawChatMessages.size > messageLimit) {
+                            val removed = rawChatMessages.removeFirst()
+                            if (!isMutedMessage(removed)) removeCount++
+                        }
+                        repeat(removeCount.coerceAtMost(chatMessages.size)) {
+                            chatMessages.removeFirst()
+                        }
+                        if (!isMutedMessage(msg)) {
+                            chatMessages.add(msg)
+                            ChatListParityUtils.assignSlotForAppendedMessage(chatMessages)
+                        }
+                    }
+                    null
+                }
+            }
+        }
+        if (inPlaceUpdates != null) {
+            updateMessages.emit(inPlaceUpdates)
+        } else {
+            refreshMessages.emit(Unit)
+        }
+    }
+
+    private fun insertOptimisticMessage(content: String, replyId: String?): String? {
+        if (chatReplayManagerLocal != null || content.isBlank()) return null
+        val accountLogin = getKickAccountLogin()
+        val accountId = getKickAccountId()
+        if (accountLogin.isNullOrBlank() && accountId.isNullOrBlank()) return null
+        val (displayText, inlineEmotes) = kickRepository.extractContentAndEmotes(content)
+        if (displayText.isNullOrBlank()) return null
+
+        val uuid = UUID.randomUUID().toString()
+        val localId = "pending:$uuid"
+        val delayMs = effectiveDelayMs()
+        val replyParent = replyId?.takeIf { it.isNotBlank() }?.let { id ->
+            findReplyParentMessage(Reply(threadParentId = id))
+        }
+        val optimisticReply = replyId?.takeIf { it.isNotBlank() }?.let { id ->
+            Reply(
+                threadParentId = id,
+                userLogin = replyParent?.userLogin,
+                userName = replyParent?.userName,
+                message = replyParent?.message ?: replyParent?.systemMsg,
+                emotes = replyParent?.emotes,
+            )
+        }
+        val optimisticMessage = ChatMessage(
+            id = localId,
+            userId = accountId,
+            userLogin = accountLogin?.lowercase(Locale.ROOT),
+            userName = cachedOwnKickUserName ?: accountLogin,
+            message = displayText,
+            color = cachedOwnKickColor,
+            emotes = inlineEmotes,
+            badges = cachedOwnKickBadges,
+            reply = optimisticReply,
+            timestamp = System.currentTimeMillis(),
+            fullMsg = content,
+            isPending = true,
+        )
+        val rawPreview = buildReplyPreviewMessage(optimisticMessage, replyParent = replyParent)
+        val replyPreviewLocalId = if (rawPreview != null) "pending_reply:$uuid" else null
+        val pendingPreview = rawPreview?.copyContent(id = replyPreviewLocalId, isPending = true)
+
+        optimisticChatTracker.retainVisibleEntries(synchronized(rawChatMessages) {
+            rawChatMessages.mapNotNull { it.id }.toSet()
+        })
+        optimisticChatTracker.register(
+            localId = localId,
+            replyPreviewLocalId = replyPreviewLocalId,
+            rawDisplayContent = displayText,
+            userId = accountId,
+            userLogin = accountLogin,
+            delayedModeAtSend = delayMs > 0L,
+            delayMs = delayMs,
+        )
+
+        val emittedEvents = synchronized(rawChatMessages) {
+            synchronized(chatMessages) {
+                buildList {
+                    val toInsert = buildList {
+                        if (pendingPreview != null) add(pendingPreview)
+                        add(optimisticMessage)
+                    }
+                    toInsert.forEach { msg ->
+                        rawChatMessages.add(msg)
+                        var removeCount = 0
+                        while (rawChatMessages.size > messageLimit) {
+                            val removed = rawChatMessages.removeFirst()
+                            if (!isMutedMessage(removed)) removeCount++
+                        }
+                        repeat(removeCount.coerceAtMost(chatMessages.size)) {
+                            chatMessages.removeFirst()
+                        }
+                        chatMessages.add(msg)
+                        ChatListParityUtils.assignSlotForAppendedMessage(chatMessages)
+                        if (newMessage.subscriptionCount.value > 0) {
+                            add(Triple(msg, chatMessages.lastIndex, removeCount))
+                        }
+                    }
+                }
+            }
+        }
+        emittedEvents.forEach { event ->
+            if (!newMessage.tryEmit(event)) {
+                viewModelScope.launch { refreshMessages.emit(Unit) }
+            }
+        }
+        return localId
+    }
+
+    private suspend fun confirmOptimisticInPlace(
+        entry: OptimisticChatTracker.Entry,
+        sessionGeneration: Long,
+    ) {
+        if (sessionGeneration != chatSessionGeneration) return
+        val updated = synchronized(rawChatMessages) {
+            synchronized(chatMessages) {
+                val updates = mutableListOf<ChatMessage>()
+                val visibleIdx = chatMessages.indexOfLast { !it.isReply && it.id == entry.localId }
+                if (visibleIdx != -1) {
+                    val existing = chatMessages[visibleIdx]
+                    val confirmed = existing.copyContent(
+                        id = entry.serverMessageId ?: existing.id,
+                        isPending = false,
+                    ).also { it.visualParitySlot = existing.visualParitySlot }
+                    chatMessages[visibleIdx] = confirmed
+                    updates += confirmed
+                }
+                if (entry.replyPreviewLocalId != null) {
+                    val replyIdx = chatMessages.indexOfLast { it.isReply && it.id == entry.replyPreviewLocalId }
+                    if (replyIdx != -1) {
+                        val existingReply = chatMessages[replyIdx]
+                        val confirmedReply = existingReply.copyContent(isPending = false)
+                            .also { it.visualParitySlot = existingReply.visualParitySlot }
+                        chatMessages[replyIdx] = confirmedReply
+                        updates += confirmedReply
+                    }
+                }
+                val rawIdx = rawChatMessages.indexOfLast { !it.isReply && it.id == entry.localId }
+                if (rawIdx != -1) {
+                    val existing = rawChatMessages[rawIdx]
+                    rawChatMessages[rawIdx] = existing.copyContent(
+                        id = entry.serverMessageId ?: existing.id,
+                        isPending = false,
+                    )
+                }
+                if (entry.replyPreviewLocalId != null) {
+                    val rawReplyIdx = rawChatMessages.indexOfLast { it.isReply && it.id == entry.replyPreviewLocalId }
+                    if (rawReplyIdx != -1) {
+                        rawChatMessages[rawReplyIdx] = rawChatMessages[rawReplyIdx].copyContent(isPending = false)
+                    }
+                }
+                updates
+            }
+        }
+        if (updated.isNotEmpty()) {
+            updateMessages.emit(updated)
+        }
+    }
+
+    private suspend fun handleOptimisticHttpSuccess(
+        localId: String?,
+        serverMessageId: String?,
+        sessionGeneration: Long,
+    ) {
+        if (localId == null || sessionGeneration != chatSessionGeneration) return
+        when (val action = optimisticChatTracker.onHttpSuccess(localId, serverMessageId)) {
+            is OptimisticChatTracker.HttpConfirmAction.ConfirmInPlaceNow -> {
+                confirmOptimisticInPlace(action.entry, sessionGeneration)
+            }
+            is OptimisticChatTracker.HttpConfirmAction.WaitForEcho -> {
+                viewModelScope.launch {
+                    delay(OptimisticChatTracker.ECHO_FALLBACK_CONFIRM_MS)
+                    if (sessionGeneration != chatSessionGeneration) return@launch
+                    val timedOut = optimisticChatTracker.onEchoFallbackTimeout(localId) ?: return@launch
+                    confirmOptimisticInPlace(timedOut, sessionGeneration)
+                }
+            }
+            OptimisticChatTracker.HttpConfirmAction.AlreadyReconciled, null -> Unit
+        }
+    }
+
+    private suspend fun rollbackOptimisticMessage(localId: String?, sessionGeneration: Long) {
+        if (localId == null || sessionGeneration != chatSessionGeneration) return
+        val entry = optimisticChatTracker.onHttpFailure(localId) ?: return
+        val removed = synchronized(rawChatMessages) {
+            synchronized(chatMessages) {
+                val rawRemoved = rawChatMessages.removeAll {
+                    it.id == entry.localId || (entry.replyPreviewLocalId != null && it.id == entry.replyPreviewLocalId)
+                }
+                val visibleRemoved = chatMessages.removeAll {
+                    it.id == entry.localId || (entry.replyPreviewLocalId != null && it.id == entry.replyPreviewLocalId)
+                }
+                rawRemoved || visibleRemoved
+            }
+        }
+        if (removed) {
+            refreshMessages.emit(Unit)
+        }
+    }
+
     /**
      * @param asBulk route the surviving messages through [appendChatMessagesInBulk] instead of
      *   emitting them one by one. Use for backlogs, never for messages arriving in step with
@@ -2367,10 +2703,22 @@ class ChatViewModel @Inject constructor(
                     buildReplyPreviewMessage(effectiveMessage)?.let { bulk += it }
                     bulk += effectiveMessage
                 } else {
-                    if (replayStartTimeMs != null) ChatReplayPacing.awaitPlayback(kickReplayIsPlaying)
-                    buildReplyPreviewMessage(effectiveMessage)?.let { onMessage(it, replayGeneration) }
-                    if (replayStartTimeMs != null) ChatReplayPacing.awaitPlayback(kickReplayIsPlaying)
-                    onMessage(effectiveMessage, replayGeneration)
+                    if (replayStartTimeMs == null) {
+                        cacheOwnIdentityFromMessage(effectiveMessage)
+                    }
+                    val optimisticMatch = if (replayStartTimeMs == null) {
+                        optimisticChatTracker.matchIncomingEcho(effectiveMessage)
+                    } else {
+                        null
+                    }
+                    if (optimisticMatch != null) {
+                        reconcileOptimisticEcho(optimisticMatch, effectiveMessage)
+                    } else {
+                        if (replayStartTimeMs != null) ChatReplayPacing.awaitPlayback(kickReplayIsPlaying)
+                        buildReplyPreviewMessage(effectiveMessage)?.let { onMessage(it, replayGeneration) }
+                        if (replayStartTimeMs != null) ChatReplayPacing.awaitPlayback(kickReplayIsPlaying)
+                        onMessage(effectiveMessage, replayGeneration)
+                    }
                 }
                 addChatter(effectiveMessage.userName)
                 emitted += 1
@@ -2442,6 +2790,7 @@ class ChatViewModel @Inject constructor(
     }
 
     private suspend fun clearChatMessages(): Int {
+        optimisticChatTracker.clear()
         val size = clearChatBuffers(rawChatMessages, chatMessages)
         if (size > 0) {
             removeMessages.emit(size)
@@ -3083,6 +3432,7 @@ class ChatViewModel @Inject constructor(
         loadKickInitialRoomStateIfNeeded(channelId, channelLogin)
         loadKickUserRelationship(channelLogin, currentChatChannelName)
         hydrateStvChannelCosmetics(channelId)
+        warmUpChatSendConnection()
         chatReadJob = viewModelScope.launch {
             val resolvedChannel = runCatching {
                 kickRepository.getChannel(channelLogin)
@@ -3093,6 +3443,12 @@ class ChatViewModel @Inject constructor(
                 } ?: throw error
             }.getOrNull()
             currentCoroutineContext().ensureActive()
+            (resolvedChannel?.userId ?: resolvedChannel?.user?.id)?.let { broadcasterUserId ->
+                channelLogin.trim().takeIf { it.isNotBlank() }?.let { kickBroadcasterUserIds[it] = broadcasterUserId }
+                channelId?.trim()?.takeIf { it.isNotBlank() }?.let { kickBroadcasterUserIds[it] = broadcasterUserId }
+                resolvedChannel?.id?.toString()?.takeIf { it.isNotBlank() }?.let { kickBroadcasterUserIds[it] = broadcasterUserId }
+                resolvedChannel?.slug?.trim()?.takeIf { it.isNotBlank() }?.let { kickBroadcasterUserIds[it] = broadcasterUserId }
+            }
             val effectiveChannelId = resolvedChannel?.id?.toString()?.takeIf { it.isNotBlank() }
                 ?: channelId?.takeIf { it.isNotBlank() }
             val livestreamId = resolvedChannel?.livestream?.id?.toString()?.takeIf { it.isNotBlank() }
@@ -3367,6 +3723,10 @@ class ChatViewModel @Inject constructor(
         synchronized(recentDeletedMessageIds) {
             recentDeletedMessageIds.clear()
         }
+        optimisticChatTracker.clear()
+        cachedOwnKickColor = null
+        cachedOwnKickBadges = null
+        cachedOwnKickUserName = null
         val centrifugoSocket = kickCentrifugoChatWebSocket
         if (centrifugoSocket != null) {
             MainScope().launch(Dispatchers.IO) {
@@ -4626,101 +4986,122 @@ class ChatViewModel @Inject constructor(
     }
 
     private fun sendMessage(message: CharSequence, networkLibrary: String?, channelId: String?, channelLogin: String?, replyId: String? = null) {
-        val content = synchronized(thirdPartyEmotes) {
-            encodeKickChatMessage(message.toString(), kickEmoteGroups.value.flatMap { it.emotes } + thirdPartyEmotes)
-        }
+        val content = encodeKickChatMessage(message.toString(), kickEmoteTokenMap)
+        val sessionGeneration = chatSessionGeneration
         try {
             viewModelScope.launch {
-                val sessionGeneration = chatSessionGeneration
-                // NOTE: chatRestriction is advisory only (input hint + timeline notice).
-                // Never hard-block sends on local follow/sub/ban state: the relationship
-                // fetch returns an empty default on any network failure, which previously
-                // false-blocked legitimate sends (e.g. long-time followers). The server
-                // is authoritative and its errors are mapped via formatKickChatSendError.
-                val chatroomId = currentKickChatroomId
-                    ?: channelId?.let { getCachedKickRealtimeChatroomId(it, channelLogin) }
-                    ?: resolveKickRealtimeChatroomId(channelId.orEmpty(), channelLogin.orEmpty())
-                val accessToken = try {
-                    getKickAccessTokenForChatSend(propagateFailure = true)
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    if (KickAuthRequestException.isBackendUnavailable(e)) {
-                        onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, applicationContext.getString(R.string.kick_oauth_backend_unreachable))))
-                    } else if (KickAuthRequestException.isSessionUnusable(e)) {
-                        AuthStateHelper.markUnexpectedLogout(applicationContext)
-                        AuthStateHelper.clearKickAuth(applicationContext)
-                        AuthStateHelper.clearLegacyWebAuth(applicationContext)
-                        onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, applicationContext.getString(R.string.token_expired))))
-                    } else {
-                        // Retryable refresh failure (signature/clock error, transport):
-                        // keep the session and surface the error without logging out.
-                        onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, formatKickChatSendError(e))))
+                chatSendMutex.withLock {
+                    if (sessionGeneration != chatSessionGeneration) return@launch
+                    val optimisticLocalId = insertOptimisticMessage(content, replyId)
+                    // NOTE: chatRestriction is advisory only (input hint + timeline notice).
+                    // Never hard-block sends on local follow/sub/ban state: the relationship
+                    // fetch returns an empty default on any network failure, which previously
+                    // false-blocked legitimate sends (e.g. long-time followers). The server
+                    // is authoritative and its errors are mapped via formatKickChatSendError.
+                    val chatroomId = currentKickChatroomId
+                        ?: channelId?.let { getCachedKickRealtimeChatroomId(it, channelLogin) }
+                        ?: resolveKickRealtimeChatroomId(channelId.orEmpty(), channelLogin.orEmpty())
+                    val accessToken = try {
+                        getKickAccessTokenForChatSend(propagateFailure = true)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                        if (KickAuthRequestException.isBackendUnavailable(e)) {
+                            onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, applicationContext.getString(R.string.kick_oauth_backend_unreachable))))
+                        } else if (KickAuthRequestException.isSessionUnusable(e)) {
+                            AuthStateHelper.markUnexpectedLogout(applicationContext)
+                            AuthStateHelper.clearKickAuth(applicationContext)
+                            AuthStateHelper.clearLegacyWebAuth(applicationContext)
+                            onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, applicationContext.getString(R.string.token_expired))))
+                        } else {
+                            // Retryable refresh failure (signature/clock error, transport):
+                            // keep the session and surface the error without logging out.
+                            onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, formatKickChatSendError(e))))
+                        }
+                        return@launch
                     }
-                    return@launch
-                }
-                val broadcasterId = resolveKickBroadcasterUserId(channelId, channelLogin)
-                if (!accessToken.isNullOrBlank() && broadcasterId != null) {
-                    runCatching {
-                        kickRepository.sendChatMessage(accessToken, broadcasterId, content, replyId, chatroomId)
-                    }.onFailure { initialError ->
-                        if (initialError.message?.contains("(401)", ignoreCase = true) == true ||
-                            (initialError is KickAuthRequestException.HttpFailure && initialError.statusCode == 401)
-                        ) {
-                            var refreshFailureMessage: String? = null
-                            val retryToken = try {
-                                getKickAccessTokenForChatSend(forceRefresh = true, propagateFailure = true)
-                            } catch (refreshError: Exception) {
-                                if (refreshError is CancellationException) throw refreshError
-                                refreshFailureMessage = when {
-                                    KickAuthRequestException.isBackendUnavailable(refreshError) ->
-                                        applicationContext.getString(R.string.kick_oauth_backend_unreachable)
-                                    KickAuthRequestException.isSessionUnusable(refreshError) -> {
-                                        AuthStateHelper.markUnexpectedLogout(applicationContext)
-                                        AuthStateHelper.clearKickAuth(applicationContext)
-                                        AuthStateHelper.clearLegacyWebAuth(applicationContext)
-                                        applicationContext.getString(R.string.token_expired)
-                                    }
-                                    // Retryable refresh failure: keep the session.
-                                    else -> formatKickChatSendError(refreshError)
-                                }
-                                null
+                    val broadcasterId = resolveKickBroadcasterUserId(channelId, channelLogin)
+                    if (!accessToken.isNullOrBlank() && broadcasterId != null) {
+                        runCatching {
+                            kickRepository.sendChatMessage(accessToken, broadcasterId, content, replyId, chatroomId)
+                        }.onSuccess { response ->
+                            if (response.data?.isSent == false) {
+                                rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                                reportKickChatSendFailure(java.io.IOException(response.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration)
+                                return@launch
                             }
-                            if (!retryToken.isNullOrBlank()) {
-                                runCatching {
-                                    kickRepository.sendChatMessage(retryToken, broadcasterId, content, replyId, chatroomId)
-                                }.onFailure { retryError ->
-                                    if (retryError.message?.contains("(401)", ignoreCase = true) == true ||
-                                        (retryError is KickAuthRequestException.HttpFailure && retryError.statusCode == 401)
-                                    ) {
+                            handleOptimisticHttpSuccess(optimisticLocalId, response.data?.messageId, sessionGeneration)
+                        }.onFailure { initialError ->
+                            if (initialError.message?.contains("(401)", ignoreCase = true) == true ||
+                                (initialError is KickAuthRequestException.HttpFailure && initialError.statusCode == 401)
+                            ) {
+                                var refreshFailureMessage: String? = null
+                                val retryToken = try {
+                                    getKickAccessTokenForChatSend(forceRefresh = true, propagateFailure = true)
+                                } catch (refreshError: Exception) {
+                                    if (refreshError is CancellationException) throw refreshError
+                                    refreshFailureMessage = when {
+                                        KickAuthRequestException.isBackendUnavailable(refreshError) ->
+                                            applicationContext.getString(R.string.kick_oauth_backend_unreachable)
+                                        KickAuthRequestException.isSessionUnusable(refreshError) -> {
+                                            AuthStateHelper.markUnexpectedLogout(applicationContext)
+                                            AuthStateHelper.clearKickAuth(applicationContext)
+                                            AuthStateHelper.clearLegacyWebAuth(applicationContext)
+                                            applicationContext.getString(R.string.token_expired)
+                                        }
+                                        // Retryable refresh failure: keep the session.
+                                        else -> formatKickChatSendError(refreshError)
+                                    }
+                                    null
+                                }
+                                if (!retryToken.isNullOrBlank()) {
+                                    runCatching {
+                                        kickRepository.sendChatMessage(retryToken, broadcasterId, content, replyId, chatroomId)
+                                    }.onSuccess { retryResponse ->
+                                        if (retryResponse.data?.isSent == false) {
+                                            rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                                            reportKickChatSendFailure(java.io.IOException(retryResponse.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration)
+                                            return@launch
+                                        }
+                                        handleOptimisticHttpSuccess(optimisticLocalId, retryResponse.data?.messageId, sessionGeneration)
+                                    }.onFailure { retryError ->
+                                        if (retryError.message?.contains("(401)", ignoreCase = true) == true ||
+                                            (retryError is KickAuthRequestException.HttpFailure && retryError.statusCode == 401)
+                                        ) {
+                                            AuthStateHelper.markUnexpectedLogout(applicationContext)
+                                            AuthStateHelper.clearKickAuth(applicationContext)
+                                            AuthStateHelper.clearLegacyWebAuth(applicationContext)
+                                        }
+                                        rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                                        reportKickChatSendFailure(retryError, channelLogin, channelId, sessionGeneration)
+                                    }
+                                } else {
+                                    // The refresh either threw (message captured above, logout
+                                    // already applied when the session was truly revoked) or a
+                                    // Google session returned null: its mobile token is dead.
+                                    if (refreshFailureMessage == null) {
                                         AuthStateHelper.markUnexpectedLogout(applicationContext)
                                         AuthStateHelper.clearKickAuth(applicationContext)
                                         AuthStateHelper.clearLegacyWebAuth(applicationContext)
+                                        refreshFailureMessage = applicationContext.getString(R.string.token_expired)
                                     }
-                                    reportKickChatSendFailure(retryError, channelLogin, channelId, sessionGeneration)
+                                    rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                                    onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, refreshFailureMessage)))
                                 }
                             } else {
-                                // The refresh either threw (message captured above, logout
-                                // already applied when the session was truly revoked) or a
-                                // Google session returned null: its mobile token is dead.
-                                if (refreshFailureMessage == null) {
-                                    AuthStateHelper.markUnexpectedLogout(applicationContext)
-                                    AuthStateHelper.clearKickAuth(applicationContext)
-                                    AuthStateHelper.clearLegacyWebAuth(applicationContext)
-                                    refreshFailureMessage = applicationContext.getString(R.string.token_expired)
-                                }
-                                onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, refreshFailureMessage)))
+                                rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                                reportKickChatSendFailure(initialError, channelLogin, channelId, sessionGeneration)
                             }
-                        } else {
-                            reportKickChatSendFailure(initialError, channelLogin, channelId, sessionGeneration)
                         }
-                    }
-                } else {
-                    val reason = if (accessToken.isNullOrBlank()) {
-                        applicationContext.getString(R.string.token_expired)
                     } else {
-                        "missing kick broadcaster user id"
+                        rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                        val reason = if (accessToken.isNullOrBlank()) {
+                            applicationContext.getString(R.string.token_expired)
+                        } else {
+                            "missing kick broadcaster user id"
+                        }
+                        onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, reason)))
                     }
-                    onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, reason)))
                 }
             }
         } catch (e: Exception) {

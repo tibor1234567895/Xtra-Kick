@@ -110,6 +110,35 @@ class ChatLoadingTest {
         assertSame(donation, relative.kicksDonation)
         assertSame(gift, relative.giftedSubInfo)
     }
+    @Test fun moderatedOptimisticRowsStayDeletedAfterEchoInPlaceAndAfterReordering() = runBlocking {
+        for (hasFollowingMessage in listOf(false, true)) {
+            val pending = ChatMessage(id = "pending:test", userId = "43", message = "hello", isPending = true, isDeleted = true)
+            val raw = ChatViewModel::class.java.getDeclaredField("rawChatMessages").apply { isAccessible = true }
+                .get(viewModel) as MutableList<ChatMessage>
+            raw.clear()
+            viewModel.chatMessages.clear()
+            raw += pending
+            viewModel.chatMessages += pending
+            if (hasFollowingMessage) {
+                val other = ChatMessage(id = "other", userId = "44", message = "later")
+                raw += other
+                viewModel.chatMessages += other
+            }
+            val tracker = com.xtrakick.app.util.chat.OptimisticChatTracker()
+            tracker.register("pending:test", null, "hello", "43", "tester", false, 0L)
+            val server = ChatMessage(id = "server", userId = "43", message = "hello")
+            val match = tracker.matchIncomingEcho(server)!!
+            val method = ChatViewModel::class.java.getDeclaredMethod("reconcileOptimisticEcho",
+                com.xtrakick.app.util.chat.OptimisticChatTracker.EchoMatch::class.java,
+                ChatMessage::class.java, Continuation::class.java).apply { isAccessible = true }
+            suspendCoroutineUninterceptedOrReturn<Unit> { cont -> method.invoke(viewModel, match, server, cont) }
+            assertFalse(viewModel.chatMessages.any { it.id == "pending:test" })
+            assertTrue(viewModel.chatMessages.single { it.id == "server" }.isDeleted)
+            assertTrue(raw.single { it.id == "server" }.isDeleted)
+            if (hasFollowingMessage) assertEquals("server", viewModel.chatMessages.last().id)
+        }
+    }
+
     private val context = RuntimeEnvironment.getApplication()
     private val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
     private val executor = Executors.newSingleThreadExecutor()

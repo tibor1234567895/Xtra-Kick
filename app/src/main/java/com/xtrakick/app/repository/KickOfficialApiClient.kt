@@ -1,6 +1,7 @@
 package com.xtrakick.app.repository
 
 import android.content.Context
+import android.os.SystemClock
 import com.xtrakick.app.model.kick.KickEventSubscription
 import com.xtrakick.app.model.kick.KickEventSubscriptionCreateResult
 import com.xtrakick.app.model.kick.KickEventSubscriptionRequestItem
@@ -47,6 +48,33 @@ class KickOfficialApiClient @Inject constructor(
 ) {
     companion object {
         private const val BASE_URL = "https://api.kick.com/public/v1"
+        private const val WARMUP_URL = "https://api.kick.com/"
+        private const val WARMUP_COOLDOWN_MS = 240_000L
+    }
+
+    @Volatile
+    private var lastWarmupElapsedMs = 0L
+
+    /**
+     * Pre-warms the DNS + TCP + TLS connection to api.kick.com in OkHttp's pool so the first
+     * chat send (or a send after idle pool eviction) does not pay a cold handshake.
+     */
+    suspend fun preconnect() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastWarmupElapsedMs != 0L && now - lastWarmupElapsedMs < WARMUP_COOLDOWN_MS) return
+        lastWarmupElapsedMs = now
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val request = Request.Builder()
+                    .url(WARMUP_URL)
+                    .head()
+                    .header("Accept", "application/json")
+                    .build()
+                okHttpClient.newCall(request).execute().use { response ->
+                    response.body.close()
+                }
+            }
+        }
     }
 
     suspend fun getUsers(accessToken: String, ids: List<Long>? = null): List<KickOfficialUser> {
@@ -342,6 +370,7 @@ class KickOfficialApiClient @Inject constructor(
             .build()
 
         okHttpClient.newCall(request).execute().use { response ->
+            lastWarmupElapsedMs = SystemClock.elapsedRealtime()
             val responseBody = response.body.string()
             if (!response.isSuccessful) {
                 val message = responseBody

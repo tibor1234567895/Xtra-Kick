@@ -23,10 +23,13 @@ class ChatMessage(
     val fullMsg: String? = null,
     val kicksDonation: KicksDonation? = null,
     val giftedSubInfo: GiftedSubInfo? = null,
+    val isPending: Boolean = false,
 ) {
     fun copyContent(
+        id: String? = this.id,
         timestamp: Long? = this.timestamp,
         isDeleted: Boolean = this.isDeleted,
+        isPending: Boolean = this.isPending,
     ): ChatMessage = ChatMessage(
         id = id,
         userId = userId,
@@ -50,6 +53,7 @@ class ChatMessage(
         fullMsg = fullMsg,
         kicksDonation = kicksDonation,
         giftedSubInfo = giftedSubInfo,
+        isPending = isPending,
     )
 
     /**

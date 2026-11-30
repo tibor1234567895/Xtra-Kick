@@ -86,9 +86,9 @@ class WebSocketTest {
                 messages.add(message)
             }
         })
-        WebSocket::class.java.getDeclaredField("inputStream").apply {
+        WebSocket::class.java.getDeclaredField("dataInputStream").apply {
             isAccessible = true
-            set(socket, ByteArrayInputStream(bytes))
+            set(socket, java.io.DataInputStream(ByteArrayInputStream(bytes)))
         }
         return socket
     }

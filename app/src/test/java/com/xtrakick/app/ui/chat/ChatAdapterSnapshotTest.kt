@@ -58,6 +58,48 @@ class ChatAdapterSnapshotTest {
         rv.stopScroll()
     }
 
+    @Test fun appendAndTrimDispatchOnlyTheirExactRanges() {
+        val original = List(3) { ChatMessage(id = "$it") }
+        val adapter = adapter(original)
+        val events = mutableListOf<String>()
+        adapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
+            override fun onItemRangeInserted(positionStart: Int, itemCount: Int) { events += "insert:$positionStart:$itemCount" }
+            override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) { events += "remove:$positionStart:$itemCount" }
+            override fun onChanged() { fail("Unexpected full reset") }
+        })
+        val appended = original + ChatMessage(id = "3")
+        adapter.submitList(appended)
+        assertEquals(listOf("insert:3:1"), events)
+        events.clear()
+        val trimmed = appended.drop(2) + ChatMessage(id = "4")
+        adapter.submitList(trimmed)
+        assertEquals(trimmed, adapter.currentList)
+        assertEquals(listOf("remove:0:2", "insert:2:1"), events)
+    }
+
+    @Test fun newerImmediateAppendSupersedesPendingContentDiff() {
+        val original = listOf(ChatMessage(id = "one", message = "old"))
+        val adapter = adapter(original)
+        val replacement = listOf(ChatMessage(id = "one", message = "edited"))
+        adapter.submitList(replacement)
+        val latest = original + ChatMessage(id = "two")
+        adapter.submitList(latest)
+        Thread.sleep(100)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(latest, adapter.currentList)
+    }
+
+    @Test fun changedContentAndReorderedRowsCommitCorrectSnapshots() {
+        val original = listOf(ChatMessage(id = "one"), ChatMessage(id = "two"))
+        val adapter = adapter(original)
+        val edited = listOf(original[1], ChatMessage(id = "one", message = "edited"))
+        var committed = false
+        adapter.submitList(edited) { committed = true }
+        awaitList(adapter, edited)
+        assertTrue(committed)
+        assertEquals("edited", adapter.currentList.last().message)
+    }
+
     private fun layout(rv: RecyclerView) {
         rv.measure(View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY))

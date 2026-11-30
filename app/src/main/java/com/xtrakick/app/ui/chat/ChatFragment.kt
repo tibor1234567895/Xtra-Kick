@@ -2038,6 +2038,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         if (!hasFocus) {
                             hideAutoComplete()
                         } else {
+                            viewModel.warmUpChatSendConnection()
                             updateAutoComplete(editText.text)
                         }
                     }

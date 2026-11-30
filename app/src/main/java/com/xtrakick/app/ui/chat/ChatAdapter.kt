@@ -1,5 +1,7 @@
 package com.xtrakick.app.ui.chat
 
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.Drawable
@@ -29,7 +31,6 @@ import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.DiffUtil
-import androidx.recyclerview.widget.ListAdapter
 import com.xtrakick.app.R
 import com.xtrakick.app.model.chat.ChatMessage
 import com.xtrakick.app.model.chat.Emote
@@ -95,16 +96,51 @@ class ChatAdapter(
     private val replyModeClickListener: ((ChatMessage) -> Unit)?,
     private val imageClickListener: ((String?, String?, String?, Boolean?, Int?, Boolean?, String?) -> Unit)?,
     private var messageSpacingDp: Int = DEFAULT_MESSAGE_SPACING_DP,
-) : ListAdapter<ChatMessage, ChatAdapter.ViewHolder>(object : DiffUtil.ItemCallback<ChatMessage>() {
-    override fun areItemsTheSame(oldItem: ChatMessage, newItem: ChatMessage): Boolean =
-        oldItem === newItem || (oldItem.id != null && oldItem.id == newItem.id && oldItem.isReply == newItem.isReply)
+) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
-    // Content updates replace immutable messages; ChatMessage deliberately uses identity equality.
-    @android.annotation.SuppressLint("DiffUtilEquals")
-    override fun areContentsTheSame(oldItem: ChatMessage, newItem: ChatMessage): Boolean = oldItem === newItem
-}) {
-
+    var currentList: List<ChatMessage> = emptyList()
+        private set
     private val messages: List<ChatMessage> get() = currentList
+    private var listGeneration = 0
+
+    override fun getItemCount(): Int = currentList.size
+
+    fun submitList(list: List<ChatMessage>, commitCallback: Runnable? = null) {
+        val generation = ++listGeneration
+        val previous = currentList
+        val removed = if (previous.isEmpty()) 0 else {
+            previous.indexOfFirst { it === list.firstOrNull() }.coerceAtLeast(0)
+        }
+        val retained = previous.size - removed
+        val appendOnly = list.size >= retained &&
+            (0 until retained).all { previous[it + removed] === list[it] }
+        if (appendOnly) {
+            currentList = list
+            if (removed > 0) notifyItemRangeRemoved(0, removed)
+            if (list.size > retained) notifyItemRangeInserted(retained, list.size - retained)
+            commitCallback?.run()
+            return
+        }
+        fragment.lifecycleScope.launch {
+            val diff = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                    override fun getOldListSize(): Int = previous.size
+                    override fun getNewListSize(): Int = list.size
+                    override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                        val old = previous[oldItemPosition]
+                        val new = list[newItemPosition]
+                        return old === new || (old.id != null && old.id == new.id && old.isReply == new.isReply)
+                    }
+                    override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                        previous[oldItemPosition] === list[newItemPosition]
+                })
+            }
+            if (generation != listGeneration) return@launch
+            currentList = list
+            diff.dispatchUpdatesTo(this@ChatAdapter)
+            commitCallback?.run()
+        }
+    }
 
     init {
         submitList(synchronized(initialMessages) { initialMessages.toList() })
@@ -354,7 +390,12 @@ class ChatAdapter(
         return MessageClickedChatAdapter(
             messages, localChatEmotes, thirdPartyEmotes, globalBadges, channelBadges, namePaints, stvBadges, personalEmoteSets,
             stvUsers, enableTimestamps, timestampFormat, firstMsgVisibility, firstChatMsg, redeemedChatMsg, redeemedNoMsg, rewardChatMsg, replyMessage,
-            { chatMessage -> selectedMessage = chatMessage; replyClickListener?.invoke() },
+            { chatMessage ->
+                if (!chatMessage.isPending && chatMessage.id?.startsWith("pending") != true) {
+                    selectedMessage = chatMessage
+                    replyClickListener?.invoke()
+                }
+            },
             { url, name, format, isAnimated, source, thirdParty, emoteId -> imageClickListener?.invoke(url, name, format, isAnimated, source, thirdParty, emoteId) },
             useRandomColors, useReadableColors, isLightTheme, nameDisplay, useBoldNames, showNamePaints, showStvBadges, showKickBadges, showPersonalEmotes,
             enableAlternatingLineShadows, alternatingLineShadowStrength, showSystemMessageEmotes, chatUrl, getEmoteBytes, fragment, dialogBackgroundColor, messageTextSize, emoteSize.coerceAtLeast(1), badgeSize.coerceAtLeast(1),
@@ -573,7 +614,12 @@ class ChatAdapter(
                 ellipsize = if (chatMessage.isReply && !expanded) TextUtils.TruncateAt.END else null
                 text = formattedMessage
                 textSize = if (chatMessage.isReply) messageTextSize * 0.88f else messageTextSize
-                alpha = if (chatMessage.isDeleted) 0.62f else if (chatMessage.isReply) 0.78f else 1f
+                alpha = when {
+                    chatMessage.isPending -> 0.55f
+                    chatMessage.isDeleted -> 0.62f
+                    chatMessage.isReply -> 0.78f
+                    else -> 1f
+                }
                 when {
                     isKicksDonation -> {
                         containerView.background = createKicksBackgroundDrawable(resolvedBackgroundColor)
@@ -727,6 +773,7 @@ class ChatAdapter(
         // the ClickableSpan added in bindMessage. Reply previews (synthetic quote rows) forward
         // their gestures to the reply message that follows them.
         private fun handleMessageTap(message: ChatMessage, position: Int) {
+            if (message.isPending || message.id?.startsWith("pending") == true) return
             val now = SystemClock.elapsedRealtime()
             val bindKey = messageBindKey(message)
             val isDoubleTap = !gestureHasMultiplePointers &&
@@ -747,6 +794,7 @@ class ChatAdapter(
                 message
             }
             if (target != null && ChatAdapterUtils.hasUserIdentity(target)) {
+                if (target.isPending || target.id?.startsWith("pending") == true) return
                 selectedMessage = target
                 replyModeClickListener?.invoke(target)
             }

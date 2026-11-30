@@ -4912,6 +4912,12 @@ class KickRepository @Inject constructor(
         return runCatching { URI(baseUrl).resolve(url).toString() }.getOrElse { url }
     }
 
+    suspend fun warmUpChatSendConnection() {
+        if (AuthStateHelper.isKickLoggedIn(context) && !AuthStateHelper.isKickGoogleSession(context)) {
+            kickOfficialApiClient.preconnect()
+        }
+    }
+
     suspend fun sendChatMessage(
         accessToken: String,
         broadcasterUserId: Long,
@@ -5795,7 +5801,7 @@ class KickRepository @Inject constructor(
         return KickResolvedUser(id = id, login = login, name = name)
     }
 
-    private fun extractContentAndEmotes(rawContent: String?): Pair<String?, List<ChatEmote>?> {
+    internal fun extractContentAndEmotes(rawContent: String?): Pair<String?, List<ChatEmote>?> {
         if (rawContent.isNullOrEmpty() || !rawContent.contains("[emote:")) {
             return rawContent to null
         }

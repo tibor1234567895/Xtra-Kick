@@ -14,6 +14,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.BufferedInputStream
 import java.io.BufferedWriter
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -45,6 +46,7 @@ class WebSocket(
 ) {
     @Volatile private var socket: Socket? = null
     private var inputStream: InputStream? = null
+    private var dataInputStream: DataInputStream? = null
     private var outputStream: OutputStream? = null
     private var pingJob: Job? = null
     private val pongChannel = Channel<Unit>(Channel.CONFLATED)
@@ -183,9 +185,12 @@ class WebSocket(
             transport
         }
 
-        inputStream = socket?.inputStream
-        outputStream = socket?.outputStream
-        val handshakeInput = requireNotNull(inputStream)
+        runCatching { finalSocket.tcpNoDelay = true }
+        val bufferedInput = BufferedInputStream(finalSocket.inputStream, 8192)
+        inputStream = bufferedInput
+        dataInputStream = DataInputStream(bufferedInput)
+        outputStream = finalSocket.outputStream
+        val handshakeInput: InputStream = bufferedInput
         val writer = BufferedWriter(OutputStreamWriter(outputStream))
         val key = Base64.encodeToString(Random.nextBytes(16), Base64.NO_WRAP)
         writer.write("GET /$path HTTP/1.1\r\n")
@@ -254,7 +259,7 @@ class WebSocket(
     }
 
     suspend fun readNextFrame(): Boolean = withContext(Dispatchers.IO) {
-        val currentInput = inputStream ?: return@withContext true
+        val currentInput = dataInputStream ?: return@withContext true
         val firstByte = currentInput.read()
         if (firstByte < 0) {
             return@withContext true
@@ -272,13 +277,13 @@ class WebSocket(
             LENGTH_SHORT -> {
                 val size = 2
                 val array = ByteArray(size)
-                DataInputStream(currentInput).readFully(array)
+                currentInput.readFully(array)
                 ByteBuffer.wrap(array).short.toInt() and 0xffff
             }
             LENGTH_LONG -> {
                 val size = 8
                 val array = ByteArray(size)
-                DataInputStream(currentInput).readFully(array)
+                currentInput.readFully(array)
                 val longLength = ByteBuffer.wrap(array).long
                 if (longLength < 0 || longLength > MAX_MESSAGE_BYTES) {
                     throw IOException("WebSocket frame exceeds size limit")
@@ -292,7 +297,7 @@ class WebSocket(
         }
         if (secondByte and MASKED_BIT != 0) throw IOException("Masked server frame")
         val data = ByteArray(length)
-        DataInputStream(currentInput).readFully(data)
+        currentInput.readFully(data)
         if (isControlFrame) {
             when (opcode) {
                 OPCODE_PING -> {
@@ -437,6 +442,7 @@ class WebSocket(
         setConnectedState(false)
         socket = null
         inputStream = null
+        dataInputStream = null
         outputStream = null
     }
 
@@ -451,6 +457,7 @@ class WebSocket(
         setConnectedState(false)
         socket = null
         inputStream = null
+        dataInputStream = null
         outputStream = null
     }
 
