@@ -55,7 +55,6 @@
                 style="?attr/tonalButtonStyle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginEnd="8dp"
                 android:text="@string/copy_emote_name"
                 android:textAllCaps="false"
                 android:visibility="gone"
@@ -65,15 +64,16 @@
                 tools:visibility="visible" />
 
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnCopyLink"
+                android:id="@+id/btnInsertEmote"
                 style="?attr/tonalButtonStyle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="@string/copy_link"
+                android:layout_marginStart="8dp"
+                android:text="@string/insert_emote"
                 android:textAllCaps="false"
                 android:visibility="gone"
                 app:cornerRadius="10dp"
-                app:icon="@drawable/baseline_content_copy_24"
+                app:icon="@drawable/ic_tag_faces_black_24dp"
                 app:iconGravity="textStart"
                 tools:visibility="visible" />
 

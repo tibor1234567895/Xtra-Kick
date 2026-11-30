@@ -354,6 +354,22 @@
         app:singleLineTitle="false" />
 
     <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="chat_dim_pending_messages"
+        android:summary="@string/chat_dim_pending_messages_summary"
+        android:title="@string/chat_dim_pending_messages"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="true"
+        android:key="chat_show_channel_points_button"
+        android:summary="@string/chat_show_channel_points_button_summary"
+        android:title="@string/chat_show_channel_points_button"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
         android:defaultValue="false"
         android:key="chat_disable"
         android:title="@string/disable_chat"

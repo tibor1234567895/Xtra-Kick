@@ -100,6 +100,38 @@ class ChatAdapterSnapshotTest {
         assertEquals("edited", adapter.currentList.last().message)
     }
 
+    @Test fun inPlacePendingConfirmationAndSubsequentAppendsCommitSynchronously() {
+        val base = ChatMessage(id = "srv-0", message = "hello")
+        val pending = ChatMessage(id = "pending:1", message = "KEKW", isPending = true)
+        val adapter = adapter(listOf(base, pending))
+
+        val confirmed = ChatMessage(id = "srv-1", message = "KEKW", isPending = false)
+        adapter.submitList(listOf(base, confirmed))
+        assertEquals(listOf("srv-0", "srv-1"), adapter.currentList.map { it.id })
+        assertFalse(adapter.currentList.last().isPending)
+
+        val next = ChatMessage(id = "srv-2", message = "world")
+        adapter.submitList(listOf(base, confirmed, next))
+        assertEquals(listOf("srv-0", "srv-1", "srv-2"), adapter.currentList.map { it.id })
+    }
+
+    @Test fun rollbackFollowedByRapidAppendsConvergesWithoutStarvation() {
+        val m0 = ChatMessage(id = "0", message = "m0")
+        val pending = ChatMessage(id = "pending:1", message = "fail", isPending = true)
+        val m1 = ChatMessage(id = "1", message = "m1")
+        val adapter = adapter(listOf(m0, pending, m1))
+
+        val rolledBack = listOf(m0, m1)
+        adapter.submitList(rolledBack)
+        val latest = mutableListOf(m0, m1)
+        repeat(10) { i ->
+            latest += ChatMessage(id = "live-$i", message = "live $i")
+            adapter.submitList(latest.toList())
+        }
+        awaitList(adapter, latest)
+        assertEquals(12, adapter.itemCount)
+    }
+
     private fun layout(rv: RecyclerView) {
         rv.measure(View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY))

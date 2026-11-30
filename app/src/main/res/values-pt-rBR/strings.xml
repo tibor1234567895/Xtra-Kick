@@ -166,6 +166,7 @@
     <string name="chat_modes_none">nenhum</string>
     <string name="copy_clip">Copiar para a área de transferência</string>
     <string name="copy_emote_name">Copiar nome</string>
+    <string name="insert_emote">Adicionar ao chat</string>
     <string name="chat_clear">Um moderador limpou o chat.</string>
     <string name="chat_timeout">%1$s foi temporariamente silenciado por %2$s.</string>
     <string name="chat_ban">%s foi banido permanentemente.</string>
@@ -202,6 +203,10 @@
     <string name="render_input_emotes_summary">Exibe as imagens dos emotes em vez de texto enquanto você digita uma mensagem</string>
     <string name="chat_keep_keyboard_open">Manter teclado aberto após enviar</string>
     <string name="chat_keep_keyboard_open_summary">Mantém o teclado e o campo de texto ativos após enviar uma mensagem</string>
+    <string name="chat_dim_pending_messages">Esmaecer mensagens ao enviar</string>
+    <string name="chat_dim_pending_messages_summary">Esmaecer brevemente as mensagens enviadas até o Kick confirmar o envio</string>
+    <string name="chat_show_channel_points_button">Botão de pontos do canal</string>
+    <string name="chat_show_channel_points_button_summary">Mostrar o ícone de pontos do canal na barra de entrada do chat</string>
     <string name="chat_message_spacing">Espaçamento entre mensagens</string>
     <string name="chat_identity_title">Identidade no chat</string>
     <string name="chat_identity_subtitle">Personalize suas insígnias e a cor do seu nome</string>

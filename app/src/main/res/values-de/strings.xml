@@ -166,6 +166,7 @@
     <string name="chat_modes_none">keine</string>
     <string name="copy_clip">In Zwischenablage kopieren</string>
     <string name="copy_emote_name">Namen kopieren</string>
+    <string name="insert_emote">Zum Chat hinzufügen</string>
     <string name="chat_clear">Der Chat wurde von einem Moderator gelöscht.</string>
     <string name="chat_timeout">%1$s wurde für %2$s stummgeschaltet.</string>
     <string name="chat_ban">%s wurde dauerhaft gesperrt.</string>
@@ -202,6 +203,10 @@
     <string name="render_input_emotes_summary">Zeigt beim Schreiben einer Nachricht Emote-Bilder statt reinem Text</string>
     <string name="chat_keep_keyboard_open">Tastatur nach dem Senden geöffnet lassen</string>
     <string name="chat_keep_keyboard_open_summary">Lässt Tastatur und Textfeld nach dem Senden einer Chatnachricht aktiv</string>
+    <string name="chat_dim_pending_messages">Nachrichten beim Senden abdunkeln</string>
+    <string name="chat_dim_pending_messages_summary">Gesendete Nachrichten kurz abdunkeln, bis Kick den Versand bestätigt</string>
+    <string name="chat_show_channel_points_button">Kanalpunkte-Schaltfläche</string>
+    <string name="chat_show_channel_points_button_summary">Das Kanalpunkte-Symbol in der Chat-Eingabeleiste anzeigen</string>
     <string name="chat_message_spacing">Nachrichtenabstand</string>
     <string name="chat_identity_title">Chat-Identität</string>
     <string name="chat_identity_subtitle">Badges und Farbe deines Benutzernamens anpassen</string>

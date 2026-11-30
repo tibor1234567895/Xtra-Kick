@@ -33,6 +33,10 @@ import dagger.hilt.android.AndroidEntryPoint
 class ImageClickedDialog : BottomSheetDialogFragment() {
 
     companion object {
+        const val REQUEST_INSERT_EMOTE = "image_clicked_insert_emote"
+        const val RESULT_EMOTE_NAME = "emote_name"
+        const val RESULT_NATIVE_EMOTE_ID = "native_emote_id"
+
         private const val IMAGE_URL = "image_url"
         private const val IMAGE_NAME = "image_name"
         private const val IMAGE_FORMAT = "image_format"
@@ -40,8 +44,18 @@ class ImageClickedDialog : BottomSheetDialogFragment() {
         private const val IMAGE_SOURCE = "image_source"
         private const val IMAGE_THIRD_PARTY = "image_third_party"
         private const val EMOTE_ID = "emote_id"
+        private const val CAN_INSERT_EMOTE = "can_insert_emote"
 
-        fun newInstance(url: String?, name: String?, format: String?, isAnimated: Boolean?, source: Int?, thirdParty: Boolean?, emoteId: String?): ImageClickedDialog {
+        fun newInstance(
+            url: String?,
+            name: String?,
+            format: String?,
+            isAnimated: Boolean?,
+            source: Int?,
+            thirdParty: Boolean?,
+            emoteId: String?,
+            canInsertEmote: Boolean = false,
+        ): ImageClickedDialog {
             val resolvedUrl = url?.takeIf { it.isNotBlank() }
                 ?: emoteId?.takeIf { it.isNotBlank() }?.let { "https://files.kick.com/emotes/$it/fullsize" }
             return ImageClickedDialog().apply {
@@ -52,7 +66,8 @@ class ImageClickedDialog : BottomSheetDialogFragment() {
                     IMAGE_ANIMATED to isAnimated,
                     IMAGE_SOURCE to source,
                     IMAGE_THIRD_PARTY to thirdParty,
-                    EMOTE_ID to emoteId
+                    EMOTE_ID to emoteId,
+                    CAN_INSERT_EMOTE to canInsertEmote,
                 )
             }
         }
@@ -110,7 +125,7 @@ class ImageClickedDialog : BottomSheetDialogFragment() {
                 }.build()
             )
             val emoteName = args.getString(IMAGE_NAME)?.takeIf { it.isNotBlank() }
-            val emoteUrl = args.getString(IMAGE_URL)?.takeIf { it.isNotBlank() }
+            val canInsertEmote = args.getBoolean(CAN_INSERT_EMOTE, false)
 
             imageName.isVisible = emoteName != null
             btnCopyName.isVisible = emoteName != null
@@ -121,10 +136,18 @@ class ImageClickedDialog : BottomSheetDialogFragment() {
                 imageName.setOnClickListener { copyName() }
             }
 
-            btnCopyLink.isVisible = emoteUrl != null
-            if (emoteUrl != null) {
-                btnCopyLink.setOnClickListener {
-                    copyToClipboard("emote_url", emoteUrl, getString(R.string.link_copied_to_clipboard))
+            btnInsertEmote.isVisible = emoteName != null && canInsertEmote
+            if (emoteName != null && canInsertEmote) {
+                btnInsertEmote.setOnClickListener {
+                    parentFragmentManager.setFragmentResult(
+                        REQUEST_INSERT_EMOTE,
+                        bundleOf(
+                            RESULT_EMOTE_NAME to emoteName,
+                            RESULT_NATIVE_EMOTE_ID to args.getString(EMOTE_ID)
+                                .takeUnless { args.getBoolean(IMAGE_THIRD_PARTY) },
+                        ),
+                    )
+                    dismissAllowingStateLoss()
                 }
             }
 

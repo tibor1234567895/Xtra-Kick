@@ -521,7 +521,7 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                                     val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
                                     toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
                                     collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
-                                    if (tabs.getOrNull(position) == "3") appBar.setExpanded(false, false)
+                                    if (tabs.getOrNull(viewPager.currentItem) == "3") appBar.setExpanded(false, false)
                                 }
                             } else {
                                 sortBar.root.visibility = View.GONE
@@ -530,7 +530,7 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                                     val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
                                     toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
                                     collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
-                                    if (tabs.getOrNull(position) == "3") appBar.setExpanded(false, false)
+                                    if (tabs.getOrNull(viewPager.currentItem) == "3") appBar.setExpanded(false, false)
                                 }
                             }
                         }

@@ -538,6 +538,9 @@ class KickRepository @Inject constructor(
                 if (isKickAuthDebugEnabled()) {
                     DiagnosticLogger.w(tag, "Kick public API headers missing token and backend base URL is unavailable")
                 }
+                if (propagateFailure) {
+                    throw IOException("Kick OAuth backend URL unavailable")
+                }
                 return headers
             }
 
@@ -562,6 +565,9 @@ class KickRepository @Inject constructor(
                 }
                 if (newAccessToken.isNullOrBlank()) {
                     DiagnosticLogger.w(tag, "Kick token refresh returned blank access token")
+                    if (propagateFailure) {
+                        throw IOException("Kick token refresh returned blank access token")
+                    }
                     headers
                 } else {
                     tokenPrefs.edit {
@@ -4910,12 +4916,6 @@ class KickRepository @Inject constructor(
 
     private fun resolvePlaylistUrl(baseUrl: String, url: String): String {
         return runCatching { URI(baseUrl).resolve(url).toString() }.getOrElse { url }
-    }
-
-    suspend fun warmUpChatSendConnection() {
-        if (AuthStateHelper.isKickLoggedIn(context) && !AuthStateHelper.isKickGoogleSession(context)) {
-            kickOfficialApiClient.preconnect()
-        }
     }
 
     suspend fun sendChatMessage(

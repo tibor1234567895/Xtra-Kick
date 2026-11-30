@@ -244,6 +244,8 @@ object AppConstants {
     const val CHAT_QUICK_EMOTES_SIZE = "chat_quick_emotes_size"
     const val CHAT_RENDER_INPUT_EMOTES = "chat_render_input_emotes"
     const val CHAT_KEEP_KEYBOARD_OPEN = "chat_keep_keyboard_open"
+    const val CHAT_DIM_PENDING_MESSAGES = "chat_dim_pending_messages"
+    const val CHAT_SHOW_CHANNEL_POINTS_BUTTON = "chat_show_channel_points_button"
     const val CHAT_SHOW_USERNOTICE = "chat_show_usernotice"
     const val CHAT_DISABLE_GIFT_TRAIN_BANNER = "chat_disable_gift_train_banner"
     const val CHAT_SHOW_CLEARMSG = "chat_show_clearmsg"

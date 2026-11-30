@@ -166,6 +166,7 @@
     <string name="chat_modes_none">yok</string>
     <string name="copy_clip">Panoya kopyala</string>
     <string name="copy_emote_name">İfade adını kopyala</string>
+    <string name="insert_emote">Sohbete ekle</string>
     <string name="chat_clear">Sohbet bir moderatör tarafından temizlendi.</string>
     <string name="chat_timeout">%1$s kullanıcısı %2$s boyunca sohbetten uzaklaştırıldı.</string>
     <string name="chat_ban">%s kalıcı olarak engellendi.</string>
@@ -202,6 +203,10 @@
     <string name="render_input_emotes_summary">Mesaj yazarken düz metin yerine emote görsellerini gösterir</string>
     <string name="chat_keep_keyboard_open">Gönderdikten sonra klavyeyi açık tut</string>
     <string name="chat_keep_keyboard_open_summary">Sohbet mesajı gönderdikten sonra klavyeyi ve metin alanını etkin bırakır</string>
+    <string name="chat_dim_pending_messages">Gönderilirken mesajları soluklaştır</string>
+    <string name="chat_dim_pending_messages_summary">Kick teslimatı onaylayana kadar gönderilen mesajları kısaca soluklaştır</string>
+    <string name="chat_show_channel_points_button">Kanal puanları düğmesi</string>
+    <string name="chat_show_channel_points_button_summary">Sohbet giriş çubuğunda kanal puanları simgesini göster</string>
     <string name="chat_message_spacing">Mesaj aralığı</string>
     <string name="chat_identity_title">Sohbet kimliği</string>
     <string name="chat_identity_subtitle">Rozetlerini ve kullanıcı adı rengini özelleştir</string>

@@ -225,6 +225,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             )
             AppConstants.CHAT_IMAGE_QUALITY -> refreshQuickEmotes()
             AppConstants.CHAT_DISABLE_GIFT_TRAIN_BANNER -> viewModel.dismissGiftTrain()
+            AppConstants.CHAT_SHOW_CHANNEL_POINTS_BUTTON -> renderChannelPointsButton()
         }
     }
 
@@ -650,9 +651,10 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     private fun renderChannelPointsButton() {
         val binding = _binding ?: return
         val isKickChat = currentChatSource().equals(AppConstants.KICK, true)
+        val showChannelPointsButton = requireContext().prefs().getBoolean(AppConstants.CHAT_SHOW_CHANNEL_POINTS_BUTTON, true)
         val visible = hasVisibleChannelPointState()
         binding.channelPointsButton.isGone = true
-        binding.channelPointsInputButton.isVisible = isKickChat
+        binding.channelPointsInputButton.isVisible = isKickChat && showChannelPointsButton
         binding.channelPointsInputButton.alpha = 1f
         binding.channelPointsInputButton.contentDescription = buildChannelPointsButtonText()
         binding.channelPointsInputButton.setOnClickListener {
@@ -1949,10 +1951,20 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                             (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(editText.windowToken, 0)
                             editText.clearFocus()
                             if (this@ChatFragment.childFragmentManager.findFragmentByTag("imageDialog") == null) {
-                                ImageClickedDialog.newInstance(url, name, format, isAnimated, source, thirdParty, emoteId).show(this@ChatFragment.childFragmentManager, "imageDialog")
+                                ImageClickedDialog.newInstance(
+                                    url = url,
+                                    name = name,
+                                    format = format,
+                                    isAnimated = isAnimated,
+                                    source = source,
+                                    thirdParty = thirdParty,
+                                    emoteId = emoteId,
+                                    canInsertEmote = messagingEnabled,
+                                ).show(this@ChatFragment.childFragmentManager, "imageDialog")
                             }
                         },
                         messageSpacingDp = liveSettings.messageSpacingDp,
+                        dimPendingMessages = liveSettings.dimPendingMessages,
                     )
                     recyclerView.let {
                         it.adapter = adapter
@@ -2034,11 +2046,29 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                             setScrollDownButtonVisible(false)
                         }
                     }
+                    childFragmentManager.setFragmentResultListener(
+                        ImageClickedDialog.REQUEST_INSERT_EMOTE,
+                        viewLifecycleOwner,
+                    ) { _, bundle ->
+                        val emoteName = bundle.getString(ImageClickedDialog.RESULT_EMOTE_NAME)
+                            ?.takeIf { it.isNotBlank() }
+                            ?: return@setFragmentResultListener
+                        if (!messagingEnabled) return@setFragmentResultListener
+                        viewModel.rememberSelectedKickEmote(
+                            emoteName,
+                            bundle.getString(ImageClickedDialog.RESULT_NATIVE_EMOTE_ID),
+                        )
+                        val current = editText.text
+                        if (current.isNotEmpty() && !current.last().isWhitespace()) {
+                            current.append(' ')
+                        }
+                        current.append(emoteName).append(' ')
+                        editText.setSelection(editText.length())
+                    }
                     editText.setOnFocusChangeListener { _, hasFocus ->
                         if (!hasFocus) {
                             hideAutoComplete()
                         } else {
-                            viewModel.warmUpChatSendConnection()
                             updateAutoComplete(editText.text)
                         }
                     }
@@ -3510,6 +3540,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             animatedEmoteFps = prefs.getString(AppConstants.CHAT_ANIMATED_EMOTE_FPS, "15")?.toIntOrNull()?.coerceIn(5, 60) ?: 15,
             enableOverlayEmotes = prefs.getBoolean(AppConstants.CHAT_ZEROWIDTH, true),
             messageSpacingDp = prefs.getInt(AppConstants.CHAT_MESSAGE_SPACING, ChatAdapter.DEFAULT_MESSAGE_SPACING_DP).coerceIn(0, 12),
+            dimPendingMessages = prefs.getBoolean(AppConstants.CHAT_DIM_PENDING_MESSAGES, true),
         )
     }
 
@@ -3593,6 +3624,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             AppConstants.CHAT_EMOTE_SIZE,
             AppConstants.CHAT_BADGE_SIZE,
             AppConstants.CHAT_MESSAGE_SPACING,
+            AppConstants.CHAT_DIM_PENDING_MESSAGES,
             AppConstants.ANIMATED_EMOTES,
             AppConstants.CHAT_ANIMATED_EMOTE_FPS,
             AppConstants.CHAT_ZEROWIDTH,

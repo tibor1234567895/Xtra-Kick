@@ -340,7 +340,7 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
     private fun updateButtons(chatMessage: ChatMessage) {
         with(binding) {
             if (requireArguments().getBoolean(KEY_MESSAGING) && (!chatMessage.userId.isNullOrBlank() || !chatMessage.userLogin.isNullOrBlank())) {
-                if (!chatMessage.id.isNullOrBlank()) {
+                if (!chatMessage.id.isNullOrBlank() && !chatMessage.isPending && !chatMessage.id.startsWith("pending")) {
                     reply.visibility = android.view.View.VISIBLE
                     reply.setOnClickListener {
                         listener.onReplyClicked(chatMessage.id, chatMessage.userLogin, chatMessage.userName, chatMessage.message)

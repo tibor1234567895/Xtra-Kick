@@ -170,6 +170,7 @@
     <string name="chat_modes_none">none</string>
     <string name="copy_clip">Copy to clipboard</string>
     <string name="copy_emote_name">Copy name</string>
+    <string name="insert_emote">Add to chat</string>
     <string name="chat_clear">Chat has been cleared by a moderator.</string>
     <string name="chat_timeout">%1$s has been timed out for %2$s.</string>
     <string name="chat_ban">%s has been permanently banned.</string>
@@ -207,6 +208,10 @@
     <string name="render_input_emotes_summary">Show emote images instead of plain names while typing a message</string>
     <string name="chat_keep_keyboard_open">Keep keyboard open after sending</string>
     <string name="chat_keep_keyboard_open_summary">Keep the keyboard and text field active after sending a chat message</string>
+    <string name="chat_dim_pending_messages">Dim messages while sending</string>
+    <string name="chat_dim_pending_messages_summary">Briefly dim sent messages until Kick confirms delivery</string>
+    <string name="chat_show_channel_points_button">Channel points button</string>
+    <string name="chat_show_channel_points_button_summary">Show the channel points icon in the chat input bar</string>
     <string name="chat_message_spacing">Message spacing</string>
     <string name="chat_identity_title">Chat identity</string>
     <string name="chat_identity_subtitle">Customize your badges and username color</string>

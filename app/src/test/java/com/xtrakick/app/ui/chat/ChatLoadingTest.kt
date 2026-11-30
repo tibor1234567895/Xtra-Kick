@@ -31,6 +31,7 @@ import com.xtrakick.app.ui.player.PlayerViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -67,6 +68,187 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 @Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class ChatLoadingTest {
+    private fun sendResponse(request: Request, status: Int, body: String): Response =
+        Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("fixture")
+            .body(body.toResponseBody("application/json".toMediaType())).build()
+
+    private fun oauthLogin() {
+        login()
+        context.tokenPrefs().edit().putString(AppConstants.KICK_LOGIN_METHOD, "oauth")
+            .putString(AppConstants.KICK_REFRESH_TOKEN, "old-refresh").commit()
+        context.prefs().edit().putString(AppConstants.KICK_DEBUG_OAUTH_BACKEND_OVERRIDE, "https://fixture.invalid").commit()
+    }
+
+    private suspend fun awaitSendError() = withTimeout(6_000) {
+        while (viewModel.chatMessages.none { it.systemMsg != null }) {
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+            delay(10)
+        }
+        assertFalse(viewModel.chatMessages.any { it.isPending })
+    }
+
+    @Test fun forbiddenDoesNotRetryOrClearEitherLoginMethod() = runBlocking {
+        for (google in listOf(false, true)) {
+            oauthLogin()
+            if (google) login()
+            viewModel.chatMessages.clear()
+            requests.clear()
+            sendHandler = { req ->
+                if (req.method == "POST") sendResponse(req, 403, """{"message":"Forbidden"}""") else null
+            }
+            viewModel.send("private-chat-content", null, "OkHttp", "42", "test", false)
+            awaitSendError()
+            val logs = org.robolectric.shadows.ShadowLog.getLogsForTag("KickChatSend").map { it.msg }
+            assertTrue(logs.any { it.contains("stage=initial status=403") })
+            assertFalse(logs.any { it.contains("private-chat-content") || it.contains("test-session") })
+            assertEquals(1, requests.count { it.method == "POST" })
+            assertEquals("test-session", context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
+        }
+    }
+
+    @Test fun refreshTransportFailurePreservesSessionAndRollsBackSend() = runBlocking {
+        oauthLogin()
+        sendHandler = { req ->
+            when {
+                req.url.encodedPath.endsWith("/refresh") -> throw java.io.IOException("fixture transport failure")
+                req.method == "POST" -> sendResponse(req, 401, "{}")
+                else -> null
+            }
+        }
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals("test-session", context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
+        assertEquals("old-refresh", context.tokenPrefs().getString(AppConstants.KICK_REFRESH_TOKEN, null))
+        assertEquals(1, requests.count { it.url.encodedPath.endsWith("/refresh") })
+    }
+
+    @Test fun staleRefreshRejectionCannotClearNewLogin() = runBlocking {
+        oauthLogin()
+        sendHandler = { req ->
+            when {
+                req.url.encodedPath.endsWith("/refresh") -> {
+                    context.tokenPrefs().edit().putString(AppConstants.KICK_ACCESS_TOKEN, "new-session")
+                        .putString(AppConstants.KICK_REFRESH_TOKEN, "new-refresh").commit()
+                    sendResponse(req, 400, """{"code":"invalid_grant"}""")
+                }
+                req.method == "POST" -> sendResponse(req, 401, "{}")
+                else -> null
+            }
+        }
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals("new-session", context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
+        assertEquals("new-refresh", context.tokenPrefs().getString(AppConstants.KICK_REFRESH_TOKEN, null))
+    }
+
+    @Test fun staleGoogleUnauthorizedCannotClearNewLogin() = runBlocking {
+        login()
+        sendHandler = { req ->
+            if (req.method == "POST") {
+                context.tokenPrefs().edit().putString(AppConstants.KICK_ACCESS_TOKEN, "new-session").commit()
+                sendResponse(req, 401, "{}")
+            } else null
+        }
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals("new-session", context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
+        assertEquals(1, requests.count { it.method == "POST" })
+    }
+
+    @Test fun staleInitialRefreshRejectionCannotClearNewLogin() = runBlocking {
+        oauthLogin()
+        context.tokenPrefs().edit().remove(AppConstants.KICK_ACCESS_TOKEN).commit()
+        sendHandler = { req ->
+            if (req.url.encodedPath.endsWith("/refresh")) {
+                context.tokenPrefs().edit().putString(AppConstants.KICK_ACCESS_TOKEN, "new-session")
+                    .putString(AppConstants.KICK_REFRESH_TOKEN, "new-refresh").commit()
+                sendResponse(req, 400, """{"code":"invalid_grant"}""")
+            } else null
+        }
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals("new-session", context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
+        assertEquals("new-refresh", context.tokenPrefs().getString(AppConstants.KICK_REFRESH_TOKEN, null))
+    }
+
+    @Test fun staleRetryUnauthorizedCannotClearNewLogin() = runBlocking {
+        oauthLogin()
+        sendHandler = { req ->
+            when {
+                req.url.encodedPath.endsWith("/refresh") -> sendResponse(req, 200,
+                    """{"access_token":"fresh-session","refresh_token":"fresh-refresh","expires_in":3600,"token_type":"Bearer"}""")
+                req.method == "POST" -> {
+                    if (req.header("Authorization") == "Bearer fresh-session") {
+                        context.tokenPrefs().edit().putString(AppConstants.KICK_ACCESS_TOKEN, "new-session")
+                            .putString(AppConstants.KICK_REFRESH_TOKEN, "new-refresh").commit()
+                    }
+                    sendResponse(req, 401, "{}")
+                }
+                else -> null
+            }
+        }
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals(2, requests.count { it.url.encodedPath == "/public/v1/chat" })
+        assertEquals("new-session", context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
+        assertEquals("new-refresh", context.tokenPrefs().getString(AppConstants.KICK_REFRESH_TOKEN, null))
+    }
+
+    @Test fun revokedCurrentSessionStillLogsOut() = runBlocking {
+        for (google in listOf(false, true)) {
+            oauthLogin()
+            if (google) login()
+            viewModel.chatMessages.clear()
+            sendHandler = { req ->
+                when {
+                    req.url.encodedPath.endsWith("/refresh") -> sendResponse(req, 400, """{"code":"invalid_grant"}""")
+                    req.method == "POST" -> sendResponse(req, 401, "{}")
+                    else -> null
+                }
+            }
+            viewModel.send("hello", null, "OkHttp", "42", "test", false)
+            awaitSendError()
+            assertNull(context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
+            assertNull(context.tokenPrefs().getString(AppConstants.KICK_REFRESH_TOKEN, null))
+        }
+    }
+
+    @Test fun concurrentRejectedTokensShareOneRefreshRequest() = runBlocking {
+        oauthLogin()
+        sendHandler = { req ->
+            if (req.url.encodedPath.endsWith("/refresh")) {
+                sendResponse(req, 200, """{"access_token":"fresh-session","refresh_token":"fresh-refresh","expires_in":3600,"token_type":"Bearer"}""")
+            } else null
+        }
+        val results = kotlinx.coroutines.coroutineScope {
+            List(2) {
+                async(Dispatchers.IO) {
+                    kick.getKickPublicApiHeadersWithRefresh("OkHttp", forceRefresh = true,
+                        expectedAccessToken = "test-session", propagateFailure = true)
+                }
+            }.map { it.await() }
+        }
+        assertEquals(1, requests.count { it.url.encodedPath.endsWith("/refresh") })
+        assertTrue(results.all { it[AppConstants.HEADER_TOKEN]?.contains("fresh-session") == true })
+    }
+
+    @Test fun selectedNativeEmoteSurvivesMissingAndReloadedCatalog() {
+        viewModel.rememberSelectedKickEmote("collectiblesdanse", "101")
+        val rebuild = ChatViewModel::class.java.getDeclaredMethod("rebuildKickEmoteTokenMap")
+            .apply { isAccessible = true }
+        rebuild.invoke(viewModel)
+        val tokensField = ChatViewModel::class.java.getDeclaredField("kickEmoteTokenMap")
+            .apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val tokens = tokensField.get(viewModel) as Map<String, String>
+        assertEquals("[emote:101:collectiblesdanse]", encodeKickChatMessage("collectiblesdanse", tokens))
+        viewModel.rememberSelectedKickEmote("SevenTV", null)
+        viewModel.rememberSelectedKickEmote("invalid", "-1")
+        @Suppress("UNCHECKED_CAST")
+        val unchanged = tokensField.get(viewModel) as Map<String, String>
+        assertEquals("SevenTV invalid", encodeKickChatMessage("SevenTV invalid", unchanged))
+    }
+
     @Test fun whispersStayLocalInBothCommandModesAndReplies() {
         context.tokenPrefs().edit()
             .putString(AppConstants.KICK_USER_ID, "43")
@@ -113,6 +295,7 @@ class ChatLoadingTest {
     @Test fun moderatedOptimisticRowsStayDeletedAfterEchoInPlaceAndAfterReordering() = runBlocking {
         for (hasFollowingMessage in listOf(false, true)) {
             val pending = ChatMessage(id = "pending:test", userId = "43", message = "hello", isPending = true, isDeleted = true)
+            @Suppress("UNCHECKED_CAST")
             val raw = ChatViewModel::class.java.getDeclaredField("rawChatMessages").apply { isAccessible = true }
                 .get(viewModel) as MutableList<ChatMessage>
             raw.clear()
@@ -204,6 +387,7 @@ class ChatLoadingTest {
     private val executor = Executors.newSingleThreadExecutor()
     private val json = Json { ignoreUnknownKeys = true }
     private val requests = CopyOnWriteArrayList<Request>()
+    private var sendHandler: ((Request) -> Response?)? = null
     private var historyMode = "empty"
     private var channelCategory = ""
     private var livestreamStatus = 200
@@ -215,6 +399,7 @@ class ChatLoadingTest {
     private val client = OkHttpClient.Builder().addInterceptor { chain ->
         val request = chain.request()
         requests += request
+        sendHandler?.invoke(request)?.let { return@addInterceptor it }
         val path = request.url.encodedPath
         var status = 200
         val body = when {
@@ -269,7 +454,7 @@ class ChatLoadingTest {
         database.close()
         ChatBannerDismissalStore(context).clear()
         context.tokenPrefs().edit().clear().commit()
-        context.prefs().edit().remove(AppConstants.CHAT_POLLS_SHOW).remove(AppConstants.CHAT_PREDICTIONS_SHOW).commit()
+        context.prefs().edit().remove(AppConstants.KICK_DEBUG_OAUTH_BACKEND_OVERRIDE).remove(AppConstants.CHAT_POLLS_SHOW).remove(AppConstants.CHAT_PREDICTIONS_SHOW).commit()
         executor.shutdownNow()
     }
 

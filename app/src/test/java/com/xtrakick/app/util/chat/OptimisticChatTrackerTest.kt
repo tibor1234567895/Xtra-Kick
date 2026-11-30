@@ -93,7 +93,7 @@ class OptimisticChatTrackerTest {
     }
 
     @Test
-    fun rapidDuplicateEmotesReconcileInFifoOrder() {
+    fun ambiguousDuplicateEchoesWaitForHttpIds() {
         var now = 1_000L
         val tracker = OptimisticChatTracker(nowProvider = { now })
 
@@ -107,9 +107,14 @@ class OptimisticChatTrackerTest {
         val second = tracker.matchIncomingEcho(ChatMessage(id = "srv-2", userId = "42", message = "KEKW"))
         val third = tracker.matchIncomingEcho(ChatMessage(id = "srv-3", userId = "42", message = "KEKW"))
 
-        assertEquals("pending:1", first?.entry?.localId)
-        assertEquals("pending:2", second?.entry?.localId)
-        assertEquals("pending:3", third?.entry?.localId)
+        assertNull(first)
+        assertNull(second)
+        assertNull(third)
+        for (i in 1..3) {
+            val action = tracker.onHttpSuccess("pending:$i", "srv-$i")
+            assertTrue(action is OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate)
+            assertEquals("pending:$i", (action as OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate).entry.localId)
+        }
     }
 
     @Test
@@ -201,5 +206,93 @@ class OptimisticChatTrackerTest {
         tracker.register("pending:new", null, "fresh", "42", "alice", delayedModeAtSend = false, delayMs = 0L)
         tracker.clear()
         assertNull(tracker.matchIncomingEcho(ChatMessage(id = "srv-new", userId = "42", message = "fresh")))
+    }
+
+    @Test
+    fun concurrentRapidSendsReconcileWhenHttpCompletesOutOfOrder() {
+        var now = 1_000L
+        val tracker = OptimisticChatTracker(nowProvider = { now })
+
+        tracker.register("pending:1", null, "KEKW", "42", "alice", delayedModeAtSend = false, delayMs = 0L)
+        now += 20L
+        tracker.register("pending:2", null, "KEKW", "42", "alice", delayedModeAtSend = false, delayMs = 0L)
+
+        // Second HTTP request completes first with its server id.
+        assertTrue(tracker.onHttpSuccess("pending:2", "srv-2") is OptimisticChatTracker.HttpConfirmAction.WaitForEcho)
+
+        // Echo for srv-2 matches pending:2 by id, leaving pending:1 ready for srv-1.
+        val match2 = tracker.matchIncomingEcho(ChatMessage(id = "srv-2", userId = "42", message = "KEKW"))
+        assertEquals("pending:2", match2?.entry?.localId)
+
+        val match1 = tracker.matchIncomingEcho(ChatMessage(id = "srv-1", userId = "42", message = "KEKW"))
+        assertEquals("pending:1", match1?.entry?.localId)
+        assertEquals(OptimisticChatTracker.HttpConfirmAction.AlreadyReconciled, tracker.onHttpSuccess("pending:1", "srv-1"))
+    }
+
+    @Test
+    fun ambiguousEchoRemovesOnlyTheHttpIdentifiedPendingRow() {
+        val tracker = OptimisticChatTracker(nowProvider = { 1_000L })
+
+        // Echo arrives before HTTP2 succeeds and HTTP1 fails.
+        tracker.register("pending:1", null, "KEKW", "42", "alice", delayedModeAtSend = false, delayMs = 0L)
+        tracker.register("pending:2", null, "KEKW", "42", "alice", delayedModeAtSend = false, delayMs = 0L)
+        assertNull(tracker.matchIncomingEcho(ChatMessage(id = "srv-2", userId = "42", message = "KEKW")))
+        val actionA = tracker.onHttpSuccess("pending:2", "srv-2")
+        assertTrue(actionA is OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate)
+        assertEquals("pending:2", (actionA as OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate).entry.localId)
+        assertNotNull(tracker.onHttpFailure("pending:1"))
+
+        // The failed request may also finish before the successful one.
+        tracker.register("pending:3", null, "KEKW", "42", "alice", delayedModeAtSend = false, delayMs = 0L)
+        tracker.register("pending:4", null, "KEKW", "42", "alice", delayedModeAtSend = false, delayMs = 0L)
+        assertNull(tracker.matchIncomingEcho(ChatMessage(id = "srv-4", userId = "42", message = "KEKW")))
+        assertNotNull(tracker.onHttpFailure("pending:3"))
+        val actionB = tracker.onHttpSuccess("pending:4", "srv-4")
+        assertTrue(actionB is OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate)
+        assertEquals("pending:4", (actionB as OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate).entry.localId)
+    }
+
+    @Test
+    fun reversedEchoCannotHideAnotherSuccessfulSendWhenItsEchoIsLost() {
+        for (delayed in listOf(false, true)) {
+            val tracker = OptimisticChatTracker(nowProvider = { 1_000L })
+            tracker.register("pending:1", null, "GG", "42", "alice", delayed, 5_000L)
+            tracker.register("pending:2", null, "GG", "42", "alice", delayed, 5_000L)
+            assertNull(tracker.matchIncomingEcho(ChatMessage(id = "srv-2", userId = "42", message = "GG")))
+
+            val first = tracker.onHttpSuccess("pending:1", "srv-1")
+            if (delayed) {
+                assertTrue(first is OptimisticChatTracker.HttpConfirmAction.ConfirmInPlaceNow)
+            } else {
+                assertTrue(first is OptimisticChatTracker.HttpConfirmAction.WaitForEcho)
+                assertEquals("srv-1", tracker.onEchoFallbackTimeout("pending:1")?.serverMessageId)
+            }
+            assertTrue(tracker.onHttpSuccess("pending:2", "srv-2") is OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate)
+            // A repeated echo must not claim the remaining request by content.
+            assertNull(tracker.matchIncomingEcho(ChatMessage(id = "srv-2", userId = "42", message = "GG")))
+            assertEquals("pending:1", tracker.matchIncomingEcho(ChatMessage(id = "srv-1", userId = "42", message = "GG"))?.entry?.localId)
+        }
+    }
+
+    @Test
+    fun delayedConfirmedEntrySurvivesRetainVisibleEntriesUntilEchoAndExpiresAfterTtl() {
+        var now = 1_000L
+        val tracker = OptimisticChatTracker(nowProvider = { now })
+        tracker.register("pending:delay", null, "LMAO", "42", "alice", delayedModeAtSend = true, delayMs = 10_000L)
+        assertTrue(tracker.onHttpSuccess("pending:delay", "srv-delay") is OptimisticChatTracker.HttpConfirmAction.ConfirmInPlaceNow)
+
+        // Row scrolled past messageLimit before delayed echo arrived.
+        tracker.retainVisibleEntries(emptySet())
+
+        val match = tracker.matchIncomingEcho(ChatMessage(id = "srv-delay", userId = "42", message = "LMAO"))
+        assertNotNull(match)
+        assertTrue(match!!.keepInPlace)
+
+        // A delayed confirmed entry whose echo never arrives expires cleanly after ttlMs.
+        tracker.register("pending:lost", null, "LMAO", "42", "alice", delayedModeAtSend = true, delayMs = 10_000L)
+        assertTrue(tracker.onHttpSuccess("pending:lost", "srv-lost") is OptimisticChatTracker.HttpConfirmAction.ConfirmInPlaceNow)
+        now += 10_000L + OptimisticChatTracker.DELAYED_ECHO_GRACE_MS + 1L
+        tracker.retainVisibleEntries(emptySet())
+        assertNull(tracker.matchIncomingEcho(ChatMessage(id = "srv-lost", userId = "42", message = "LMAO")))
     }
 }

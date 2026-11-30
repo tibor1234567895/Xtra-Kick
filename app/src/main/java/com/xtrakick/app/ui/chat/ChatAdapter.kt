@@ -1,6 +1,7 @@
 package com.xtrakick.app.ui.chat
 
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import android.content.Context
 import android.graphics.Color
@@ -96,50 +97,108 @@ class ChatAdapter(
     private val replyModeClickListener: ((ChatMessage) -> Unit)?,
     private val imageClickListener: ((String?, String?, String?, Boolean?, Int?, Boolean?, String?) -> Unit)?,
     private var messageSpacingDp: Int = DEFAULT_MESSAGE_SPACING_DP,
+    private var dimPendingMessages: Boolean = true,
 ) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
     var currentList: List<ChatMessage> = emptyList()
         private set
     private val messages: List<ChatMessage> get() = currentList
     private var listGeneration = 0
+    private var diffJob: Job? = null
+    private var pendingDiffList: List<ChatMessage>? = null
+    private var pendingDiffCallback: Runnable? = null
 
     override fun getItemCount(): Int = currentList.size
 
     fun submitList(list: List<ChatMessage>, commitCallback: Runnable? = null) {
-        val generation = ++listGeneration
-        val previous = currentList
-        val removed = if (previous.isEmpty()) 0 else {
-            previous.indexOfFirst { it === list.firstOrNull() }.coerceAtLeast(0)
-        }
-        val retained = previous.size - removed
-        val appendOnly = list.size >= retained &&
-            (0 until retained).all { previous[it + removed] === list[it] }
-        if (appendOnly) {
-            currentList = list
-            if (removed > 0) notifyItemRangeRemoved(0, removed)
-            if (list.size > retained) notifyItemRangeInserted(retained, list.size - retained)
-            commitCallback?.run()
+        if (tryCommitSynchronously(list, commitCallback)) {
+            diffJob?.cancel()
+            diffJob = null
+            pendingDiffList = null
+            pendingDiffCallback = null
             return
         }
-        fragment.lifecycleScope.launch {
-            val diff = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                DiffUtil.calculateDiff(object : DiffUtil.Callback() {
-                    override fun getOldListSize(): Int = previous.size
-                    override fun getNewListSize(): Int = list.size
-                    override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
-                        val old = previous[oldItemPosition]
-                        val new = list[newItemPosition]
-                        return old === new || (old.id != null && old.id == new.id && old.isReply == new.isReply)
+        pendingDiffList = list
+        pendingDiffCallback = commitCallback
+        if (diffJob?.isActive == true) return
+        val scope = runCatching { fragment.viewLifecycleOwner.lifecycleScope }
+            .getOrElse { fragment.lifecycleScope }
+        diffJob = scope.launch {
+            while (pendingDiffList != null) {
+                val target = pendingDiffList!!
+                val callback = pendingDiffCallback
+                pendingDiffList = null
+                pendingDiffCallback = null
+                if (!tryCommitSynchronously(target, callback)) {
+                    val generation = ++listGeneration
+                    val previous = currentList
+                    val diff = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                        DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                            override fun getOldListSize(): Int = previous.size
+                            override fun getNewListSize(): Int = target.size
+                            override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                                val old = previous[oldItemPosition]
+                                val new = target[newItemPosition]
+                                return old === new || (old.id != null && old.id == new.id && old.isReply == new.isReply)
+                            }
+                            override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
+                                previous[oldItemPosition] === target[newItemPosition]
+                        })
                     }
-                    override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean =
-                        previous[oldItemPosition] === list[newItemPosition]
-                })
+                    if (generation == listGeneration) {
+                        currentList = target
+                        diff.dispatchUpdatesTo(this@ChatAdapter)
+                        callback?.run()
+                    }
+                }
             }
-            if (generation != listGeneration) return@launch
-            currentList = list
-            diff.dispatchUpdatesTo(this@ChatAdapter)
-            commitCallback?.run()
+            diffJob = null
         }
+    }
+
+    private fun tryCommitSynchronously(list: List<ChatMessage>, commitCallback: Runnable?): Boolean {
+        val previous = currentList
+        if (list.isEmpty()) {
+            ++listGeneration
+            currentList = list
+            if (previous.isNotEmpty()) notifyItemRangeRemoved(0, previous.size)
+            commitCallback?.run()
+            return true
+        }
+        val firstNew = list.first()
+        val removed = if (previous.isEmpty()) 0 else {
+            val exactIdx = previous.indexOfFirst { old ->
+                old === firstNew || (old.id != null && old.id == firstNew.id && old.isReply == firstNew.isReply)
+            }
+            if (exactIdx != -1) {
+                exactIdx
+            } else {
+                previous.indexOfFirst { old ->
+                    old.isPending && !firstNew.isPending && old.isReply == firstNew.isReply
+                }
+            }
+        }
+        if (removed < 0) return false
+        val retained = previous.size - removed
+        if (list.size < retained) return false
+        var changedIndices: MutableList<Int>? = null
+        for (i in 0 until retained) {
+            val old = previous[i + removed]
+            val new = list[i]
+            if (old === new) continue
+            val sameSlotUpdate = (old.id != null && old.id == new.id && old.isReply == new.isReply) ||
+                (old.isPending && !new.isPending && old.isReply == new.isReply)
+            if (!sameSlotUpdate) return false
+            if (changedIndices == null) changedIndices = mutableListOf()
+            changedIndices.add(i)
+        }
+        ++listGeneration
+        currentList = list
+        if (removed > 0) notifyItemRangeRemoved(0, removed)
+        changedIndices?.forEach { notifyItemChanged(it) }
+        if (list.size > retained) notifyItemRangeInserted(retained, list.size - retained)
+        commitCallback?.run()
+        return true
     }
 
     init {
@@ -184,6 +243,7 @@ class ChatAdapter(
         val animatedEmoteFps: Int,
         val enableOverlayEmotes: Boolean,
         val messageSpacingDp: Int = DEFAULT_MESSAGE_SPACING_DP,
+        val dimPendingMessages: Boolean = true,
     )
 
     private fun renderConfigSignature(): Long {
@@ -218,6 +278,7 @@ class ChatAdapter(
         result = 31L * result + (if (enableAlternatingLineShadows) 1 else 0)
         result = 31L * result + alternatingLineShadowStrength
         result = 31L * result + messageSpacingDp
+        result = 31L * result + (if (dimPendingMessages) 1 else 0)
         return result
     }
 
@@ -264,6 +325,7 @@ class ChatAdapter(
         animatedEmoteFps = animatedEmoteFps,
         enableOverlayEmotes = enableOverlayEmotes,
         messageSpacingDp = messageSpacingDp,
+        dimPendingMessages = dimPendingMessages,
     )
 
     fun updateLiveSettings(settings: LiveSettings): Boolean {
@@ -297,6 +359,7 @@ class ChatAdapter(
         animateGifs = settings.animateGifs
         enableOverlayEmotes = settings.enableOverlayEmotes
         messageSpacingDp = settings.messageSpacingDp
+        dimPendingMessages = settings.dimPendingMessages
         invalidateFormatting()
         return true
     }
@@ -347,6 +410,7 @@ class ChatAdapter(
                 result.builder.setSpan(
                     object : ClickableSpan() {
                         override fun onClick(widget: View) {
+                            if (chatMessage.isPending) return
                             selectedMessage = chatMessage
                             messageClickListener?.invoke(channelId, chatMessage)
                         }
@@ -615,7 +679,7 @@ class ChatAdapter(
                 text = formattedMessage
                 textSize = if (chatMessage.isReply) messageTextSize * 0.88f else messageTextSize
                 alpha = when {
-                    chatMessage.isPending -> 0.55f
+                    chatMessage.isPending && dimPendingMessages -> 0.55f
                     chatMessage.isDeleted -> 0.62f
                     chatMessage.isReply -> 0.78f
                     else -> 1f
@@ -734,10 +798,10 @@ class ChatAdapter(
                         )
                         true
                     } else {
-                        if (!gestureHasMultiplePointers) {
+                        if (!gestureHasMultiplePointers && !chatMessage.isPending) {
                             // Long-press is a precise gesture: holding a quote preview row opens
                             // the quoted chatter's card, holding a message row opens the sender's.
-                            val tappedMessage = if (chatMessage.isReply && chatMessage.id == null) {
+                            val tappedMessage = if (isSyntheticQuoteRow(chatMessage)) {
                                 chatMessage.replyParent ?: chatMessage
                             } else {
                                 chatMessage
@@ -773,7 +837,7 @@ class ChatAdapter(
         // the ClickableSpan added in bindMessage. Reply previews (synthetic quote rows) forward
         // their gestures to the reply message that follows them.
         private fun handleMessageTap(message: ChatMessage, position: Int) {
-            if (message.isPending || message.id?.startsWith("pending") == true) return
+            if (message.isPending) return
             val now = SystemClock.elapsedRealtime()
             val bindKey = messageBindKey(message)
             val isDoubleTap = !gestureHasMultiplePointers &&
@@ -782,9 +846,9 @@ class ChatAdapter(
             lastTapBindKey = if (isDoubleTap) null else bindKey
             lastTapAt = if (isDoubleTap) 0L else now
             if (!isDoubleTap) return
-            // The synthetic quote preview row (isReply, no id) precedes its reply message; a
+            // The synthetic quote preview row (isReply, no server id) precedes its reply message; a
             // double-tap on either targets the reply message itself.
-            val target = if (message.isReply && message.id == null &&
+            val target = if (isSyntheticQuoteRow(message) &&
                 position != RecyclerView.NO_POSITION && position + 1 < currentList.size
             ) {
                 currentList.getOrNull(position + 1)?.takeIf {
@@ -799,6 +863,9 @@ class ChatAdapter(
                 replyModeClickListener?.invoke(target)
             }
         }
+
+        private fun isSyntheticQuoteRow(message: ChatMessage): Boolean =
+            message.isReply && (message.id == null || message.id.startsWith("pending_reply:"))
 
         private fun updateReplyExpandUi(showExpand: Boolean, expanded: Boolean) {
             expandView.isVisible = showExpand

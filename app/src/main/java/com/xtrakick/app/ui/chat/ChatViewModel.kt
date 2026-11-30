@@ -62,8 +62,6 @@ import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -281,9 +279,9 @@ class ChatViewModel @Inject constructor(
     }
     private val kickBroadcasterUserIds = ConcurrentHashMap<String, Long>()
     private val optimisticChatTracker = OptimisticChatTracker()
-    private val chatSendMutex = Mutex()
     @Volatile
     private var kickEmoteTokenMap: Map<String, String> = emptyMap()
+    private val selectedKickEmoteTokens = mutableMapOf<String, String>()
     @Volatile
     private var cachedOwnKickColor: String? = null
     @Volatile
@@ -677,11 +675,6 @@ class ChatViewModel @Inject constructor(
         color.trim().takeIf { it.isNotBlank() }?.let { cachedOwnKickColor = it }
     }
 
-    fun warmUpChatSendConnection() {
-        viewModelScope.launch {
-            kickRepository.warmUpChatSendConnection()
-        }
-    }
     val userEmotesUpdated = MutableSharedFlow<Unit>()
     val thirdPartyEmotesUpdated = MutableSharedFlow<Unit>()
 
@@ -1073,7 +1066,9 @@ class ChatViewModel @Inject constructor(
         channelStvEmoteLoadJob?.cancel()
         nativeEmoteLoadJob?.cancel()
         globalStvEmoteLoadJob?.cancel()
-        currentKickEmoteChannelLogin = channelLogin?.trim()?.lowercase(Locale.ROOT)
+        val normalizedChannelLogin = channelLogin?.trim()?.lowercase(Locale.ROOT)
+        if (currentKickEmoteChannelLogin != normalizedChannelLogin) selectedKickEmoteTokens.clear()
+        currentKickEmoteChannelLogin = normalizedChannelLogin
         val networkLibrary = applicationContext.prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp")
         val animateGifs = applicationContext.prefs().getBoolean(AppConstants.ANIMATED_EMOTES, true)
         val useWebp = applicationContext.prefs().getBoolean(AppConstants.CHAT_USE_WEBP, true)
@@ -1650,6 +1645,7 @@ class ChatViewModel @Inject constructor(
 
     private suspend fun getKickAccessTokenForChatSend(
         forceRefresh: Boolean = false,
+        expectedAccessToken: String? = null,
         propagateFailure: Boolean = false,
     ): String? {
         if (AuthStateHelper.isKickGoogleSession(applicationContext)) {
@@ -1668,6 +1664,7 @@ class ChatViewModel @Inject constructor(
         val headers = kickRepository.getKickPublicApiHeadersWithRefresh(
             networkLibrary = networkLibrary,
             forceRefresh = forceRefresh,
+            expectedAccessToken = expectedAccessToken,
             propagateFailure = propagateFailure,
         )
         return headers[AppConstants.HEADER_TOKEN]
@@ -1714,28 +1711,25 @@ class ChatViewModel @Inject constructor(
             } else null
         }.toList()
         if (parsed.isEmpty()) return false
-        val added = mutableListOf<Emote>()
+        var added = false
         synchronized(thirdPartyEmotes) {
             val existingNames = thirdPartyEmotes.mapNotNull { it.name }.toHashSet()
             parsed.forEach { emote ->
                 val name = emote.name
                 if (name != null && existingNames.add(name)) {
                     thirdPartyEmotes.add(emote)
-                    added.add(emote)
+                    added = true
                 }
             }
         }
-        if (added.isEmpty()) return false
-        synchronized(autoCompleteList) {
-            val existingAutocomplete = autoCompleteList.toHashSet()
-            added.forEach { if (existingAutocomplete.add(it)) autoCompleteList.add(it) }
-        }
-        synchronized(allEmotes) {
-            val existingAll = allEmotes.toHashSet()
-            added.forEach { it.name?.let { name -> if (existingAll.add(name)) allEmotes.add(name) } }
-        }
+        return added
+    }
+
+    fun rememberSelectedKickEmote(name: String, id: String?) {
+        val numericId = id?.toLongOrNull()?.takeIf { it > 0 } ?: return
+        if (name.isBlank() || name.any { it.isWhitespace() || it in "[]:" }) return
+        selectedKickEmoteTokens[name] = "[emote:$numericId:$name]"
         rebuildKickEmoteTokenMap()
-        return true
     }
 
     private fun rebuildKickEmoteTokenMap() {
@@ -1749,15 +1743,7 @@ class ChatViewModel @Inject constructor(
                 }
             }
         }
-        synchronized(thirdPartyEmotes) {
-            thirdPartyEmotes.forEach { emote ->
-                if (!emote.thirdParty) {
-                    val name = emote.name?.takeIf { it.isNotBlank() } ?: return@forEach
-                    val id = emote.kickId?.toLongOrNull()?.takeIf { it > 0 } ?: return@forEach
-                    combined.putIfAbsent(name, "[emote:$id:$name]")
-                }
-            }
-        }
+        combined.putAll(selectedKickEmoteTokens)
         kickEmoteTokenMap = combined
     }
 
@@ -2628,6 +2614,9 @@ class ChatViewModel @Inject constructor(
                     confirmOptimisticInPlace(timedOut, sessionGeneration)
                 }
             }
+            is OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate -> {
+                removeOptimisticEntry(action.entry)
+            }
             OptimisticChatTracker.HttpConfirmAction.AlreadyReconciled, null -> Unit
         }
     }
@@ -2635,6 +2624,10 @@ class ChatViewModel @Inject constructor(
     private suspend fun rollbackOptimisticMessage(localId: String?, sessionGeneration: Long) {
         if (localId == null || sessionGeneration != chatSessionGeneration) return
         val entry = optimisticChatTracker.onHttpFailure(localId) ?: return
+        removeOptimisticEntry(entry)
+    }
+
+    private suspend fun removeOptimisticEntry(entry: OptimisticChatTracker.Entry) {
         val removed = synchronized(rawChatMessages) {
             synchronized(chatMessages) {
                 val rawRemoved = rawChatMessages.removeAll {
@@ -3424,7 +3417,6 @@ class ChatViewModel @Inject constructor(
         loadKickInitialRoomStateIfNeeded(channelId, channelLogin)
         loadKickUserRelationship(channelLogin, currentChatChannelName)
         hydrateStvChannelCosmetics(channelId)
-        warmUpChatSendConnection()
         chatReadJob = viewModelScope.launch {
             val resolvedChannel = runCatching {
                 kickRepository.getChannel(channelLogin)
@@ -4981,118 +4973,122 @@ class ChatViewModel @Inject constructor(
         val sessionGeneration = chatSessionGeneration
         try {
             viewModelScope.launch {
-                chatSendMutex.withLock {
-                    if (sessionGeneration != chatSessionGeneration) return@launch
-                    val optimisticLocalId = insertOptimisticMessage(content, replyId)
-                    // NOTE: chatRestriction is advisory only (input hint + timeline notice).
-                    // Never hard-block sends on local follow/sub/ban state: the relationship
-                    // fetch returns an empty default on any network failure, which previously
-                    // false-blocked legitimate sends (e.g. long-time followers). The server
-                    // is authoritative and its errors are mapped via formatKickChatSendError.
-                    val chatroomId = currentKickChatroomId
-                        ?: channelId?.let { getCachedKickRealtimeChatroomId(it, channelLogin) }
-                        ?: resolveKickRealtimeChatroomId(channelId.orEmpty(), channelLogin.orEmpty())
-                    val accessToken = try {
-                        getKickAccessTokenForChatSend(propagateFailure = true)
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                        if (KickAuthRequestException.isBackendUnavailable(e)) {
-                            onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, applicationContext.getString(R.string.kick_oauth_backend_unreachable))))
-                        } else if (KickAuthRequestException.isSessionUnusable(e)) {
-                            AuthStateHelper.markUnexpectedLogout(applicationContext)
-                            AuthStateHelper.clearKickAuth(applicationContext)
-                            AuthStateHelper.clearLegacyWebAuth(applicationContext)
-                            onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, applicationContext.getString(R.string.token_expired))))
-                        } else {
-                            // Retryable refresh failure (signature/clock error, transport):
-                            // keep the session and surface the error without logging out.
-                            onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, formatKickChatSendError(e))))
-                        }
-                        return@launch
+                if (sessionGeneration != chatSessionGeneration) return@launch
+                val optimisticLocalId = insertOptimisticMessage(content, replyId)
+                // NOTE: chatRestriction is advisory only (input hint + timeline notice).
+                // Never hard-block sends on local follow/sub/ban state: the relationship
+                // fetch returns an empty default on any network failure, which previously
+                // false-blocked legitimate sends (e.g. long-time followers). The server
+                // is authoritative and its errors are mapped via formatKickChatSendError.
+                val chatroomId = currentKickChatroomId
+                    ?: channelId?.let { getCachedKickRealtimeChatroomId(it, channelLogin) }
+                    ?: resolveKickRealtimeChatroomId(channelId.orEmpty(), channelLogin.orEmpty())
+                val tokenPrefs = applicationContext.tokenPrefs()
+                val tokenBeforeSend = tokenPrefs.getString(AppConstants.KICK_ACCESS_TOKEN, null)
+                val refreshBeforeSend = tokenPrefs.getString(AppConstants.KICK_REFRESH_TOKEN, null)
+                val accessToken = try {
+                    getKickAccessTokenForChatSend(propagateFailure = true)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    logChatSendFailure(e, "token", content)
+                    rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                    if (KickAuthRequestException.isBackendUnavailable(e)) {
+                        emitChatSendError(applicationContext.getString(R.string.kick_oauth_backend_unreachable), sessionGeneration)
+                    } else if (KickAuthRequestException.isSessionUnusable(e)) {
+                        clearChatAuthIfCurrent(tokenBeforeSend, refreshBeforeSend)
+                        emitChatSendError(applicationContext.getString(R.string.token_expired), sessionGeneration)
+                    } else {
+                        // Retryable refresh failure (signature/clock error, transport):
+                        // keep the session and surface the error without logging out.
+                        emitChatSendError(formatKickChatSendError(e), sessionGeneration)
                     }
-                    val broadcasterId = resolveKickBroadcasterUserId(channelId, channelLogin)
-                    if (!accessToken.isNullOrBlank() && broadcasterId != null) {
-                        runCatching {
-                            kickRepository.sendChatMessage(accessToken, broadcasterId, content, replyId, chatroomId)
-                        }.onSuccess { response ->
-                            if (response.data?.isSent == false) {
-                                rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                                reportKickChatSendFailure(java.io.IOException(response.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration)
-                                return@launch
-                            }
-                            handleOptimisticHttpSuccess(optimisticLocalId, response.data?.messageId, sessionGeneration)
-                        }.onFailure { initialError ->
-                            if (initialError.message?.contains("(401)", ignoreCase = true) == true ||
-                                (initialError is KickAuthRequestException.HttpFailure && initialError.statusCode == 401)
-                            ) {
-                                var refreshFailureMessage: String? = null
-                                val retryToken = try {
-                                    getKickAccessTokenForChatSend(forceRefresh = true, propagateFailure = true)
-                                } catch (refreshError: Exception) {
-                                    if (refreshError is CancellationException) throw refreshError
-                                    refreshFailureMessage = when {
-                                        KickAuthRequestException.isBackendUnavailable(refreshError) ->
-                                            applicationContext.getString(R.string.kick_oauth_backend_unreachable)
-                                        KickAuthRequestException.isSessionUnusable(refreshError) -> {
-                                            AuthStateHelper.markUnexpectedLogout(applicationContext)
-                                            AuthStateHelper.clearKickAuth(applicationContext)
-                                            AuthStateHelper.clearLegacyWebAuth(applicationContext)
-                                            applicationContext.getString(R.string.token_expired)
-                                        }
-                                        // Retryable refresh failure: keep the session.
-                                        else -> formatKickChatSendError(refreshError)
+                    return@launch
+                }
+                val broadcasterId = resolveKickBroadcasterUserId(channelId, channelLogin)
+                if (!accessToken.isNullOrBlank() && broadcasterId != null) {
+                    runCatching {
+                        kickRepository.sendChatMessage(accessToken, broadcasterId, content, replyId, chatroomId)
+                    }.onSuccess { response ->
+                        if (response.data?.isSent == false) {
+                            rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                            reportKickChatSendFailure(java.io.IOException(response.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration)
+                            return@launch
+                        }
+                        handleOptimisticHttpSuccess(optimisticLocalId, response.data?.messageId, sessionGeneration)
+                    }.onFailure { initialError ->
+                        if (initialError.message?.contains("(401)", ignoreCase = true) == true ||
+                            (initialError is KickAuthRequestException.HttpFailure && initialError.statusCode == 401)
+                        ) {
+                            logChatSendFailure(initialError, "initial", content)
+                            val refreshBeforeRetry = tokenPrefs.getString(AppConstants.KICK_REFRESH_TOKEN, null)
+                            var refreshFailureMessage: String? = null
+                            val retryToken = try {
+                                getKickAccessTokenForChatSend(
+                                    forceRefresh = true,
+                                    expectedAccessToken = accessToken,
+                                    propagateFailure = true,
+                                )
+                            } catch (refreshError: Exception) {
+                                if (refreshError is CancellationException) throw refreshError
+                                logChatSendFailure(refreshError, "refresh", content)
+                                refreshFailureMessage = when {
+                                    KickAuthRequestException.isBackendUnavailable(refreshError) ->
+                                        applicationContext.getString(R.string.kick_oauth_backend_unreachable)
+                                    KickAuthRequestException.isSessionUnusable(refreshError) -> {
+                                        clearChatAuthIfCurrent(accessToken, refreshBeforeRetry)
+                                        applicationContext.getString(R.string.token_expired)
                                     }
-                                    null
+                                    // Retryable refresh failure: keep the session.
+                                    else -> formatKickChatSendError(refreshError)
                                 }
-                                if (!retryToken.isNullOrBlank()) {
-                                    runCatching {
-                                        kickRepository.sendChatMessage(retryToken, broadcasterId, content, replyId, chatroomId)
-                                    }.onSuccess { retryResponse ->
-                                        if (retryResponse.data?.isSent == false) {
-                                            rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                                            reportKickChatSendFailure(java.io.IOException(retryResponse.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration)
-                                            return@launch
-                                        }
-                                        handleOptimisticHttpSuccess(optimisticLocalId, retryResponse.data?.messageId, sessionGeneration)
-                                    }.onFailure { retryError ->
-                                        if (retryError.message?.contains("(401)", ignoreCase = true) == true ||
-                                            (retryError is KickAuthRequestException.HttpFailure && retryError.statusCode == 401)
-                                        ) {
-                                            AuthStateHelper.markUnexpectedLogout(applicationContext)
-                                            AuthStateHelper.clearKickAuth(applicationContext)
-                                            AuthStateHelper.clearLegacyWebAuth(applicationContext)
-                                        }
+                                null
+                            }
+                            if (!retryToken.isNullOrBlank()) {
+                                val retryRefreshToken = tokenPrefs.getString(AppConstants.KICK_REFRESH_TOKEN, null)
+                                runCatching {
+                                    kickRepository.sendChatMessage(retryToken, broadcasterId, content, replyId, chatroomId)
+                                }.onSuccess { retryResponse ->
+                                    if (retryResponse.data?.isSent == false) {
                                         rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                                        reportKickChatSendFailure(retryError, channelLogin, channelId, sessionGeneration)
+                                        reportKickChatSendFailure(java.io.IOException(retryResponse.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration)
+                                        return@launch
                                     }
-                                } else {
-                                    // The refresh either threw (message captured above, logout
-                                    // already applied when the session was truly revoked) or a
-                                    // Google session returned null: its mobile token is dead.
-                                    if (refreshFailureMessage == null) {
-                                        AuthStateHelper.markUnexpectedLogout(applicationContext)
-                                        AuthStateHelper.clearKickAuth(applicationContext)
-                                        AuthStateHelper.clearLegacyWebAuth(applicationContext)
-                                        refreshFailureMessage = applicationContext.getString(R.string.token_expired)
+                                    handleOptimisticHttpSuccess(optimisticLocalId, retryResponse.data?.messageId, sessionGeneration)
+                                }.onFailure { retryError ->
+                                    logChatSendFailure(retryError, "retry", content)
+                                    if (retryError.message?.contains("(401)", ignoreCase = true) == true ||
+                                        (retryError is KickAuthRequestException.HttpFailure && retryError.statusCode == 401)
+                                    ) {
+                                        clearChatAuthIfCurrent(retryToken, retryRefreshToken)
                                     }
                                     rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                                    onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, refreshFailureMessage)))
+                                    reportKickChatSendFailure(retryError, channelLogin, channelId, sessionGeneration)
                                 }
                             } else {
+                                // The refresh either threw (message captured above, logout
+                                // already applied when the session was truly revoked) or a
+                                // Google session returned null: its mobile token is dead.
+                                if (refreshFailureMessage == null) {
+                                    clearChatAuthIfCurrent(accessToken, refreshBeforeRetry)
+                                    refreshFailureMessage = applicationContext.getString(R.string.token_expired)
+                                }
                                 rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                                reportKickChatSendFailure(initialError, channelLogin, channelId, sessionGeneration)
+                                emitChatSendError(refreshFailureMessage, sessionGeneration)
                             }
-                        }
-                    } else {
-                        rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                        val reason = if (accessToken.isNullOrBlank()) {
-                            applicationContext.getString(R.string.token_expired)
                         } else {
-                            "missing kick broadcaster user id"
+                            logChatSendFailure(initialError, "initial", content)
+                            rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                            reportKickChatSendFailure(initialError, channelLogin, channelId, sessionGeneration)
                         }
-                        onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, reason)))
                     }
+                } else {
+                    rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                    val reason = if (accessToken.isNullOrBlank()) {
+                        applicationContext.getString(R.string.token_expired)
+                    } else {
+                        "missing kick broadcaster user id"
+                    }
+                    emitChatSendError(reason, sessionGeneration)
                 }
             }
         } catch (e: Exception) {
@@ -5112,6 +5108,27 @@ class ChatViewModel @Inject constructor(
                 playerRepository.insertRecentEmotes(usedEmotes)
             }
         }
+    }
+
+    private fun clearChatAuthIfCurrent(accessToken: String?, refreshToken: String?) {
+        val prefs = applicationContext.tokenPrefs()
+        if (prefs.getString(AppConstants.KICK_ACCESS_TOKEN, null) != accessToken ||
+            prefs.getString(AppConstants.KICK_REFRESH_TOKEN, null) != refreshToken
+        ) return
+        AuthStateHelper.markUnexpectedLogout(applicationContext)
+        AuthStateHelper.clearKickAuth(applicationContext)
+        AuthStateHelper.clearLegacyWebAuth(applicationContext)
+    }
+
+    private fun logChatSendFailure(error: Throwable, stage: String, content: String) {
+        if (error is CancellationException) throw error
+        val status = (error as? KickAuthRequestException.HttpFailure)?.statusCode
+            ?: Regex("""\((\d{3})\)""").find(error.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
+        val loginMethod = if (AuthStateHelper.isKickGoogleSession(applicationContext)) "google" else "oauth"
+        DiagnosticLogger.w(
+            "KickChatSend",
+            "stage=$stage status=${status ?: "unknown"} login=$loginMethod nativeEmote=${KICK_INLINE_EMOTE_REGEX.containsMatchIn(content)}",
+        )
     }
 
     private suspend fun reportKickChatSendFailure(
@@ -5138,7 +5155,12 @@ class ChatViewModel @Inject constructor(
             confirmedState?.subs == "1"
         } else false
         val message = formatKickChatSendError(error, reason, subscriberModeConfirmed)
-        onMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, message)))
+        emitChatSendError(message, sessionGeneration)
+    }
+
+    private suspend fun emitChatSendError(errorText: String, sessionGeneration: Long) {
+        if (sessionGeneration != chatSessionGeneration) return
+        processMessage(ChatMessage(systemMsg = applicationContext.getString(R.string.chat_send_msg_error, errorText)))
     }
 
     private fun formatKickChatSendError(
