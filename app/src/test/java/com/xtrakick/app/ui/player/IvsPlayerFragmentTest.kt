@@ -56,6 +56,35 @@ import java.util.concurrent.TimeUnit
 class IvsPlayerFragmentTest {
 
     @Test
+    fun invalidChatDragProgressKeepsLastLayoutAndNextValidDragStillWorks() {
+        val context = android.view.ContextThemeWrapper(RuntimeEnvironment.getApplication(), com.xtrakick.app.R.style.BaseDarkTheme)
+        val binding = com.xtrakick.app.databinding.FragmentPlayerBinding.inflate(android.view.LayoutInflater.from(context))
+        val fragment = IvsPlayerFragment()
+        ReflectionHelpers.setField(fragment, "_binding", binding)
+        ReflectionHelpers.setField(fragment, "chatWidthLandscape", 400)
+        val apply = PlayerFragment::class.java.getDeclaredMethod("applyChatOpenProgress",
+            Float::class.javaPrimitiveType, Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+        val animate = PlayerFragment::class.java.getDeclaredMethod("animateChatOpenProgressTo",
+            Float::class.javaPrimitiveType).apply { isAccessible = true }
+        apply.invoke(fragment, 0.5f, false)
+        for (invalid in listOf(Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+            apply.invoke(fragment, invalid, false)
+            apply.invoke(fragment, invalid, true)
+            animate.invoke(fragment, invalid)
+            assertEquals(0.5f, ReflectionHelpers.getField<Float>(fragment, "chatOpenProgress"))
+            assertEquals(200f, binding.chatLayout.translationX)
+            assertEquals(200, (binding.playerLayout.layoutParams as android.widget.FrameLayout.LayoutParams).marginEnd)
+            assertNull(ReflectionHelpers.getField<Any?>(fragment, "chatProgressAnimator"))
+        }
+        apply.invoke(fragment, 0.75f, false)
+        assertEquals(100f, binding.chatLayout.translationX)
+        apply.invoke(fragment, 2f, false)
+        assertEquals(0f, binding.chatLayout.translationX)
+        apply.invoke(fragment, -1f, false)
+        assertEquals(400f, binding.chatLayout.translationX)
+    }
+
+    @Test
     fun playbackServicesReceiveTaskRemovalCallbacks() {
         val context = RuntimeEnvironment.getApplication()
         for (service in listOf(IvsPlayerService::class.java, PlaybackService::class.java)) {

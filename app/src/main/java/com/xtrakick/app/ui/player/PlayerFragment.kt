@@ -917,6 +917,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 val rawY = event.rawY
                 val dx = rawX - chatDragStartX
                 val dy = rawY - chatDragStartY
+                if (!dx.isFinite() || !dy.isFinite()) return false
                 if (abs(dx) <= touchSlop && abs(dy) <= touchSlop) {
                     return false
                 }
@@ -957,6 +958,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
             fun updateChatDrag(event: MotionEvent, pointerIndex: Int) {
                 val dx = event.rawX - chatDragStartX
+                if (!dx.isFinite() || chatWidthLandscape <= 0) return
                 // Drag left (negative dx) opens; drag right closes.
                 val progress = chatDragStartProgress - (dx / chatWidthLandscape.toFloat())
                 applyChatOpenProgress(progress, finalize = false)
@@ -986,7 +988,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 tapEventTime = event.eventTime
                 if (isMaximized) {
                     chatDragActive = false
-                    chatDragCandidate = canInteractiveChatDrag()
+                    chatDragCandidate = canInteractiveChatDrag() && event.rawX.isFinite() && event.rawY.isFinite()
                     chatDragStartX = event.rawX
                     chatDragStartY = event.rawY
                     chatDragStartProgress = chatOpenProgress
@@ -2789,6 +2791,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
      * into the drag coordinate system.
      */
     private fun applyChatOpenProgress(progress: Float, finalize: Boolean) {
+        if (!progress.isFinite()) return
         if (_binding == null) {
             return
         }
@@ -2850,6 +2853,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     private fun animateChatOpenProgressTo(target: Float) {
+        if (!target.isFinite()) return
         if (_binding == null) {
             return
         }
