@@ -15,6 +15,12 @@ concurrency:
   group: ${{ inputs.publish && 'android-release' || format('android-build-only-{0}', github.ref) }}
   cancel-in-progress: ${{ !inputs.publish }}
 
+env:
+  # Let transient repository throttling clear before retrying the download.
+  GRADLE_OPTS: >-
+    -Dorg.gradle.internal.repository.max.tentatives=3
+    -Dorg.gradle.internal.repository.initial.backoff=30000
+
 jobs:
   checks:
     if: inputs.publish && toJSON(github.event.repository.private) == 'false'
@@ -72,7 +78,9 @@ jobs:
     - name: Setup Gradle
       uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
       with:
-        cache-read-only: true
+        cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+        # Release task outputs can embed credentials; cache dependencies only.
+        gradle-home-cache-includes: caches/modules-2
     - name: Ensure Android SDK platform is installed
       run: test -f "$ANDROID_HOME/platforms/android-37.0/android.jar" || sdkmanager 'platforms;android-37.0'
 
@@ -90,9 +98,7 @@ jobs:
         echo "code=$code" >> "$GITHUB_OUTPUT"
 
     - name: Build Release with Gradle
-      run: |
-        ./gradlew :app:assembleRelease -PreleaseVersionCode=${{ steps.version.outputs.code }} --build-cache --parallel || \
-          (sleep 15 && ./gradlew :app:assembleRelease -PreleaseVersionCode=${{ steps.version.outputs.code }} --build-cache --parallel)
+      run: ./gradlew :app:assembleRelease -PreleaseVersionCode=${{ steps.version.outputs.code }} --build-cache --parallel
 
     - name: Verify release signature
       run: |
@@ -189,11 +195,10 @@ jobs:
         git fetch --tags --force
         if git rev-parse refs/tags/latest >/dev/null 2>&1; then
           git log refs/tags/latest..HEAD --format="%s%n%b" -- app/src/main/ gradle/libs.versions.toml > notes.txt
+        else
+          git log -n 1 --format="%s%n%b" -- app/src/main/ gradle/libs.versions.toml > notes.txt
         fi
-        if [ ! -s notes.txt ]; then
-          git log -n 1 --format="%s%n%b" > notes.txt
-        fi
-        [ -s notes.txt ] || echo "Release build $(date -u +'%Y-%m-%d %H:%M:%S UTC')" > notes.txt
+        [ -s notes.txt ] || echo "Maintenance update." > notes.txt
         echo "" >> notes.txt
         echo "Active Changelog: https://github.com/tibor1234567895/Xtra-Kick/commits/main" >> notes.txt
 
