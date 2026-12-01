@@ -15,25 +15,102 @@ import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionCommands
+import androidx.room.Room
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.xtrakick.app.db.AppDatabase
+import com.xtrakick.app.repository.AuthRepository
+import com.xtrakick.app.repository.KickOfficialApiClient
+import com.xtrakick.app.repository.KickRepository
+import com.xtrakick.app.repository.KickRewardsRepository
+import com.xtrakick.app.repository.PlayerRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.Executors
 
 @OptIn(UnstableApi::class)
 @Config(application = Application::class)
 @RunWith(RobolectricTestRunner::class)
 class PlaybackServiceSafetyTest {
+    @Test fun restorePastTheRecordingEndIsCorrectedEvenWithoutAReadyEvent() {
+        val service = Robolectric.buildService(PlaybackService::class.java).get()
+        val seeks = mutableListOf<Long>()
+        val player = object : SimpleBasePlayer(Looper.getMainLooper()) {
+            private var playbackState = Player.STATE_BUFFERING
+            private var durationMs = androidx.media3.common.C.TIME_UNSET
+
+            override fun getState(): State = State.Builder()
+                .setAvailableCommands(Player.Commands.Builder().addAllCommands().build())
+                .setPlaybackState(playbackState)
+                .setPlaylist(listOf(MediaItemData.Builder("vod")
+                    .setDurationUs(if (durationMs == androidx.media3.common.C.TIME_UNSET) durationMs else durationMs * 1000)
+                    .build()))
+                .setContentPositionMs(500_000L)
+                .build()
+
+            override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+                seeks.add(positionMs)
+                return Futures.immediateVoidFuture()
+            }
+
+            override fun handleRelease(): ListenableFuture<*> = Futures.immediateVoidFuture()
+
+            fun update(state: Int, duration: Long) {
+                playbackState = state
+                durationMs = duration
+                invalidateState()
+            }
+        }
+        try {
+            player.addListener(service.videoRestoreListener)
+            assertEquals(Player.STATE_BUFFERING, player.playbackState)
+            service.pendingVideoRestorePositionMs = 500_000L
+            player.update(Player.STATE_ENDED, 120_000L)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(0L), seeks)
+            assertNull(service.pendingVideoRestorePositionMs)
+
+            service.pendingVideoRestorePositionMs = 500_000L
+            player.update(Player.STATE_READY, androidx.media3.common.C.TIME_UNSET)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(500_000L, service.pendingVideoRestorePositionMs)
+            player.update(Player.STATE_READY, 120_000L)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(0L, 0L), seeks)
+            assertNull(service.pendingVideoRestorePositionMs)
+
+            service.pendingVideoRestorePositionMs = 60_000L
+            player.update(Player.STATE_READY, 240_000L)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(0L, 0L), seeks)
+            assertNull(service.pendingVideoRestorePositionMs)
+
+            service.pendingVideoRestorePositionMs = 500_000L
+            service.pendingVideoRestoreIsLive = true
+            player.update(Player.STATE_ENDED, 120_000L)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf(0L, 0L, 119_000L), seeks)
+        } finally {
+            player.release()
+        }
+    }
+
     @Test fun otherAppsKeepTheirOriginalControllerPermissions() {
         val defaults = MediaSession.ConnectionResult.accept(SessionCommands.EMPTY,
             Player.Commands.Builder().add(Player.COMMAND_GET_CURRENT_MEDIA_ITEM).build())
@@ -81,8 +158,10 @@ class PlaybackServiceSafetyTest {
         assertNotSame(trusted, external)
         assertTrue(external.availablePlayerCommands.contains(Player.COMMAND_PLAY_PAUSE))
         assertFalse(external.availableSessionCommands.contains(SessionCommand(PlaybackService.START_VIDEO, Bundle.EMPTY)))
+        assertFalse(external.availableSessionCommands.contains(SessionCommand(PlaybackService.UPDATE_STREAM_METADATA, Bundle.EMPTY)))
         val own = playbackControllerConnection(trusted, 1000, 1000)
         assertTrue(own.availableSessionCommands.contains(SessionCommand(PlaybackService.START_VIDEO, Bundle.EMPTY)))
+        assertTrue(own.availableSessionCommands.contains(SessionCommand(PlaybackService.UPDATE_STREAM_METADATA, Bundle.EMPTY)))
         assertTrue(own.availableSessionCommands.contains(SessionCommand(PlaybackService.GET_MEDIA_PLAYLIST, Bundle.EMPTY)))
         assertTrue(own.availableSessionCommands.contains(SessionCommand(PlaybackService.SET_PIP_DISMISSED_BACKGROUND_AUDIO, Bundle.EMPTY)))
         assertTrue(own.availablePlayerCommands.contains(Player.COMMAND_PLAY_PAUSE))
@@ -90,7 +169,7 @@ class PlaybackServiceSafetyTest {
 
     @Test
     fun freshPipDismissMarkIsConsumedOnTaskRemoved() {
-        val service = PlaybackService()
+        val service = Robolectric.buildService(PlaybackService::class.java).get()
         service.pipDismissedWithBackgroundAudioAtMs = SystemClock.elapsedRealtime()
 
         service.onTaskRemoved(null)
@@ -124,6 +203,120 @@ class PlaybackServiceSafetyTest {
             finalWrite.join()
             assertEquals(listOf(10L, 20L), saved)
         } finally { appScope.cancel(); serviceScope.cancel() }
+    }
+
+    @Test fun positionWriterCatchesErrorsWithoutBreakingSubsequentWrites() = runBlocking {
+        val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val saved = mutableListOf<Long>()
+        val writer = PlaybackPositionWriter(appScope)
+        try {
+            writer.enqueue { error("transient sqlite failure") }
+            val second = writer.enqueue { saved.add(42L) }
+            second.join()
+            assertEquals(listOf(42L), saved)
+        } finally {
+            appScope.cancel()
+        }
+    }
+
+    @Test fun playbackServiceLiveHandlersTrackNullIdReloadRolloverAndPauseFreeze() {
+        val context = RuntimeEnvironment.getApplication()
+        val service = Robolectric.buildService(PlaybackService::class.java).get()
+        val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val executor = Executors.newSingleThreadExecutor()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val json = Json { ignoreUnknownKeys = true }
+            val client = OkHttpClient.Builder().addInterceptor { error("Unexpected network") }.build()
+            val auth = AuthRepository(null, null, executor, client, json)
+            val kick = KickRepository(context, client, null, executor, json, auth, KickOfficialApiClient(context, client, json))
+            service.kickRepository = kick
+            service.rewardsRepository = KickRewardsRepository(kick, json)
+            service.playerRepository = PlayerRepository(
+                context, null, null, executor, client, json, kick, database.recentEmotes(), database.videoPositions(),
+            )
+            val writer = PlaybackPositionWriter(scope)
+            service.positionWriter = writer
+
+            var playing = true
+            val livePlayer = object : SimpleBasePlayer(Looper.getMainLooper()) {
+                override fun getState(): State = State.Builder()
+                    .setAvailableCommands(Player.Commands.Builder().addAllCommands().build())
+                    .setPlayWhenReady(playing, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+                    .setPlaybackState(if (playing) Player.STATE_READY else Player.STATE_IDLE)
+                    .setPlaylist(listOf(MediaItemData.Builder("live")
+                        .setDurationUs(3_600_000_000L)
+                        .setLiveConfiguration(MediaItem.LiveConfiguration.UNSET)
+                        .build()))
+                    .setContentPositionMs(5_000L)
+                    .build()
+            }
+
+            // 1. START_STREAM with null ID (Following tab) -> playback starts -> same-channel null-ID reload keeps tracking
+            val stream1Start = System.currentTimeMillis() - 600_000L
+            service.handleStartStreamTracking(livestreamId = null, channelLogin = "alpha", startedAtMs = 0L)
+            service.handleLivePlayingStateChanged(isPlaying = true, player = livePlayer)
+            service.handleStartStreamTracking(livestreamId = null, channelLogin = "ALPHA", startedAtMs = 0L)
+
+            // 2. Wrong-channel UPDATE_STREAM_METADATA is rejected
+            service.applyStreamMetadataUpdate("beta", "999", stream1Start, livePlayer)
+            val rejected = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(writer, "tail")?.join()
+                database.videoPositions().getByIds(listOf("999"))
+            }
+            assertTrue(rejected.isEmpty())
+
+            // Metadata arriving after the pause recovers the last watched frame.
+            playing = false
+            service.handleLivePlayingStateChanged(isPlaying = false, player = livePlayer)
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(5))
+            service.applyStreamMetadataUpdate("ALPHA", "111", stream1Start, livePlayer)
+            val saved1 = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(writer, "tail")?.join()
+                database.videoPositions().getByIds(listOf("111")).singleOrNull()?.position
+            }
+            assertTrue("Expected ~600s for 111, got $saved1", saved1 != null && saved1 in 585_000L..610_000L)
+
+            // Metadata alone cannot give the old player a new broadcast identity.
+            playing = true
+            val stream2Start = System.currentTimeMillis() - 15_000L
+            service.applyStreamMetadataUpdate("alpha", "222", stream2Start, livePlayer)
+            assertTrue(runBlocking(Dispatchers.IO) { database.videoPositions().getByIds(listOf("222")).isEmpty() })
+            service.handleStartStreamTracking("222", "alpha", stream2Start, url = "https://stream.kick.com/b.m3u8")
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "savePosition")
+            assertTrue(runBlocking(Dispatchers.IO) { database.videoPositions().getByIds(listOf("222")).isEmpty() })
+            service.handleLivePlayingStateChanged(isPlaying = true, player = livePlayer)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "savePosition")
+            val (afterRollover1, saved2) = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(writer, "tail")?.join()
+                database.videoPositions().getByIds(listOf("111")).singleOrNull()?.position to
+                    database.videoPositions().getByIds(listOf("222")).singleOrNull()?.position
+            }
+            assertTrue("Expected the old broadcast to retain progress, got $afterRollover1", afterRollover1 != null && afterRollover1 >= 585_000L)
+            assertTrue("Expected ~15s for rolled-over 222 (not 600s), got $saved2", saved2 != null && saved2 in 5_000L..25_000L)
+
+            // 5. Pause freezes Stream 2's watched position; onDestroy after simulated 10m time skip preserves frozen value
+            playing = false
+            service.handleLivePlayingStateChanged(isPlaying = false, player = livePlayer)
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "savePosition")
+            val frozenBeforeDestroy = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(writer, "tail")?.join()
+                database.videoPositions().getByIds(listOf("222")).single().position
+            }
+            ReflectionHelpers.setField(service, "currentStreamStartedAtMs", stream2Start - 600_000L)
+            service.onDestroy()
+
+            val persistedAfterDestroy = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(writer, "tail")?.join()
+                database.videoPositions().getByIds(listOf("222")).single().position
+            }
+            assertEquals(frozenBeforeDestroy, persistedAfterDestroy)
+            assertTrue("Paused position must not drift by 10m, got $persistedAfterDestroy", persistedAfterDestroy < 60_000L)
+        } finally {
+            scope.cancel()
+            database.close()
+            executor.shutdownNow()
+        }
     }
 
     @Test
@@ -250,6 +443,50 @@ class PlaybackServiceSafetyTest {
         assertEquals(listOf(115_000L), live.seeks)
 
         assertFalse(handleNotificationSeekCommand(vod, "unrelated"))
+    }
+
+    @Test
+    fun resolveLiveVodPositionComputesElapsedOffsetAndSupportsRewind() {
+        val startedAt = 1_700_000_000_000L
+        assertEquals(
+            1_795_000L,
+            resolveLiveVodPositionMs(
+                startedAtMs = startedAt,
+                nowMs = startedAt + 1_800_000L,
+                behindLiveMs = 5_000L,
+            ),
+        )
+        assertEquals(
+            60_000L,
+            resolveLiveVodPositionMs(
+                startedAtMs = startedAt,
+                nowMs = startedAt + 60_000L,
+                behindLiveMs = androidx.media3.common.C.TIME_UNSET,
+            ),
+        )
+        assertNull(resolveLiveVodPositionMs(startedAtMs = 0L, nowMs = startedAt + 60_000L))
+        assertNull(resolveLiveVodPositionMs(startedAtMs = startedAt, nowMs = startedAt))
+        assertNull(resolveLiveVodPositionMs(startedAtMs = startedAt, nowMs = startedAt + 3_000L, behindLiveMs = 5_000L))
+
+        assertEquals(
+            450_000L,
+            resolveLiveVodPositionMs(
+                startedAtMs = 0L,
+                nowMs = 0L,
+                isLiveRewound = true,
+                rewoundPositionMs = 450_000L,
+            ),
+        )
+        assertEquals(
+            0L,
+            resolveLiveVodPositionMs(
+                startedAtMs = startedAt,
+                nowMs = startedAt + 60_000L,
+                isLiveRewound = true,
+                rewoundPositionMs = 0L,
+            ),
+        )
+        assertNull(resolveLiveVodPositionMs(startedAtMs = startedAt, isLiveRewound = true, rewoundPositionMs = null))
     }
 
     private class MockButtonPlayer(val live: Boolean) : SimpleBasePlayer(Looper.getMainLooper()) {

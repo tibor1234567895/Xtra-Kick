@@ -90,10 +90,16 @@ class VideosAdapter(
             with(binding) {
                 if (item != null) {
                     val context = fragment.requireContext()
-                    val getDuration = item.duration?.takeUnless { item.isLive }?.let { KickApiHelper.getDuration(it) }?.takeIf { it > 0L }
+                    val durationSeconds = item.duration?.takeUnless { item.isLive }?.let { KickApiHelper.getDuration(it) }?.takeIf { it > 0L }
+                    val progressDurationSeconds = durationSeconds ?: item.startedAt?.takeIf { item.isLive }
+                        ?.let(KickApiHelper::parseIso8601DateUTC)
+                        ?.let { (System.currentTimeMillis() - it) / 1000L }?.takeIf { it > 0L }
                     val position = VideoPosition.findPosition(positionsById, item.id, item.uuid, item.videoRecordId)
                     root.setOnClickListener {
-                        (fragment.activity as MainActivity).startVideo(item, null)
+                        val resume = position?.takeIf {
+                            item.isLive && it > 0L && context.prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)
+                        }
+                        (fragment.activity as MainActivity).startVideo(item, resume)
                     }
                     root.setOnLongClickListener { showDownloadDialog(item); true }
                     loadThumbnail(item.thumbnail, item.channelLogo)
@@ -119,9 +125,9 @@ class VideosAdapter(
                     } else {
                         views.visibility = View.GONE
                     }
-                    if (getDuration != null) {
+                    if (durationSeconds != null) {
                         duration.visibility = View.VISIBLE
-                        duration.text = DateUtils.formatElapsedTime(getDuration)
+                        duration.text = DateUtils.formatElapsedTime(durationSeconds)
                     } else {
                         duration.visibility = View.GONE
                     }
@@ -132,8 +138,8 @@ class VideosAdapter(
                     } else {
                         type.visibility = View.GONE
                     }
-                    if (position != null && getDuration != null) {
-                        progressBar.progress = (position / (getDuration * 10)).toInt()
+                    if (position != null && progressDurationSeconds != null) {
+                        progressBar.progress = (position / (progressDurationSeconds * 10)).coerceIn(0L, 100L).toInt()
                         progressBar.visibility = View.VISIBLE
                     } else {
                         progressBar.visibility = View.GONE

@@ -3,10 +3,12 @@ package com.xtrakick.app.ui.common
 import android.app.Application
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import com.xtrakick.app.R
+import com.xtrakick.app.model.VideoPosition
 import com.xtrakick.app.model.ui.Video
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -51,5 +53,20 @@ class VideosAdapterTest {
         holder.bind(Video(id = "123", type = "ARCHIVE", duration = "0"))
         assertEquals(activity.getString(R.string.video_type_archive), holder.itemView.findViewById<TextView>(R.id.type).text)
         assertEquals(View.GONE, holder.itemView.findViewById<View>(R.id.duration).visibility)
+    }
+
+    @Test fun liveRecordingsShowSavedProgressWithoutAPublishedDuration() {
+        val startedAt = java.time.Instant.ofEpochMilli(System.currentTimeMillis() - 120_000L).toString()
+        adapter.setVideoPositions(listOf(VideoPosition("123", 60_000L)))
+        holder.bind(Video(id = "123", duration = "0", isLive = true, startedAt = startedAt))
+        val progress = holder.itemView.findViewById<ProgressBar>(R.id.progressBar)
+        assertEquals(View.VISIBLE, progress.visibility)
+        assertEquals(50, progress.progress)
+        assertEquals(View.GONE, holder.itemView.findViewById<View>(R.id.duration).visibility)
+
+        holder.bind(Video(id = "123", duration = "0", isLive = true, startedAt = "invalid"))
+        assertEquals(View.GONE, progress.visibility)
+        holder.bind(Video(id = "456", duration = "0", isLive = true, startedAt = startedAt))
+        assertEquals(View.GONE, progress.visibility)
     }
 }

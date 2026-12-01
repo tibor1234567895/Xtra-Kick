@@ -201,6 +201,13 @@ class IvsPlayerFragment : PlayerFragment() {
                     channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN)
                         .takeIf { requireArguments().getString(KEY_STREAM_SOURCE).equals(AppConstants.KICK, true) },
                 )
+                if (viewModel.started) {
+                    boundService.updateStreamMetadata(
+                        livestreamId = requireArguments().getString(KEY_STREAM_ID),
+                        startedAt = requireArguments().getString(KEY_STARTED_AT)?.let { KickApiHelper.parseIso8601DateUTC(it) },
+                        expectedChannelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
+                    )
+                }
                 // Prefer this fragment's own URL/args over the reused service's URL:
                 // after stopPlayback() clears it, a fresh fragment falls through to
                 // its own resolve instead of briefly resuming the previous stream.
@@ -259,7 +266,7 @@ class IvsPlayerFragment : PlayerFragment() {
                                 val dur = player?.duration ?: 0L
                                 if (dur > 0L) {
                                     pendingSeekPosition = null
-                                    seek(pos.coerceIn(0L, dur))
+                                    seek(pos.coerceIn(0L, (dur - 1000L).coerceAtLeast(0L)))
                                 } else if (state == Player.State.PLAYING) {
                                     pendingSeekPosition = null
                                     seek(pos)
@@ -292,6 +299,7 @@ class IvsPlayerFragment : PlayerFragment() {
                         } else if (state == Player.State.PLAYING) {
                             clearFreezeFrame()
                             lastBufferRecoveryTimeMs = SystemClock.uptimeMillis()
+
                         } else if (state == Player.State.ENDED && videoType == STREAM && !viewModel.isLiveRewound && playbackService?.isPlaybackRequested() == true) {
                             DiagnosticLogger.logNonUiPause(
                                 context,
@@ -576,20 +584,21 @@ class IvsPlayerFragment : PlayerFragment() {
         attachSurfaceIfAvailable()
         val preferredQuality = resolvePreferredQualityForCurrentNetwork()
         val initialBitrate = KickLivePlayback.resolveInitialBitrate(preferredQuality)
+        val isKickSource = requireArguments().getString(KEY_STREAM_SOURCE).let {
+            it == null || it.equals(AppConstants.KICK, true)
+        }
         playbackService?.playStream(
             url = resolvedUrl,
             title = requireArguments().getString(KEY_TITLE),
             channelName = requireArguments().getString(KEY_CHANNEL_NAME),
             channelLogo = requireArguments().getString(KEY_CHANNEL_LOGO),
             streamStartedAtMs = requireArguments().getString(KEY_STARTED_AT)?.let { KickApiHelper.parseIso8601DateUTC(it) },
-            channelId = requireArguments().getString(KEY_CHANNEL_ID)
-                .takeIf { requireArguments().getString(KEY_STREAM_SOURCE).equals(AppConstants.KICK, true) },
-            livestreamId = requireArguments().getString(KEY_STREAM_ID)
-                .takeIf { requireArguments().getString(KEY_STREAM_SOURCE).equals(AppConstants.KICK, true) },
-            channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN)
-                .takeIf { requireArguments().getString(KEY_STREAM_SOURCE).equals(AppConstants.KICK, true) },
+            channelId = requireArguments().getString(KEY_CHANNEL_ID).takeIf { isKickSource },
+            livestreamId = requireArguments().getString(KEY_STREAM_ID).takeIf { isKickSource },
+            channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN).takeIf { isKickSource },
             initialBitrate = initialBitrate,
             isLiveRewound = viewModel.isLiveRewound,
+            initialRewindPositionMs = pendingSeekPosition.takeIf { viewModel.isLiveRewound },
         )
         updatePlayingState()
     }
@@ -599,9 +608,15 @@ class IvsPlayerFragment : PlayerFragment() {
         playbackService?.updateChannelLogo(clean)
     }
 
-    override fun updateStreamStartedAt(startedAt: String) {
-        KickApiHelper.parseIso8601DateUTC(startedAt)?.let { playbackService?.updateStreamStartedAt(it) }
+    override fun updateStreamMetadata(streamId: String?, startedAt: String?) {
+        playbackService?.updateStreamMetadata(
+            livestreamId = streamId,
+            startedAt = startedAt?.let { KickApiHelper.parseIso8601DateUTC(it) },
+            expectedChannelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
+        )
     }
+
+    override fun getLiveBehindOffsetMs(): Long = player?.liveLatency?.takeIf { it > 0L } ?: 0L
 
     override fun getCurrentPosition(): Long? = pendingSeekPosition ?: player?.position
 
@@ -671,9 +686,11 @@ class IvsPlayerFragment : PlayerFragment() {
         }
         if (pendingSeekPosition != null) {
             pendingSeekPosition = position.coerceAtLeast(0L)
+            playbackService?.noteRewindSeek(position)
             return
         }
         clearCaptions()
+        playbackService?.noteRewindSeek(position)
         runIvsOp("fragment-seek") { it.seekTo(position) }
         activeChatFragment()?.seekTo(position)
     }
@@ -699,13 +716,12 @@ class IvsPlayerFragment : PlayerFragment() {
         startStream(vodUrl)
         updateLiveRewindUi(isRewound = true)
         val effectiveStart = startedAtStr ?: requireArguments().getString(KEY_STARTED_AT) ?: viewModel.stream.value?.startedAt
-        activeChatFragment()?.startLiveRewind(effectiveStart, targetPositionMs)
+        startChatLiveRewind(effectiveStart, targetPositionMs)
     }
 
     override fun returnLiveEdge() {
         cancelPendingSkip()
-        val liveUrl = viewModel.liveStreamUrl ?: requireArguments().getString(KEY_RESOLVED_STREAM_URL)
-        viewModel.isLiveRewound = false
+        val liveUrl = prepareReturnToLive()
         pendingSeekPosition = null
         player?.setRebufferToLive(true)
         if (!liveUrl.isNullOrBlank()) {
@@ -1335,7 +1351,7 @@ class IvsPlayerFragment : PlayerFragment() {
         val tracks = player?.textTracks.orEmpty()
         if (tracks.isEmpty()) return
         val labels = listOf(getString(R.string.hide_subtitles)) + tracks.map {
-            Locale.forLanguageTag(it.languageTag).getDisplayLanguage(Locale.getDefault()).ifBlank { it.label }
+            Locale.forLanguageTag(it.languageTag.orEmpty()).getDisplayLanguage(Locale.getDefault()).ifBlank { it.label }
         }
         val selected = if (prefs.getBoolean(AppConstants.PLAYER_SUBTITLES_ENABLED, false)) {
             val current = player?.textTrack
@@ -1373,6 +1389,9 @@ class IvsPlayerFragment : PlayerFragment() {
 
     override fun close() {
         super.close()
+        if (isAdded && (viewModel.quality == CHAT_ONLY_QUALITY || playbackService == null)) {
+            savePosition()
+        }
         clearCaptions()
         clearFreezeFrame()
         cancelQualityNudge()
@@ -1423,12 +1442,16 @@ class IvsPlayerFragment : PlayerFragment() {
         playerDebugLog(
             "onStop state=${ivsPlayer?.state} shouldKeepPlaying=$shouldKeepPlaying urlPresent=${!currentUrl.isNullOrBlank()} recoveryInProgress=$recoveryInProgress"
         )
+        if (viewModel.quality == CHAT_ONLY_QUALITY) {
+            savePosition()
+        }
         if (ivsPlayer != null) {
             // Detach explicitly: the system may destroy the surface only after
             // onStop, when playbackService is already null and the surface callback
             // can no longer reach the service (leaving surfaceAttached stale-true).
             playbackService?.attachSurface(null)
             if (shouldKeepPlaying) {
+                playbackService?.saveLivePosition(force = true)
                 lastBackgroundPauseAtMs = 0L
                 playbackService?.setBackgroundPlaybackEnabled(true)
                 if (isGenuinePip() && !isScreenLockedOrOff() &&

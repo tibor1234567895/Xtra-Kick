@@ -2,10 +2,17 @@ package com.xtrakick.app.util.chat
 
 import com.xtrakick.app.model.chat.ChatMessage
 
+internal fun matchesTargetMessageId(messageId: String?, targetId: String?): Boolean {
+    if (messageId.isNullOrBlank() || targetId.isNullOrBlank()) return false
+    if (messageId.equals(targetId, ignoreCase = true)) return true
+    return messageId.length >= 8 && targetId.length >= 8 &&
+        (messageId.endsWith(":$targetId", ignoreCase = true) || targetId.endsWith(":$messageId", ignoreCase = true))
+}
+
 /**
  * Tracks locally echoed (optimistic) outgoing chat messages so they can be:
- * - upgraded in-place when confirmed at the tail (or while Live Chat Delay is active),
- * - snapped to true server order when other confirmed messages landed first, or
+ * - confirmed in-place immediately on HTTP success and silently updated with server metadata on echo,
+ * - reconciled in-place when the server echo arrives before HTTP completes, or
  * - rolled back cleanly on HTTP send failure.
  */
 internal class OptimisticChatTracker(
@@ -18,37 +25,33 @@ internal class OptimisticChatTracker(
         val userId: String?,
         val userLogin: String?,
         val createdAtMs: Long,
-        val delayedModeAtSend: Boolean,
         val ttlMs: Long,
         var serverMessageId: String? = null,
         var httpConfirmed: Boolean = false,
-        var confirmedInPlaceByHttp: Boolean = false,
         var reconciledByEcho: Boolean = false,
+        val replyToMessageId: String? = null,
+        val emoteIds: List<String> = emptyList(),
     )
 
     sealed class HttpConfirmAction {
         /** Already reconciled by Centrifugo echo before HTTP returned. */
         data object AlreadyReconciled : HttpConfirmAction()
 
-        /** Live Chat Delay was active at send — brighten immediately and keep tracking for silent echo dedup. */
+        /** HTTP send succeeded — confirm in place immediately and keep tracking for silent echo dedup. */
         data class ConfirmInPlaceNow(val entry: Entry) : HttpConfirmAction()
-
-        /** Normal live chat — wait briefly for Centrifugo echo to land in true server order. */
-        data class WaitForEcho(val entry: Entry) : HttpConfirmAction()
 
         /** Another pending entry already reconciled this server id — remove this duplicate pending row. */
         data class RemoveDuplicate(val entry: Entry) : HttpConfirmAction()
     }
 
-    data class EchoMatch(
-        val entry: Entry,
-        /** True when the row was already confirmed in place (Live Chat Delay or HTTP timeout fallback). */
-        val keepInPlace: Boolean,
-    )
+    data class EchoResolution(val message: ChatMessage, val entry: Entry? = null)
+
+    private data class DeferredEcho(val message: ChatMessage, val candidateIds: Set<String>)
 
     private val lock = Any()
     private val entries = ArrayList<Entry>()
     private val recentReconciledServerIds = LinkedHashSet<String>()
+    private val deferredEchoes = ArrayList<DeferredEcho>()
 
     fun register(
         localId: String,
@@ -56,13 +59,14 @@ internal class OptimisticChatTracker(
         rawDisplayContent: String?,
         userId: String?,
         userLogin: String?,
-        delayedModeAtSend: Boolean,
-        delayMs: Long,
+        delayMs: Long = 0L,
+        replyToMessageId: String? = null,
+        emoteIds: List<String> = emptyList(),
     ): Entry = synchronized(lock) {
         val now = nowProvider()
         pruneLocked(now)
-        val ttlMs = if (delayedModeAtSend) {
-            (delayMs.coerceAtLeast(0L) + DELAYED_ECHO_GRACE_MS).coerceAtMost(MAX_DELAYED_TTL_MS)
+        val ttlMs = if (delayMs > 0L) {
+            (delayMs + DELAYED_ECHO_GRACE_MS).coerceAtMost(MAX_DELAYED_TTL_MS)
         } else {
             LIVE_TTL_MS
         }
@@ -73,8 +77,9 @@ internal class OptimisticChatTracker(
             userId = userId?.trim()?.takeIf { it.isNotBlank() },
             userLogin = userLogin?.trim()?.lowercase()?.takeIf { it.isNotBlank() },
             createdAtMs = now,
-            delayedModeAtSend = delayedModeAtSend,
             ttlMs = ttlMs,
+            replyToMessageId = replyToMessageId?.trim()?.takeIf { it.isNotBlank() },
+            emoteIds = emoteIds,
         )
         entries.add(entry)
         entry.copy()
@@ -111,23 +116,7 @@ internal class OptimisticChatTracker(
             entry.serverMessageId = normalizedServerId
         }
         entry.httpConfirmed = true
-        return if (entry.delayedModeAtSend) {
-            entry.confirmedInPlaceByHttp = true
-            HttpConfirmAction.ConfirmInPlaceNow(entry.copy())
-        } else {
-            HttpConfirmAction.WaitForEcho(entry.copy())
-        }
-    }
-
-    /**
-     * Called after [ECHO_FALLBACK_CONFIRM_MS] in normal live chat if HTTP succeeded
-     * but Centrifugo never echoed the message (e.g. socket reconnecting).
-     */
-    fun onEchoFallbackTimeout(localId: String): Entry? = synchronized(lock) {
-        val entry = entries.firstOrNull { it.localId == localId } ?: return null
-        if (entry.reconciledByEcho || !entry.httpConfirmed || entry.confirmedInPlaceByHttp) return null
-        entry.confirmedInPlaceByHttp = true
-        return entry.copy()
+        return HttpConfirmAction.ConfirmInPlaceNow(entry.copy())
     }
 
     /**
@@ -142,73 +131,101 @@ internal class OptimisticChatTracker(
         return if (entry.reconciledByEcho) null else entry.copy()
     }
 
-    /**
-     * Attempts to match an incoming real-time server [ChatMessage] against a pending/confirmed local echo.
-     */
-    fun matchIncomingEcho(incoming: ChatMessage): EchoMatch? = synchronized(lock) {
-        val now = nowProvider()
-        pruneLocked(now)
-        if (entries.isEmpty() || incoming.isReply) return null
-
+    /** A null result keeps the echo queued until the candidate sends can be disambiguated. */
+    fun matchIncomingEcho(incoming: ChatMessage): EchoResolution? = synchronized(lock) {
+        pruneLocked(nowProvider())
         val incomingId = incoming.id?.trim()?.takeIf { it.isNotBlank() }
-        if (incomingId in recentReconciledServerIds) return null
-        val byIdIdx = if (incomingId != null) {
-            entries.indexOfFirst { !it.reconciledByEcho && it.serverMessageId == incomingId }
-        } else {
-            -1
+        if (entries.isEmpty() || incoming.isReply || incomingId in recentReconciledServerIds) {
+            return EchoResolution(incoming)
         }
+        findByServerId(incomingId)?.let { return reconcileLocked(incoming, incomingId, it) }
 
-        val matchedIdx = if (byIdIdx != -1) {
-            byIdIdx
-        } else {
-            val normalizedIncoming = normalizeContent(incoming.message)
-            val candidates = entries.indices.filter { index ->
-                val entry = entries[index]
-                !entry.reconciledByEcho &&
-                    (entry.serverMessageId == null || incomingId == null) &&
-                    matchesSender(entry, incoming) &&
-                    entry.normalizedContent == normalizedIncoming
-            }
-            if (candidates.size > 1) {
-                // Let the echo appear normally; HTTP ids will identify which pending row to remove.
-                if (incomingId != null) recordReconciledServerIdLocked(incomingId)
-                return null
-            }
-            candidates.singleOrNull() ?: -1
+        val candidates = findByContent(incoming, incomingId)
+        if (candidates.isEmpty()) return EchoResolution(incoming)
+
+        val ambiguous = candidates.size > 1 && candidates.any { !it.httpConfirmed }
+        if (ambiguous || deferredEchoes.any { echo -> candidates.any { it.localId in echo.candidateIds } }) {
+            deferredEchoes.add(DeferredEcho(incoming, candidates.mapTo(mutableSetOf()) { it.localId }))
+            return null
         }
-        if (matchedIdx == -1) return null
+        reconcileLocked(incoming, incomingId, preferredContentMatch(candidates))
+    }
 
-        val entry = entries[matchedIdx]
+    fun drainDeferredEchoes(): List<EchoResolution> = synchronized(lock) {
+        val resolved = mutableListOf<EchoResolution>()
+        val iterator = deferredEchoes.iterator()
+        while (iterator.hasNext()) {
+            val (incoming, candidateIds) = iterator.next()
+            val incomingId = incoming.id?.trim()?.takeIf { it.isNotBlank() }
+            val exact = findByServerId(incomingId)?.takeIf { it.localId in candidateIds }
+            val candidates = if (exact == null) findByContent(incoming, incomingId, candidateIds) else emptyList()
+            if (candidates.any { !it.httpConfirmed }) continue
+            resolved.add(reconcileLocked(incoming, incomingId, exact ?: preferredContentMatch(candidates)))
+            iterator.remove()
+        }
+        resolved
+    }
+
+    fun markDeferredMessagesDeleted(matches: (ChatMessage) -> Boolean) = synchronized(lock) {
+        deferredEchoes.replaceAll { echo ->
+            if (matches(echo.message)) echo.copy(message = echo.message.copyContent(isDeleted = true)) else echo
+        }
+    }
+
+    private fun findByServerId(id: String?): Entry? =
+        id?.let { entries.firstOrNull { entry -> !entry.reconciledByEcho && entry.serverMessageId == id } }
+
+    private fun preferredContentMatch(candidates: List<Entry>): Entry? =
+        candidates.firstOrNull { it.replyToMessageId == null && it.emoteIds.isEmpty() }
+            ?: candidates.firstOrNull { it.replyToMessageId == null }
+            ?: candidates.firstOrNull { it.emoteIds.isEmpty() }
+            ?: candidates.firstOrNull()
+
+    private fun findByContent(incoming: ChatMessage, id: String?, candidateIds: Set<String>? = null): List<Entry> {
+        val content = normalizeContent(incoming.message)
+        val replyTarget = incoming.reply?.threadParentId?.trim()?.takeIf { it.isNotBlank() }
+        val emoteIds = incoming.emotes.orEmpty().mapNotNull { it.id }
+        val now = nowProvider()
+        return entries.filter { entry ->
+            !entry.reconciledByEcho &&
+                (candidateIds == null || entry.localId in candidateIds) &&
+                (id == null || entry.serverMessageId == null) &&
+                (!entry.httpConfirmed || now - entry.createdAtMs <= entry.ttlMs) &&
+                entry.normalizedContent == content &&
+                (replyTarget == null || matchesTargetMessageId(entry.replyToMessageId, replyTarget)) &&
+                (emoteIds.isEmpty() || entry.emoteIds == emoteIds) &&
+                matchesSender(entry, incoming)
+        }
+    }
+
+    private fun reconcileLocked(incoming: ChatMessage, incomingId: String?, entry: Entry?): EchoResolution {
+        if (entry == null) return EchoResolution(incoming)
         entry.reconciledByEcho = true
         if (incomingId != null) {
             entry.serverMessageId = incomingId
             recordReconciledServerIdLocked(incomingId)
         }
-        val keepInPlace = entry.delayedModeAtSend || entry.confirmedInPlaceByHttp
         val snapshot = entry.copy()
         if (entry.httpConfirmed) {
-            entries.removeAt(matchedIdx)
+            entries.remove(entry)
         }
-        return EchoMatch(
-            entry = snapshot,
-            keepInPlace = keepInPlace,
-        )
+        return EchoResolution(incoming, snapshot)
     }
 
     fun retainVisibleEntries(messageIds: Set<String>) = synchronized(lock) {
         val now = nowProvider()
         entries.removeAll { entry ->
-            val keepForDelayedDedup = entry.delayedModeAtSend &&
-                entry.confirmedInPlaceByHttp &&
+            val keepForEchoDedup = entry.httpConfirmed &&
                 !entry.reconciledByEcho &&
                 now - entry.createdAtMs <= entry.ttlMs
-            !keepForDelayedDedup && entry.localId !in messageIds && entry.serverMessageId !in messageIds
+            !keepForEchoDedup && entry.localId !in messageIds && entry.serverMessageId !in messageIds
         }
     }
 
     fun clear() = synchronized(lock) {
         entries.clear()
         recentReconciledServerIds.clear()
+        deferredEchoes.clear()
     }
 
     private fun recordReconciledServerIdLocked(serverId: String) {
@@ -227,7 +244,7 @@ internal class OptimisticChatTracker(
 
     private fun pruneLocked(now: Long) {
         entries.removeAll {
-            (it.reconciledByEcho || (it.delayedModeAtSend && it.confirmedInPlaceByHttp)) &&
+            (it.reconciledByEcho || (it.httpConfirmed && it.serverMessageId == null)) &&
                 now - it.createdAtMs > it.ttlMs
         }
     }
@@ -245,7 +262,6 @@ internal class OptimisticChatTracker(
         const val LIVE_TTL_MS = 20_000L
         const val DELAYED_ECHO_GRACE_MS = 20_000L
         const val MAX_DELAYED_TTL_MS = 150_000L
-        const val ECHO_FALLBACK_CONFIRM_MS = 2_500L
         private const val MAX_RECENT_RECONCILED_IDS = 64
 
         internal fun normalizeContent(raw: String?): String {

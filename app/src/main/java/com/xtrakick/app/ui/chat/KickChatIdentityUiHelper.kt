@@ -31,6 +31,9 @@ import com.xtrakick.app.R
 import com.xtrakick.app.model.kick.KickChatIdentityBadge
 import com.xtrakick.app.model.kick.KickChatIdentityState
 import com.xtrakick.app.util.getAlertDialogBuilder
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -114,12 +117,29 @@ class KickChatIdentityUiHelper(
             })
         }
 
-        root.addView(TextView(context).apply {
-            text = context.getString(R.string.chat_identity_title)
-            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleLarge)
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(onSurface)
+        val scope = viewModel.chatIdentitySaveScope
+        val expectedAccountKey = viewModel.currentOwnIdentityAccountKey()
+        val appContext = context.applicationContext
+        val statusText = TextView(context).apply {
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_LabelMedium)
+            setTextColor(onSurfaceVariant)
+            isVisible = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(12.dp(), 0, 0, 0)
+        }
+        root.addView(LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, 12.dp())
+            addView(TextView(context).apply {
+                text = context.getString(R.string.chat_identity_title)
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleLarge)
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(onSurface)
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            addView(statusText)
         })
 
         val bodyContainer = LinearLayout(context).apply {
@@ -148,18 +168,7 @@ class KickChatIdentityUiHelper(
         }
         root.addView(scrollView)
 
-        val saveButton = MaterialButton(context).apply {
-            text = context.getString(R.string.chat_identity_save)
-            isVisible = false
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = 12.dp()
-            }
-        }
-        root.addView(saveButton)
-
+        var flushPendingSave: (() -> Unit)? = null
         val dialog: Dialog = if (isWideViewport) {
             context.getAlertDialogBuilder()
                 .setView(root)
@@ -185,6 +194,7 @@ class KickChatIdentityUiHelper(
         }
         activeDialog = dialog
         dialog.setOnDismissListener {
+            flushPendingSave?.invoke()
             if (activeDialog === dialog) {
                 activeDialog = null
             }
@@ -192,7 +202,8 @@ class KickChatIdentityUiHelper(
 
         fun showLoading() {
             bodyContainer.removeAllViews()
-            saveButton.isVisible = false
+            statusText.isVisible = false
+            flushPendingSave = null
             bodyContainer.addView(LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
@@ -216,6 +227,14 @@ class KickChatIdentityUiHelper(
             val selectedBadgeKeys = state.badges
                 .filter { it.selected }
                 .mapTo(LinkedHashSet()) { badgeKey(it) }
+            var lastSavedColor = selectedColor
+            var lastSavedBadgeKeys = LinkedHashSet(selectedBadgeKeys)
+            var dirtyVersion = 0L
+            var savedVersion = 0L
+            var debounceJob: Job? = null
+            var inFlightJob: Job? = null
+            val badgeRowRefreshers = mutableListOf<() -> Unit>()
+            var scheduleAutoSave: () -> Unit = {}
 
             val previewBadgesRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -241,10 +260,14 @@ class KickChatIdentityUiHelper(
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
 
-            fun updatePreview() {
+            fun updatePreviewColor() {
                 previewUsername.setTextColor(parseColorSafe(selectedColor, primaryColor))
+            }
+
+            fun updatePreviewBadges() {
                 previewBadgesRow.removeAllViews()
-                state.badges.filter { badgeKey(it) in selectedBadgeKeys }.forEach { badge ->
+                state.badges.forEach { badge ->
+                    if (badgeKey(badge) !in selectedBadgeKeys) return@forEach
                     val url = badge.imageUrl ?: return@forEach
                     val icon = ImageView(context).apply {
                         layoutParams = LinearLayout.LayoutParams(18.dp(), 18.dp()).apply {
@@ -286,7 +309,7 @@ class KickChatIdentityUiHelper(
                     add(selectedColor)
                 }
             }
-            val swatchHolders = mutableListOf<Pair<String, View>>()
+            val swatchHolders = mutableListOf<Triple<String, View, GradientDrawable>>()
             val colorGrid = GridLayout(context).apply {
                 columnCount = 8
                 layoutParams = LinearLayout.LayoutParams(
@@ -297,18 +320,17 @@ class KickChatIdentityUiHelper(
                 }
             }
 
+            val selectedStrokePx = 3.dp()
+            val unselectedStrokePx = 1.dp()
+            val unselectedStrokeColor = ColorUtils.setAlphaComponent(onSurface, 50)
+
             fun updateSwatches() {
-                swatchHolders.forEach { (hex, view) ->
+                swatchHolders.forEach { (hex, view, drawable) ->
                     val isSelected = hex.equals(selectedColor, ignoreCase = true)
-                    val colorInt = parseColorSafe(hex, Color.WHITE)
-                    view.background = GradientDrawable().apply {
-                        shape = GradientDrawable.OVAL
-                        setColor(colorInt)
-                        setStroke(
-                            if (isSelected) 3.dp() else 1.dp(),
-                            if (isSelected) onSurface else ColorUtils.setAlphaComponent(onSurface, 50),
-                        )
-                    }
+                    drawable.setStroke(
+                        if (isSelected) selectedStrokePx else unselectedStrokePx,
+                        if (isSelected) onSurface else unselectedStrokeColor,
+                    )
                     view.scaleX = if (isSelected) 1.12f else 1f
                     view.scaleY = if (isSelected) 1.12f else 1f
                 }
@@ -324,15 +346,22 @@ class KickChatIdentityUiHelper(
                     }
                     contentDescription = hex
                     setOnClickListener {
+                        if (hex.equals(selectedColor, ignoreCase = true)) return@setOnClickListener
                         selectedColor = hex
                         updateSwatches()
-                        updatePreview()
+                        updatePreviewColor()
+                        scheduleAutoSave()
                     }
+                }
+                val drawable = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(parseColorSafe(hex, Color.WHITE))
                 }
                 val swatch = View(context).apply {
                     layoutParams = FrameLayout.LayoutParams(28.dp(), 28.dp(), Gravity.CENTER)
+                    background = drawable
                 }
-                swatchHolders += hex to swatch
+                swatchHolders += Triple(hex, swatch, drawable)
                 wrapper.addView(swatch)
                 colorGrid.addView(wrapper)
             }
@@ -431,6 +460,7 @@ class KickChatIdentityUiHelper(
                         })
                         row.addView(statusView)
                         styleRow()
+                        badgeRowRefreshers += ::styleRow
 
                         if (!badge.isLocked) {
                             row.setOnClickListener {
@@ -454,7 +484,8 @@ class KickChatIdentityUiHelper(
                                     selectedBadgeKeys.add(key)
                                 }
                                 styleRow()
-                                updatePreview()
+                                updatePreviewBadges()
+                                scheduleAutoSave()
                             }
                         }
                         bodyContainer.addView(row)
@@ -465,36 +496,101 @@ class KickChatIdentityUiHelper(
                 addBadgeGroup(R.string.chat_identity_channel_badges, channelBadges)
             }
 
-            updatePreview()
+            updatePreviewColor()
+            updatePreviewBadges()
 
-            saveButton.isVisible = true
-            saveButton.isEnabled = true
-            saveButton.text = context.getString(R.string.chat_identity_save)
-            saveButton.setOnClickListener {
-                saveButton.isEnabled = false
-                saveButton.text = context.getString(R.string.chat_identity_saving)
-                val selectedBadges = state.badges.filter { badgeKey(it) in selectedBadgeKeys }
-                val badgesV1 = selectedBadges.filter { !it.isV2 }.map { it.key }
-                val badgesV2 = selectedBadges.filter { it.isV2 }.map { it.key }
-                lifecycleScope.launch {
-                    runCatching {
-                        viewModel.saveKickChatIdentity(
-                            resolvedChannelId = state.channelId,
-                            resolvedUserId = state.userId,
-                            badgesV1 = badgesV1,
-                            badgesV2 = badgesV2,
-                            color = selectedColor,
-                        )
-                    }.onSuccess {
-                        if (!fragment.isAdded || !dialog.isShowing) return@onSuccess
-                        Toast.makeText(context, context.getString(R.string.chat_identity_saved), Toast.LENGTH_SHORT).show()
-                        dialog.dismiss()
-                    }.onFailure {
-                        if (!fragment.isAdded || !dialog.isShowing) return@onFailure
-                        saveButton.isEnabled = true
-                        saveButton.text = context.getString(R.string.chat_identity_save)
-                        Toast.makeText(context, context.getString(R.string.chat_identity_save_failed), Toast.LENGTH_SHORT).show()
+            fun isCurrentSelectionSaved(color: String = selectedColor, badges: Set<String> = selectedBadgeKeys): Boolean {
+                return color.equals(lastSavedColor, ignoreCase = true) && badges == lastSavedBadgeKeys
+            }
+
+            fun drainPendingSave() {
+                if (inFlightJob?.isActive == true) return
+                inFlightJob = scope.launch {
+                    while (dirtyVersion > savedVersion) {
+                        val targetVersion = dirtyVersion
+                        val targetColor = selectedColor
+                        val targetBadgeKeys = LinkedHashSet(selectedBadgeKeys)
+                        if (isCurrentSelectionSaved(targetColor, targetBadgeKeys)) {
+                            savedVersion = targetVersion
+                            if (dirtyVersion == savedVersion && fragment.isAdded && dialog.isShowing) {
+                                statusText.isVisible = false
+                            }
+                            continue
+                        }
+                        val selectedBadges = state.badges.filter { badgeKey(it) in targetBadgeKeys }
+                        val (v2Badges, v1Badges) = selectedBadges.partition { it.isV2 }
+                        val saved = try {
+                            viewModel.saveKickChatIdentity(
+                                resolvedChannelId = state.channelId,
+                                resolvedUserId = state.userId,
+                                badgesV1 = v1Badges.map { it.key },
+                                badgesV2 = v2Badges.map { it.key },
+                                color = targetColor,
+                                selectedBadges = selectedBadges,
+                                channelLogin = targetChannelLogin,
+                                expectedAccountKey = expectedAccountKey,
+                            )
+                            true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            false
+                        }
+                        if (saved) {
+                            savedVersion = targetVersion
+                            lastSavedColor = targetColor
+                            lastSavedBadgeKeys = targetBadgeKeys
+                            if (dirtyVersion == savedVersion && fragment.isAdded && dialog.isShowing) {
+                                statusText.text = context.getString(R.string.chat_identity_saved)
+                                statusText.setTextColor(primaryColor)
+                                statusText.isVisible = true
+                            }
+                        } else if (dirtyVersion == targetVersion) {
+                            selectedColor = lastSavedColor
+                            selectedBadgeKeys.clear()
+                            selectedBadgeKeys.addAll(lastSavedBadgeKeys)
+                            savedVersion = dirtyVersion
+                            if (fragment.isAdded && dialog.isShowing) {
+                                updateSwatches()
+                                badgeRowRefreshers.forEach { it() }
+                                updatePreviewColor()
+                                updatePreviewBadges()
+                                statusText.isVisible = false
+                            }
+                            Toast.makeText(
+                                appContext,
+                                appContext.getString(R.string.chat_identity_save_failed),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
                     }
+                }
+            }
+
+            scheduleAutoSave = {
+                dirtyVersion++
+                debounceJob?.cancel()
+                if (isCurrentSelectionSaved() && inFlightJob?.isActive != true) {
+                    savedVersion = dirtyVersion
+                    if (fragment.isAdded && dialog.isShowing) {
+                        statusText.isVisible = false
+                    }
+                } else {
+                    if (fragment.isAdded && dialog.isShowing) {
+                        statusText.text = context.getString(R.string.chat_identity_saving)
+                        statusText.setTextColor(onSurfaceVariant)
+                        statusText.isVisible = true
+                    }
+                    debounceJob = scope.launch {
+                        delay(AUTO_SAVE_DEBOUNCE_MS)
+                        drainPendingSave()
+                    }
+                }
+            }
+            flushPendingSave = {
+                if (dirtyVersion > savedVersion) {
+                    debounceJob?.cancel()
+                    drainPendingSave()
                 }
             }
         }
@@ -556,5 +652,9 @@ class KickChatIdentityUiHelper(
 
     private fun parseColorSafe(hex: String, fallback: Int): Int {
         return runCatching { Color.parseColor(hex) }.getOrDefault(fallback)
+    }
+
+    companion object {
+        private const val AUTO_SAVE_DEBOUNCE_MS = 250L
     }
 }

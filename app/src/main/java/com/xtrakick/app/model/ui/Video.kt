@@ -32,6 +32,7 @@ class Video(
     val vodId: String? = null,
     val isLive: Boolean = false,
     val videoRecordId: String? = null,
+    val startedAt: String? = null,
 ) : Parcelable {
 
     val thumbnail: String?

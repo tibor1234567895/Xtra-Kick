@@ -9,6 +9,16 @@ import org.junit.Test
 
 class KickVideoParsingTest {
     @Test
+    fun signedManifestUrlsKeepTheirSignatureAndDirectoryQueriesStayAfterThePath() {
+        val signed = "https://web.kick.com/api/v1/stream/manifest.m3u8?init=signed-value"
+        assertEquals(signed, KickRepository.normalizeKickVideoUrl(signed))
+        assertEquals(
+            "https://stream.kick.com/channel/hls/playlist.m3u8?token=test",
+            KickRepository.normalizeKickVideoUrl("https://stream.kick.com/channel/hls?token=test"),
+        )
+    }
+
+    @Test
     fun recordingDurationsUseFieldUnitsEvenForShortBroadcasts() {
         fun duration(json: String) = KickRepository.videoDurationSeconds(Json.parseToJsonElement(json).jsonObject)
         assertEquals("58", duration("""{"duration":58000}"""))

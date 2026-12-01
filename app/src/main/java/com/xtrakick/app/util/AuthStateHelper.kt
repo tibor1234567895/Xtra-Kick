@@ -173,6 +173,7 @@ object AuthStateHelper {
             remove(AppConstants.KICK_LOGIN_METHOD)
             remove(AppConstants.KICK_USER_ID)
             remove(AppConstants.KICK_USER_LOGIN)
+            remove(AppConstants.KICK_CHAT_COLOR)
             remove(AppConstants.KICK_AUTH_STATE)
             remove(AppConstants.KICK_PKCE_VERIFIER)
         }

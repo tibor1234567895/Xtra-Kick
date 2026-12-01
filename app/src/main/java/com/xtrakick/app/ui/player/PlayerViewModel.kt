@@ -49,11 +49,12 @@ class PlayerViewModel @Inject constructor(
     private val playerRepository: PlayerRepository,
     private val bookmarksRepository: BookmarksRepository,
     private val offlineRepository: OfflineRepository,
+    private val positionWriter: PlaybackPositionWriter,
 ) : ViewModel() {
 
     val integrity = MutableStateFlow<String?>(null)
 
-    val streamResult = MutableStateFlow<String?>(null)
+    val streamResult = MutableStateFlow<KickRepository.LivePlaybackSource?>(null)
     val streamError = MutableStateFlow<Int?>(null)
     val stream = MutableStateFlow<Stream?>(null)
     private var streamJob: Job? = null
@@ -113,25 +114,11 @@ class PlayerViewModel @Inject constructor(
     fun hasKickClipCapability(): Boolean = kickRepository.hasKickClipCapability()
 
     var currentVideoVodId: String? = null
-    var cachedLiveVodInfo: KickRepository.LiveVodInfo? = null
-    var cachedLiveVodUrl: String? = null
     var liveStreamUrl: String? = null
     var isLiveRewound: Boolean = false
 
-    suspend fun getLiveVodInfo(channelSlug: String, livestreamId: String? = null): KickRepository.LiveVodInfo? = withContext(Dispatchers.IO) {
-        cachedLiveVodInfo?.takeIf { it.url.isNotBlank() }?.let { return@withContext it }
-        val info = kickRepository.getLiveVodInfo(channelSlug, livestreamId)
-        info?.takeIf { it.url.isNotBlank() }?.also {
-            cachedLiveVodInfo = it
-            cachedLiveVodUrl = it.url
-        }
-    }
-
-    suspend fun getLiveVodUrl(channelSlug: String, livestreamId: String? = null): String? = withContext(Dispatchers.IO) {
-        cachedLiveVodUrl?.takeIf { it.isNotBlank() }?.let { return@withContext it }
-        val info = getLiveVodInfo(channelSlug, livestreamId)
-        info?.url
-    }
+    suspend fun getLiveVodInfo(channelSlug: String, livestreamId: String?, startedAt: String?, includeDuration: Boolean = false): KickRepository.LiveVodInfo? =
+        kickRepository.getLiveVodInfo(channelSlug, livestreamId, startedAt, includeDuration)
 
     suspend fun getLivestreamVodId(channelLogin: String): String? =
         kickRepository.getLivestreamVodId(channelLogin)
@@ -177,7 +164,9 @@ class PlayerViewModel @Inject constructor(
         channelLogin: String,
         forceRefresh: Boolean = false,
         stalePlaybackUrl: String? = null,
-        forceRefreshRetryAttempted: Boolean = false
+        forceRefreshRetryAttempted: Boolean = false,
+        expectedLivestreamId: String? = null,
+        expectedStartedAt: String? = null,
     ) {
         if (!forceRefresh && loadStreamJob?.isActive == true) {
             return
@@ -187,18 +176,17 @@ class PlayerViewModel @Inject constructor(
             streamError.value = null
             loadStreamJob = viewModelScope.launch {
                 try {
-                    val playbackUrl = kickRepository.getPlaybackUrl(channelLogin, forceRefresh = forceRefresh)
-                        ?.takeIf { it.isNotBlank() }
+                    val playback = kickRepository.resolveLivePlayback(channelLogin, forceRefresh, expectedLivestreamId, expectedStartedAt)
                         ?: throw Exception("Kick playback URL unavailable")
                     if (forceRefresh) {
                         // Successful URL resolution is routine recovery noise; keep failures as ERROR.
                         DiagnosticLogger.i(
                             "PlayerViewModel",
                             "Kick stream force refresh resolved channel=$channelLogin " +
-                                "${summarizePlaybackUrl(playbackUrl)} expired=${summarizePlaybackUrl(stalePlaybackUrl)} sameAsExpired=${playbackUrl == stalePlaybackUrl}"
+                            "${summarizePlaybackUrl(playback.url)} expired=${summarizePlaybackUrl(stalePlaybackUrl)} sameAsExpired=${playback.url == stalePlaybackUrl}"
                         )
                     }
-                    streamResult.value = playbackUrl
+                    streamResult.value = playback
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -280,14 +268,32 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    fun loadStream(channelId: String?, channelLogin: String?, viewerCount: Int?, loop: Boolean, networkLibrary: String?, kickPublicApiHeaders: Map<String, String>, kickWebHeaders: Map<String, String>, enableIntegrity: Boolean) {
+    fun loadStream(
+        channelId: String?,
+        channelLogin: String?,
+        viewerCount: Int?,
+        loop: Boolean,
+        networkLibrary: String?,
+        kickPublicApiHeaders: Map<String, String>,
+        kickWebHeaders: Map<String, String>,
+        enableIntegrity: Boolean,
+        expectedStreamId: String? = null,
+        expectedStartedAt: String? = null,
+    ) {
         startViewerCountPolling(channelLogin)
         if (loop) {
             streamJob?.cancel()
             streamJob = viewModelScope.launch {
+                var firstAttempt = true
                 while (isActive) {
                     try {
-                        updateStream(channelLogin)
+                        updateStream(
+                            channelLogin = channelLogin,
+                            forceRefresh = !firstAttempt,
+                            expectedStreamId = expectedStreamId.takeIf { firstAttempt },
+                            expectedStartedAt = expectedStartedAt.takeIf { firstAttempt },
+                        )
+                        firstAttempt = false
                         delay(300000L)
                     } catch (e: Exception) {
                         if (e.message == "failed integrity check" && integrity.value == null) {
@@ -297,10 +303,14 @@ class PlayerViewModel @Inject constructor(
                     }
                 }
             }
-        } else if (viewerCount == null || stream.value?.channelLogo.isNullOrBlank()) {
+        } else if (needsInitialStreamFetch(viewerCount)) {
             viewModelScope.launch {
                 try {
-                    updateStream(channelLogin)
+                    updateStream(
+                        channelLogin = channelLogin,
+                        expectedStreamId = expectedStreamId,
+                        expectedStartedAt = expectedStartedAt,
+                    )
                 } catch (e: Exception) {
                     if (e.message == "failed integrity check" && integrity.value == null) {
                         integrity.value = "stream"
@@ -310,9 +320,31 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    private suspend fun updateStream(channelLogin: String?) {
+    private fun needsInitialStreamFetch(viewerCount: Int?): Boolean {
+        if (viewerCount == null) return true
+        val current = stream.value ?: return true
+        return current.channelLogo.isNullOrBlank() ||
+            current.id.isNullOrBlank() ||
+            current.startedAt.isNullOrBlank()
+    }
+
+    private suspend fun updateStream(
+        channelLogin: String?,
+        forceRefresh: Boolean = false,
+        expectedStreamId: String? = null,
+        expectedStartedAt: String? = null,
+    ) {
         stream.value = channelLogin?.let { login ->
-            val channel = kickRepository.getChannel(login)
+            var channel = kickRepository.getChannel(login, forceRefresh = forceRefresh)
+            val expectedStartedAtMs = expectedStartedAt?.let { KickApiHelper.parseIso8601DateUTC(it) }
+            val cachedStartedAtMs = channel.livestream?.createdAt?.let { KickApiHelper.parseIso8601DateUTC(it) }
+            val isStaleCache = !forceRefresh && (
+                (!expectedStreamId.isNullOrBlank() && channel.livestream?.id?.toString() != expectedStreamId) ||
+                    (expectedStartedAtMs != null && cachedStartedAtMs != null && cachedStartedAtMs < expectedStartedAtMs)
+                )
+            if (isStaleCache) {
+                channel = runCatching { kickRepository.getChannel(login, forceRefresh = true) }.getOrDefault(channel)
+            }
             val livestream = if (channel.livestream?.category?.name.isNullOrBlank()) {
                 try {
                     kickRepository.getChannelLivestream(login, forceRefresh = true)
@@ -441,10 +473,16 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    fun saveVideoPosition(id: String, position: Long, uuid: String? = null, videoRecordId: String? = null) {
-        if (loaded.value) {
+    fun saveVideoPosition(
+        id: String,
+        position: Long,
+        uuid: String? = null,
+        videoRecordId: String? = null,
+        allowBeforeLoaded: Boolean = false,
+    ) {
+        if (loaded.value || allowBeforeLoaded) {
             val saved = VideoPosition(id, position, uuid)
-            viewModelScope.launch {
+            positionWriter.enqueue {
                 playerRepository.saveVideoPosition(saved, listOfNotNull(videoRecordId))
             }
         }
@@ -546,7 +584,7 @@ class PlayerViewModel @Inject constructor(
 
     fun saveOfflineVideoPosition(id: Int, position: Long) {
         if (loaded.value) {
-            viewModelScope.launch {
+            positionWriter.enqueue {
                 offlineRepository.updateVideoPosition(id, position)
             }
         }

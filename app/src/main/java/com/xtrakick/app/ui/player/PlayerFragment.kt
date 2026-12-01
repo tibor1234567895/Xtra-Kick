@@ -86,6 +86,7 @@ import com.xtrakick.app.model.ui.Clip
 import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.model.ui.Stream
 import com.xtrakick.app.model.ui.Video
+import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.ui.channel.ChannelPagerFragmentDirections
 import com.xtrakick.app.ui.channel.FollowChannelBottomSheet
 import com.xtrakick.app.ui.chat.ChatFragment
@@ -157,6 +158,19 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         chatFragment?.takeIf { it.isAdded }?.let { return it }
         if (!isAdded) return null
         return childFragmentManager.findFragmentById(R.id.chatFragmentContainer) as? ChatFragment
+    }
+
+    /**
+     * The chat child fragment's transaction may not have executed yet when the player
+     * starts (initial live rewind during startup) — retry once it has attached.
+     */
+    protected fun startChatLiveRewind(effectiveStart: String?, targetPositionMs: Long) {
+        val chat = activeChatFragment()
+        if (chat != null) {
+            chat.startLiveRewind(effectiveStart, targetPositionMs)
+        } else {
+            view?.post { activeChatFragment()?.startLiveRewind(effectiveStart, targetPositionMs) }
+        }
     }
 
     protected var videoType: String? = null
@@ -266,6 +280,11 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     protected var activePlaybackUrl: String? = null
+
+    fun setInitialLiveRewind(url: String, positionMs: Long) {
+        requireArguments().putString(KEY_INITIAL_REWIND_URL, url)
+        requireArguments().putLong(KEY_INITIAL_REWIND_POSITION, positionMs.coerceAtLeast(0L))
+    }
 
     open fun startStream(url: String?) { clearPipDismissState() }
     open fun startVideo(url: String?, playbackPosition: Long?, multivariantPlaylist: Boolean) { clearPipDismissState() }
@@ -442,7 +461,72 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
     open fun updateChannelLogo(logo: String?) {}
 
-    open fun updateStreamStartedAt(startedAt: String) {}
+    open fun updateStreamMetadata(streamId: String?, startedAt: String?) {}
+
+    open fun getLiveBehindOffsetMs(): Long = 0L
+
+    protected fun prepareReturnToLive(): String? {
+        viewModel.isLiveRewound = false
+        val latest = viewModel.stream.value
+        if (latest != null &&
+            isDifferentFromCurrentBroadcast(latest.id, latest.startedAt) &&
+            !isOlderStreamMetadata(latest.startedAt)
+        ) {
+            return null
+        }
+        return viewModel.liveStreamUrl ?: requireArguments().getString(KEY_RESOLVED_STREAM_URL)
+    }
+
+    private fun isOlderStreamMetadata(startedAt: String?): Boolean {
+        val incomingStart = startedAt?.let(KickApiHelper::parseIso8601DateUTC) ?: return false
+        val currentStart = requireArguments().getString(KEY_STARTED_AT)?.let(KickApiHelper::parseIso8601DateUTC)
+        return currentStart != null && incomingStart < currentStart
+    }
+
+    private fun isDifferentFromCurrentBroadcast(streamId: String?, startedAt: String?): Boolean =
+        isDifferentLivestream(
+            requireArguments().getString(KEY_STREAM_ID),
+            requireArguments().getString(KEY_STARTED_AT)?.let(KickApiHelper::parseIso8601DateUTC),
+            streamId,
+            startedAt?.let(KickApiHelper::parseIso8601DateUTC),
+        )
+
+    private fun applyLiveStreamMetadata(stream: Stream) {
+        val args = requireArguments()
+        val previousId = args.getString(KEY_STREAM_ID)
+        val incomingId = stream.id?.takeIf { it.isNotBlank() }
+        if (isDifferentFromCurrentBroadcast(incomingId, stream.startedAt) || isOlderStreamMetadata(stream.startedAt)) return
+
+        incomingId?.let { chatFragment?.updateStreamId(it) }
+        val streamId = incomingId ?: previousId
+        val previousStart = args.getString(KEY_STARTED_AT)
+        val startedAt = stream.startedAt?.takeIf { it.isNotBlank() } ?: previousStart
+        if (streamId == previousId && startedAt == previousStart) return
+        args.putString(KEY_STREAM_ID, streamId)
+        args.putString(KEY_STARTED_AT, startedAt)
+        updateStreamMetadata(streamId, startedAt)
+    }
+
+    private fun startResolvedLiveSource(source: KickRepository.LivePlaybackSource) {
+        val args = requireArguments()
+        val previousId = args.getString(KEY_STREAM_ID)
+        val previousStart = args.getString(KEY_STARTED_AT)
+        val isSameBroadcast = hasMatchingLivestreamIdentity(
+            previousId,
+            previousStart?.let(KickApiHelper::parseIso8601DateUTC),
+            source.livestreamId,
+            source.startedAt?.let(KickApiHelper::parseIso8601DateUTC),
+        )
+        // An id-less source (livestream lookup failed, channel fallback) cannot prove a
+        // different broadcast: keep the previously known identity instead of destroying it.
+        val sourceHasIdentity = source.livestreamId != null || source.startedAt != null
+        val streamId = source.livestreamId ?: previousId.takeIf { isSameBroadcast || !sourceHasIdentity }
+        args.putString(KEY_STREAM_ID, streamId)
+        args.putString(KEY_STARTED_AT, source.startedAt ?: previousStart.takeIf { isSameBroadcast || !sourceHasIdentity })
+        args.putString(KEY_RESOLVED_STREAM_URL, source.url)
+        streamId?.let { chatFragment?.updateStreamId(it) }
+        startStream(source.url)
+    }
 
     /** Hold-for-2x is only meaningful where speed does not fight the live edge. */
     open fun isHoldToSpeedAvailable(): Boolean =
@@ -1677,13 +1761,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            viewModel.streamResult.collectLatest {
-                                if (it != null) {
-                                    hideOfflineOverlay()
-                                    requireArguments().putString(KEY_RESOLVED_STREAM_URL, it)
-                                    startStream(it)
-                                    viewModel.streamResult.value = null
-                                }
+                            viewModel.streamResult.collectLatest { source ->
+                                if (source == null) return@collectLatest
+                                if (!viewModel.isLiveRewound) startResolvedLiveSource(source)
+                                viewModel.streamResult.value = null
                             }
                         }
                     }
@@ -1728,7 +1809,6 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.stream.collectLatest { stream ->
                                 if (stream != null) {
-                                    stream.id?.let { chatFragment?.updateStreamId(it) }
                                     val logo = stream.channelLogo
                                     if (!logo.isNullOrBlank() &&
                                         !KickApiHelper.isDefaultProfilePicture(logo) &&
@@ -1744,12 +1824,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                         requireArguments().putString(KEY_CHANNEL_NAME, stream.channelName)
                                     }
                                     updateChannelName(stream.channelLogin, stream.channelName)
-                                    stream.startedAt?.takeIf { it.isNotBlank() }?.let { startedAt ->
-                                        if (requireArguments().getString(KEY_STARTED_AT) != startedAt) {
-                                            requireArguments().putString(KEY_STARTED_AT, startedAt)
-                                            updateStreamStartedAt(startedAt)
-                                        }
-                                    }
+                                    applyLiveStreamMetadata(stream)
                                     updateViewerCount(stream.viewerCount)
                                     if (prefs.getBoolean(AppConstants.CHAT_DISABLE, false) ||
                                         title.text.isNullOrBlank() ||
@@ -1760,7 +1835,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                     if (prefs.getBoolean(AppConstants.PLAYER_SHOW_UPTIME, true) &&
                                         !uptimeLayout.isVisible
                                     ) {
-                                        stream.startedAt?.let { date ->
+                                        requireArguments().getString(KEY_STARTED_AT)?.let { date ->
                                             KickApiHelper.parseIso8601DateUTC(date)?.let { startedAtMs ->
                                                 updateUptime(startedAtMs)
                                             }
@@ -3150,18 +3225,23 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
         val channelSlug = requireArguments().getString(KEY_CHANNEL_LOGIN)?.trim()?.takeIf { it.isNotBlank() } ?: return
         val streamId = requireArguments().getString(KEY_STREAM_ID)
-        val startedAtStr = requireArguments().getString(KEY_STARTED_AT) ?: viewModel.stream.value?.startedAt
+        val startedAtStr = requireArguments().getString(KEY_STARTED_AT)
+        val currentLiveUrl = requireArguments().getString(KEY_RESOLVED_STREAM_URL)
         binding.bufferingIndicator.isVisible = true
         viewLifecycleOwner.lifecycleScope.launch {
-            val vodInfo = viewModel.getLiveVodInfo(channelSlug, streamId)
-            if (vodInfo == null || vodInfo.url.isBlank()) {
+            val vodInfo = viewModel.getLiveVodInfo(channelSlug, streamId, startedAtStr)
+            if (viewModel.isLiveRewound || currentLiveUrl != requireArguments().getString(KEY_RESOLVED_STREAM_URL)) {
+                return@launch
+            }
+            if (vodInfo?.livestreamId.isNullOrBlank() || isDifferentFromCurrentBroadcast(streamId, startedAtStr)) {
                 binding.bufferingIndicator.isVisible = false
                 context?.let {
                     Toast.makeText(it, R.string.rewind_unavailable, Toast.LENGTH_SHORT).show()
                 }
                 return@launch
             }
-            val effectiveStartedAt = sequenceOf(startedAtStr, vodInfo.startedAt, viewModel.stream.value?.startedAt)
+            val matchedVod = requireNotNull(vodInfo)
+            val effectiveStartedAt = sequenceOf(startedAtStr, matchedVod.startedAt)
                 .filterNotNull()
                 .firstOrNull { (KickApiHelper.parseIso8601DateUTC(it) ?: 0L) > 0L }
             val targetPositionMs = liveRewindTargetPosition(
@@ -3175,10 +3255,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 context?.let { Toast.makeText(it, R.string.rewind_unavailable, Toast.LENGTH_SHORT).show() }
                 return@launch
             }
-            if (!effectiveStartedAt.isNullOrBlank() && requireArguments().getString(KEY_STARTED_AT) != effectiveStartedAt) {
-                requireArguments().putString(KEY_STARTED_AT, effectiveStartedAt)
-            }
-            switchLiveToVod(vodInfo.url, targetPositionMs, effectiveStartedAt)
+            requireArguments().putString(KEY_STREAM_ID, matchedVod.livestreamId)
+            requireArguments().putString(KEY_STARTED_AT, effectiveStartedAt)
+            updateStreamMetadata(streamId = matchedVod.livestreamId, startedAt = effectiveStartedAt)
+            switchLiveToVod(matchedVod.url, targetPositionMs, effectiveStartedAt)
         }
     }
 
@@ -3787,14 +3867,16 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     protected fun shouldClosePlaybackAfterPipDismiss(): Boolean {
-        if (isScreenLockedOrOff() || shouldContinuePlaybackInBackground()) return false
         val act = activity ?: return false
-        if (act.isChangingConfigurations) return false
-        if (viewModel.quality == AUDIO_ONLY_QUALITY) return false
-        // Only genuine PiP sessions (active >= MIN_PIP_DURATION_MS) can be dismissed.
-        // A momentary auto-enter PiP transition when locking the screen is not genuine PiP.
-        if (!isGenuinePip()) return false
-        return !prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_CLOSED, false)
+        return shouldClosePlaybackAfterPipDismiss(
+            lockedOrOff = isScreenLockedOrOff(),
+            continueInBackground = shouldContinuePlaybackInBackground(),
+            activityInPip = act.isInPictureInPictureMode,
+            changingConfigurations = act.isChangingConfigurations,
+            audioOnly = viewModel.quality == AUDIO_ONLY_QUALITY,
+            genuinePip = isGenuinePip(),
+            pipClosedPref = prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_CLOSED, false),
+        )
     }
 
     fun clearPipDismissState() {
@@ -3987,7 +4069,16 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         when (videoType) {
             STREAM -> {
                 viewModel.useCustomProxy = prefs.getBoolean(AppConstants.PLAYER_STREAM_PROXY, false)
-                loadStream()
+                val rewindUrl = requireArguments().getString(KEY_INITIAL_REWIND_URL)
+                if (rewindUrl != null) {
+                    val position = requireArguments().getLong(KEY_INITIAL_REWIND_POSITION)
+                    requireArguments().remove(KEY_INITIAL_REWIND_URL)
+                    requireArguments().remove(KEY_INITIAL_REWIND_POSITION)
+                    viewModel.pendingVideoSeek = true
+                    switchLiveToVod(rewindUrl, position, requireArguments().getString(KEY_STARTED_AT))
+                } else {
+                    loadStream()
+                }
                 viewModel.loadStream(
                     channelId = requireArguments().getString(KEY_CHANNEL_ID),
                     channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
@@ -4000,6 +4091,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                     kickPublicApiHeaders = KickApiHelper.getKickPublicApiHeaders(requireContext()),
                     kickWebHeaders = KickApiHelper.getKickWebHeaders(requireContext()),
                     enableIntegrity = requireContext().prefs().getBoolean(AppConstants.ENABLE_INTEGRITY, false),
+                    expectedStreamId = requireArguments().getString(KEY_STREAM_ID),
+                    expectedStartedAt = requireArguments().getString(KEY_STARTED_AT),
                 )
             }
             VIDEO -> {
@@ -4070,14 +4163,13 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
         viewModel.loadStreamResult(
             channelLogin = channelLogin,
-            forceRefresh = false
+            expectedLivestreamId = requireArguments().getString(KEY_STREAM_ID),
+            expectedStartedAt = requireArguments().getString(KEY_STARTED_AT),
         )
     }
 
     private fun loadStream(forceRefresh: Boolean = false, stalePlaybackUrl: String? = null) {
         viewModel.isLiveRewound = false
-        viewModel.cachedLiveVodInfo = null
-        viewModel.cachedLiveVodUrl = null
         viewModel.liveStreamUrl = null
         updateLiveRewindUi(false)
         activeChatFragment()?.let {
@@ -4121,7 +4213,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 viewModel.loadStreamResult(
                     channelLogin = channelLogin,
                     forceRefresh = forceRefresh,
-                    stalePlaybackUrl = stalePlaybackUrl
+                    stalePlaybackUrl = stalePlaybackUrl,
+                    expectedLivestreamId = requireArguments().getString(KEY_STREAM_ID),
+                    expectedStartedAt = requireArguments().getString(KEY_STARTED_AT),
                 )
             }
         }
@@ -4592,6 +4686,11 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     protected fun savePosition() {
         when (videoType) {
+            STREAM -> {
+                if (prefs.getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
+                    saveLiveStreamPosition()
+                }
+            }
             VIDEO -> {
                 if (prefs.getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
                     requireArguments().getString(KEY_VIDEO_ID)?.takeIf { it.isNotBlank() }?.let { id ->
@@ -4609,6 +4708,25 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 }
             }
         }
+    }
+
+    private fun saveLiveStreamPosition() {
+        val streamId = requireArguments().getString(KEY_STREAM_ID)?.takeIf { it.isNotBlank() } ?: return
+        val position = when {
+            viewModel.isLiveRewound -> getChatPosition()?.takeIf { it >= 0L }
+            isPlaybackPlaying() -> {
+                val startedAtMs = requireArguments().getString(KEY_STARTED_AT)
+                    ?.let { KickApiHelper.parseIso8601DateUTC(it) }
+                    ?: 0L
+                resolveLiveVodPositionMs(
+                    startedAtMs = startedAtMs,
+                    nowMs = System.currentTimeMillis(),
+                    behindLiveMs = getLiveBehindOffsetMs(),
+                )
+            }
+            else -> null
+        } ?: return
+        viewModel.saveVideoPosition(streamId, position, allowBeforeLoaded = true)
     }
 
     fun minimize() {
@@ -5088,6 +5206,21 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             hasLockedScreenSinceLastPip = false
             (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
             clearPipDismissState()
+        } else if (!wasInPictureInPictureMode) {
+            // Created (or recreated) while the activity is already in PiP — e.g. the
+            // raid auto-switch — so the PiP-entered callback never fires for this
+            // fragment. Apply the entered state for dismissal and layout parity.
+            wasInPictureInPictureMode = true
+            pipEnteredAtMs = SystemClock.uptimeMillis()
+            if (isPortrait) {
+                activeChatFragment()?.freezeEmoteAnimations()
+                binding.chatLayout.visibility = View.GONE
+            } else {
+                hideChatLayout()
+            }
+            useController = false
+            binding.playerControls.root.alpha = 0f
+            binding.playerControls.root.visibility = View.GONE
         }
         if (videoStatsActiveInSession && isMaximized && !requireActivity().isInPictureInPictureMode) {
             _binding?.videoStatsOverlay?.visibility = View.VISIBLE
@@ -5150,6 +5283,27 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             return (duration - rewindSeconds * 1000L).coerceAtLeast(0L)
         }
 
+        internal fun shouldClosePlaybackAfterPipDismiss(
+            lockedOrOff: Boolean,
+            continueInBackground: Boolean,
+            activityInPip: Boolean,
+            changingConfigurations: Boolean,
+            audioOnly: Boolean,
+            genuinePip: Boolean,
+            pipClosedPref: Boolean,
+        ): Boolean {
+            if (lockedOrOff || continueInBackground) return false
+            // PiP still active means the fragment is being replaced (raid/intent
+            // auto-switch), not dismissed — a real dismissal exits PiP before onStop.
+            if (activityInPip) return false
+            if (changingConfigurations) return false
+            if (audioOnly) return false
+            // Only genuine PiP sessions (active >= MIN_PIP_DURATION_MS) can be dismissed.
+            // A momentary auto-enter PiP transition when locking the screen is not genuine PiP.
+            if (!genuinePip) return false
+            return !pipClosedPref
+        }
+
         protected const val AUTO_QUALITY = "auto"
         protected const val AUDIO_ONLY_QUALITY = "audio_only"
         protected const val CHAT_ONLY_QUALITY = "chat_only"
@@ -5190,6 +5344,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         protected const val KEY_UPLOAD_DATE = "uploadDate"
         protected const val KEY_DURATION = "duration"
         protected const val KEY_OFFSET = "offset"
+        private const val KEY_INITIAL_REWIND_URL = "initialRewindUrl"
+        private const val KEY_INITIAL_REWIND_POSITION = "initialRewindPosition"
         protected const val KEY_IGNORE_SAVED_POSITION = "ignoreSavedPosition"
         protected const val KEY_VIDEO_TYPE = "videoType"
         protected const val KEY_VIDEO_ANIMATED_PREVIEW = "videoAnimatedPreview"

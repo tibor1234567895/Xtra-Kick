@@ -277,7 +277,7 @@ class KickRepository @Inject constructor(
     private val websiteSearchCache = boundedCache<Pair<Long, KickWebsiteSearchResponse>>()
     private val typesenseSearchCache = boundedCache<Pair<Long, KickTypesenseResult>>()
     private val videoPagesCache = boundedCache<Pair<Long, KickVideoPage>>()
-    private val webVideoThumbnailsCache = boundedCache<Pair<Long, List<WebVideoThumbnail>>>()
+    private val webChannelVideosCache = boundedCache<Pair<Long, List<WebVideoMetadata>>>()
     private val categorySlugById = ConcurrentHashMap<String, String>()
     private val categorySlugByName = ConcurrentHashMap<String, String>()
     private val categoryIdBySlug = ConcurrentHashMap<String, String>()
@@ -301,7 +301,7 @@ class KickRepository @Inject constructor(
     private val kickBadgeCatalogRefreshAt = ConcurrentHashMap<String, Long>()
     private val kickBadgeCatalogRefreshInProgress = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val channelPointRewardsCache = boundedCache<Pair<Long, ChannelPointRewardsResult>>()
-    private val playbackUrlCache = boundedCache<Pair<Long, String>>()
+    private val playbackUrlCache = boundedCache<Pair<Long, LivePlaybackSource>>()
     private val kickBadgeSourceStats = ConcurrentHashMap<KickBadgeSource, Int>()
     private val kickChunkBodyCache = ConcurrentHashMap<String, String>()
     private val clipDownloadUrlCache = ConcurrentHashMap<String, String>()
@@ -2591,33 +2591,54 @@ class KickRepository @Inject constructor(
         livestream.optString("vod_id").takeIf { it.isNotBlank() && it != "null" }
     }
 
-    /**
-     * Resolves the active in-progress VOD playback URL (.m3u8) for a live stream.
-     * Matches video id against the active livestream id, or falls back to the most recent video
-     * if livestream id is omitted/mismatched.
-     */
     data class LiveVodInfo(
         val url: String,
         val startedAt: String? = null,
+        val livestreamId: String? = null,
+        val isLive: Boolean = false,
+        val durationMs: Long? = null,
     )
 
-    suspend fun getLiveVodInfo(channelSlug: String, livestreamId: String? = null): LiveVodInfo? = withContext(Dispatchers.IO) {
+    suspend fun getLiveVodInfo(
+        channelSlug: String,
+        livestreamId: String? = null,
+        startedAt: String? = null,
+        includeDuration: Boolean = false,
+    ): LiveVodInfo? = withContext(Dispatchers.IO) {
         val normalized = channelSlug.trim().lowercase(Locale.ROOT)
         if (normalized.isBlank()) return@withContext null
-        val videos = runCatching { getChannelVideos(normalized, limit = 5) }.getOrNull() ?: return@withContext null
-        if (videos.isEmpty()) return@withContext null
-        val matched = if (!livestreamId.isNullOrBlank()) {
-            videos.firstOrNull { it.id == livestreamId || it.uuid == livestreamId || it.slug == livestreamId }
-                ?: videos.first()
+        val videos = getChannelVideosPage(normalized, limit = 5, enrichThumbnails = false, forceRefresh = true)
+            ?.videos.orEmpty()
+        val matched = if (livestreamId.isNullOrBlank()) {
+            val expectedStart = startedAt?.let(KickApiHelper::parseIso8601DateUTC)
+            if (expectedStart != null) {
+                // Same-broadcast timestamps can jitter by a few hundred milliseconds across
+                // endpoints; under one second still counts as the same stream.
+                videos.singleOrNull { video ->
+                    val recordingStart = (video.startedAt ?: video.uploadDate)?.let(KickApiHelper::parseIso8601DateUTC)
+                    video.isLive && recordingStart != null &&
+                        kotlin.math.abs(recordingStart - expectedStart) < 1_000L
+                }
+            } else {
+                // Stream metadata not populated yet: the channel's single live recording
+                // is the current broadcast.
+                videos.singleOrNull { it.isLive }
+            }
         } else {
-            videos.first()
-        }
-        val url = matched.url ?: return@withContext null
-        LiveVodInfo(url = url, startedAt = matched.uploadDate)
-    }
-
-    suspend fun getLiveVodPlaybackUrl(channelSlug: String, livestreamId: String? = null): String? = withContext(Dispatchers.IO) {
-        getLiveVodInfo(channelSlug, livestreamId)?.url
+            videos.firstOrNull { it.id == livestreamId }
+                ?: videos.firstOrNull { it.uuid == livestreamId || it.slug == livestreamId || it.videoRecordId == livestreamId }
+        } ?: return@withContext null
+        val url = matched.url?.takeIf { it.isNotBlank() }
+            ?: matched.id?.let { resolveWebVideo(it, normalized, matched.channelId)?.url }
+            ?: return@withContext null
+        val durationMs = if (includeDuration) {
+            val master = getRaw(url, isKickWeb = true)
+            val variant = com.xtrakick.app.util.m3u8.PlaylistUtils.parseVariantUrls(master, url).values.firstOrNull()
+            val media = if (variant != null) getRaw(variant, isKickWeb = true) else master
+            (com.xtrakick.app.util.m3u8.PlaylistUtils.parseMediaPlaylist(media.byteInputStream())
+                .segments.sumOf { it.duration.toDouble() } * 1000).toLong()
+        } else null
+        LiveVodInfo(url, matched.startedAt ?: matched.uploadDate, matched.id, matched.isLive, durationMs)
     }
 
     /**
@@ -3028,8 +3049,8 @@ class KickRepository @Inject constructor(
         } else {
             null
         } ?: throw IOException("Invalid chat identity response")
-        val color = identity.color?.trim()?.takeIf { it.isNotBlank() }
-            ?: KickChatIdentityState.COLORS.first()
+        val explicitColor = identity.color?.trim()?.takeIf { it.isNotBlank() }
+        val color = explicitColor ?: KickChatIdentityState.COLORS.first()
 
         val seen = HashSet<String>()
         val badges = mutableListOf<KickChatIdentityBadge>()
@@ -3113,6 +3134,7 @@ class KickRepository @Inject constructor(
             badges = sortedBadges,
             channelId = channelId,
             userId = userId,
+            hasExplicitColor = explicitColor != null,
         )
     }
 
@@ -3383,17 +3405,16 @@ class KickRepository @Inject constructor(
                     getWebThumbnailsForPage(arrays, cached?.id?.toString() ?: channelId)
                 } else emptyList()
                 val parsed = parseVideos(
-                    roots = listOf(root),
+                    arrays = arrays,
                     channelId = channelId,
                     channelLogin = login,
                     channelName = channelName,
                     channelLogo = channelLogo,
-                    // Kick may ignore the requested page size; its cursor covers the whole response.
-                    limit = Int.MAX_VALUE,
                     webThumbnails = webThumbnails,
                 )
                 return KickVideoPage(
-                    videos = parsed,
+                    // Kick may ignore the requested page size; its cursor covers the whole response.
+                    videos = parsed.map { it.video },
                     nextCursor = (root as? JsonObject)?.let(::extractNextCursor)
                 ).also { videoPagesCache[cacheKey] = System.currentTimeMillis() to it }
             }
@@ -3422,43 +3443,47 @@ class KickRepository @Inject constructor(
     private suspend fun getWebThumbnailsForPage(
         arrays: List<JsonArray>,
         fallbackChannelId: String?,
-    ): List<WebVideoThumbnail> {
+    ): List<WebVideoMetadata> {
         val videos = arrays.asSequence().flatMap { it.asSequence() }.filterIsInstance<JsonObject>()
         if (videos.none { it.needsVodThumbnail() }) return emptyList()
         val numericChannelId = videos.firstNotNullOfOrNull { it.primitiveOrNull("channel_id").toNumericIdOrNull() }
             ?: fallbackChannelId.toNumericIdOrNull()
             ?: return emptyList()
-        return getWebChannelVideoThumbnails(numericChannelId)
+        return getWebChannelVideos(numericChannelId)
     }
 
-    private data class WebVideoThumbnail(
+    private data class WebVideoMetadata(
+        val id: String,
         val startTimeMillis: Long,
         val title: String?,
         val durationSeconds: Long?,
-        val url: String,
+        val thumbnailUrl: String?,
+        val isLive: Boolean,
+        val channelLogin: String?,
+        val channelName: String?,
     )
 
-    private fun List<WebVideoThumbnail>.resolveWebVideoThumbnail(
+    private fun List<WebVideoMetadata>.matchWebVideo(
         startTime: String?,
         title: String?,
         durationSeconds: String?,
-    ): String? {
+    ): WebVideoMetadata? {
         if (isEmpty()) return null
         val startTimeMillis = startTime?.let(KickApiHelper::parseIso8601DateUTC) ?: return null
         val exactMatches = filter { it.startTimeMillis == startTimeMillis }
-        if (exactMatches.isNotEmpty()) return exactMatches.singleOrNull()?.url
+        if (exactMatches.isNotEmpty()) return exactMatches.singleOrNull()
         val expectedTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val duration = durationSeconds?.toLongOrNull() ?: return null
         return singleOrNull {
             kotlin.math.abs(it.startTimeMillis - startTimeMillis) <= 120_000L &&
                 expectedTitle.equals(it.title, ignoreCase = true) &&
                 it.durationSeconds != null && kotlin.math.abs(it.durationSeconds - duration) <= 5L
-        }?.url
+        }
     }
 
-    private suspend fun getWebChannelVideoThumbnails(numericChannelId: String): List<WebVideoThumbnail> {
+    private suspend fun getWebChannelVideos(numericChannelId: String): List<WebVideoMetadata> {
         val now = System.currentTimeMillis()
-        webVideoThumbnailsCache[numericChannelId]?.let { (cachedAt, cached) ->
+        webChannelVideosCache[numericChannelId]?.let { (cachedAt, cached) ->
             if (now - cachedAt <= livestreamCacheTtlMs) {
                 return cached
             }
@@ -3475,22 +3500,25 @@ class KickRepository @Inject constructor(
         val data = root.arrayOrNull("data") ?: return emptyList()
         val entries = data.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
-            if (obj.isLiveFlag()) return@mapNotNull null
             val thumb = extractImageUrl(obj.objOrNull("thumbnail"))
                 ?.takeUnless(KickApiHelper::isStaticKickChannelThumbnailUrl)
-                ?: return@mapNotNull null
             val startTimeMillis = normalizeDate(obj.primitiveOrNull("start_time") ?: obj.primitiveOrNull("created_at"))
                 ?.let(KickApiHelper::parseIso8601DateUTC) ?: return@mapNotNull null
-            WebVideoThumbnail(
+            val channel = obj.objOrNull("channel")
+            WebVideoMetadata(
+                id = obj.primitiveOrNull("id") ?: return@mapNotNull null,
                 startTimeMillis = startTimeMillis,
                 title = (obj.primitiveOrNull("title") ?: obj.primitiveOrNull("session_title"))?.trim(),
                 durationSeconds = obj.firstLongOrNull("duration_seconds", "length_seconds", "duration")
                     ?.takeIf { it >= 0L },
-                url = thumb,
+                thumbnailUrl = thumb,
+                isLive = obj.isLiveFlag(),
+                channelLogin = channel?.primitiveOrNull("slug"),
+                channelName = channel?.primitiveOrNull("username"),
             )
         }
         return entries.also {
-            webVideoThumbnailsCache[numericChannelId] = System.currentTimeMillis() to it
+            webChannelVideosCache[numericChannelId] = System.currentTimeMillis() to it
         }
     }
 
@@ -3802,25 +3830,62 @@ class KickRepository @Inject constructor(
         }
     }
 
+    private data class ParsedKickVideo(val video: Video, val hasBroadcastId: Boolean)
+
+    private fun JsonObject.kickVodBroadcastId(): String? =
+        objOrNull("livestream")?.primitiveOrNull("id")
+            ?: primitiveOrNull("livestream_id")
+            ?: primitiveOrNull("live_stream_id")
+
+    private fun preferVodFallback(current: Video?, candidateId: String?): Boolean =
+        current == null || (current.id.toNumericIdOrNull() == null && candidateId.toNumericIdOrNull() != null)
+
+    private fun playableLinkedVideo(video: Video, requestedId: String, fallback: Video? = null): Video? {
+        val url = video.url?.takeIf { it.isNotBlank() } ?: fallback?.url ?: return null
+        val recordId = video.videoRecordId ?: fallback?.videoRecordId
+            ?: fallback?.id.toNumericIdOrNull()?.takeUnless { it == video.id }
+        val uuid = video.uuid ?: fallback?.uuid ?: requestedId.takeIf(KickSubOnlyVodUtils::isUuidShaped)
+        if (fallback == null && recordId == video.videoRecordId && uuid == video.uuid) return video
+        return Video(
+            id = video.id,
+            source = video.source,
+            url = url,
+            channelId = video.channelId ?: fallback?.channelId,
+            channelLogin = video.channelLogin ?: fallback?.channelLogin,
+            channelName = video.channelName ?: fallback?.channelName,
+            title = video.title ?: fallback?.title,
+            uploadDate = video.uploadDate ?: fallback?.uploadDate,
+            thumbnailUrl = video.thumbnailUrl ?: fallback?.thumbnailUrl,
+            viewCount = video.viewCount ?: fallback?.viewCount,
+            type = video.type,
+            duration = video.duration ?: fallback?.duration,
+            gameId = video.gameId ?: fallback?.gameId,
+            gameSlug = video.gameSlug ?: fallback?.gameSlug,
+            gameName = video.gameName ?: fallback?.gameName,
+            profileImageUrl = video.profileImageUrl ?: fallback?.profileImageUrl,
+            animatedPreviewURL = video.animatedPreviewURL ?: fallback?.animatedPreviewURL,
+            uuid = uuid,
+            slug = video.slug ?: fallback?.slug,
+            vodId = video.vodId ?: fallback?.vodId,
+            isLive = video.isLive,
+            videoRecordId = recordId,
+            startedAt = video.startedAt ?: fallback?.startedAt,
+        )
+    }
+
     private fun parseVideos(
-        roots: List<JsonElement>,
+        arrays: List<JsonArray>,
         channelId: String?,
         channelLogin: String?,
         channelName: String?,
         channelLogo: String?,
-        limit: Int,
-        webThumbnails: List<WebVideoThumbnail> = emptyList(),
-    ): List<Video> {
-        val arrays = roots.asSequence().flatMap { root ->
-            extractVideoArrays(root).asSequence()
-        }
-        return arrays.flatMap { array -> array.asSequence() }
+        webThumbnails: List<WebVideoMetadata> = emptyList(),
+    ): List<ParsedKickVideo> {
+        return arrays.asSequence().flatMap { it.asSequence() }
             .mapNotNull { element ->
                 val item = element as? JsonObject ?: return@mapNotNull null
-                val id = item.objOrNull("livestream")?.primitiveOrNull("id")
-                    ?: item.primitiveOrNull("livestream_id")
-                    ?: item.primitiveOrNull("live_stream_id")
-                    ?: item.primitiveOrNull("id")
+                val broadcastId = item.kickVodBroadcastId()
+                val id = broadcastId ?: item.primitiveOrNull("id")
                     ?: item.primitiveOrNull("video_id")
                     ?: return@mapNotNull null
                 val uuid = item.objOrNull("video")?.primitiveOrNull("uuid")
@@ -3838,11 +3903,11 @@ class KickRepository @Inject constructor(
                 val duration = videoDurationSeconds(item)
                 val rawThumbnail = extractRawVideoThumbnail(item)
                 val thumbnail = if (item.needsVodThumbnail(rawThumbnail)) {
-                    webThumbnails.resolveWebVideoThumbnail(
+                    webThumbnails.matchWebVideo(
                         startTime = startTime ?: uploadDate,
                         title = title,
                         durationSeconds = duration,
-                    ) ?: KickApiHelper.deriveIvsVodThumbnailUrl(videoUrl) ?: rawThumbnail
+                    )?.thumbnailUrl ?: KickApiHelper.deriveIvsVodThumbnailUrl(videoUrl) ?: rawThumbnail
                 } else {
                     rawThumbnail
                 }
@@ -3894,7 +3959,7 @@ class KickRepository @Inject constructor(
                     ?: channelLogo
                 val ingestVodId = item.objOrNull("livestream")?.primitiveOrNull("vod_id")
                     ?: item.primitiveOrNull("vod_id")
-                Video(
+                val video = Video(
                     id = id,
                     source = AppConstants.KICK,
                     url = videoUrl,
@@ -3908,6 +3973,7 @@ class KickRepository @Inject constructor(
                     type = "ARCHIVE",
                     isLive = item.isLiveFlag(),
                     videoRecordId = item.objOrNull("video")?.primitiveOrNull("id")
+                        ?: item.primitiveOrNull("video_id")?.takeUnless { it == id }
                         ?: item.primitiveOrNull("id")?.takeUnless { it == id },
                     duration = duration,
                     gameId = category?.first,
@@ -3917,11 +3983,12 @@ class KickRepository @Inject constructor(
                     uuid = uuid,
                     slug = slug,
                     vodId = ingestVodId,
+                    startedAt = startTime,
                 )
+                ParsedKickVideo(video, broadcastId != null)
             }
-            .distinctBy { it.id }
-            .sortedByDescending { it.uploadDate }
-            .take(limit)
+            .distinctBy { it.video.id }
+            .sortedByDescending { it.video.uploadDate }
             .toList()
     }
 
@@ -4594,6 +4661,14 @@ class KickRepository @Inject constructor(
             }.getOrNull()
             else -> null
         }
+        val currentVideo = try {
+            resolveWebVideo(id, channelLoginFallback, resolvedChannelId)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: IOException) {
+            null
+        }
+        if (currentVideo != null) return@withContext currentVideo
         val candidates = buildList {
             resolvedChannelId?.let { add("https://web.kick.com/api/v1/channels/${urlEncode(it)}/videos/$encoded") }
             add("https://web.kick.com/api/v1/videos/$encoded")
@@ -4603,24 +4678,36 @@ class KickRepository @Inject constructor(
             add("https://kick.com/api/v1/videos/$encoded")
             add("https://kick.com/api/v2/videos/$encoded")
         }
+        var fallbackVideo: Video? = null
+        var broadcastVideo: Video? = null
         for (url in candidates) {
             val root = runCatching { json.parseToJsonElement(getRaw(url, isKickWeb = true)) }.getOrNull() ?: continue
-            parseVideos(
-                roots = listOf(root),
+            val parsed = parseVideos(
+                arrays = extractVideoArrays(root),
                 channelId = resolvedChannelId,
                 channelLogin = channelLoginFallback,
                 channelName = null,
                 channelLogo = null,
-                limit = 1,
-            ).firstOrNull()?.takeIf { !it.url.isNullOrBlank() }?.let { return@withContext it }
+            )
+            val knownUuid = id.takeIf(KickSubOnlyVodUtils::isUuidShaped) ?: fallbackVideo?.uuid ?: broadcastVideo?.uuid
+            val compatible = parsed.filter { it.video.uuid == null || knownUuid == null || it.video.uuid.equals(knownUuid, true) }
+            val broadcasts = compatible.filter { it.hasBroadcastId }
+            val describedBroadcast = broadcasts.firstOrNull { knownUuid != null && knownUuid.equals(it.video.uuid, true) }
+                ?: broadcasts.singleOrNull()
+            describedBroadcast?.let { broadcastVideo = it.video }
+            compatible.firstOrNull {
+                !it.hasBroadcastId && !it.video.url.isNullOrBlank() && preferVodFallback(fallbackVideo, it.video.id)
+            }?.let { fallbackVideo = playableLinkedVideo(it.video, id, fallbackVideo) }
+            broadcastVideo?.let { playableLinkedVideo(it, id, fallbackVideo) }?.let { return@withContext it }
             val obj = (root as? JsonObject)?.objOrNull("data") ?: root as? JsonObject ?: continue
+            val broadcastId = obj.kickVodBroadcastId()
+            val resolvedId = broadcastId ?: obj.primitiveOrNull("id") ?: obj.primitiveOrNull("video_id") ?: id
+            val uuid = obj.objOrNull("video")?.primitiveOrNull("uuid") ?: obj.primitiveOrNull("uuid")
+            if (uuid != null && knownUuid != null && !uuid.equals(knownUuid, true)) continue
+            if (broadcastId == null && !preferVodFallback(fallbackVideo, resolvedId)) continue
             val resolvedUrl = extractKickVideoUrl(obj)
-            if (resolvedUrl.isNullOrBlank()) continue
+            if (broadcastId == null && resolvedUrl.isNullOrBlank()) continue
             val livestream = obj.objOrNull("livestream")
-            val resolvedId = livestream?.primitiveOrNull("id")
-                ?: obj.primitiveOrNull("livestream_id")
-                ?: obj.primitiveOrNull("live_stream_id")
-                ?: obj.primitiveOrNull("id") ?: obj.primitiveOrNull("video_id") ?: id
             val channel = obj.objOrNull("channel") ?: livestream?.objOrNull("channel")
             val user = channel?.objOrNull("user") ?: obj.objOrNull("user")
             val channelLoginResolved = channel?.primitiveOrNull("slug")
@@ -4640,38 +4727,120 @@ class KickRepository @Inject constructor(
                 ?: livestream?.objOrNull("category")
                 ?: obj.arrayOrNull("categories")?.firstNotNullOfOrNull { it as? JsonObject }
                 ?: livestream?.arrayOrNull("categories")?.firstNotNullOfOrNull { it as? JsonObject }
-            return@withContext Video(
+            val resolvedVideo = Video(
                 id = resolvedId,
                 source = AppConstants.KICK,
                 url = resolvedUrl,
-                channelId = channel?.primitiveOrNull("id") ?: obj.primitiveOrNull("channel_id") ?: livestream?.primitiveOrNull("channel_id") ?: resolvedChannelId,
+                channelId = channel?.primitiveOrNull("id") ?: obj.primitiveOrNull("channel_id")
+                    ?: livestream?.primitiveOrNull("channel_id") ?: resolvedChannelId,
                 channelLogin = channelLoginResolved,
                 channelName = channelNameResolved,
                 title = obj.primitiveOrNull("session_title")
                     ?: obj.primitiveOrNull("title")
                     ?: livestream?.primitiveOrNull("session_title")
                     ?: livestream?.primitiveOrNull("title"),
-                uploadDate = normalizeDate(obj.primitiveOrNull("created_at") ?: obj.primitiveOrNull("start_time") ?: livestream?.primitiveOrNull("start_time") ?: livestream?.primitiveOrNull("created_at")),
+                uploadDate = normalizeDate(obj.primitiveOrNull("created_at") ?: obj.primitiveOrNull("start_time")
+                    ?: livestream?.primitiveOrNull("start_time") ?: livestream?.primitiveOrNull("created_at")),
                 thumbnailUrl = extractImageUrl(obj.objOrNull("thumbnail"))
                     ?: extractImageUrl(livestream?.objOrNull("thumbnail"))
                     ?: obj.primitiveOrNull("thumbnail_url")
                     ?: obj.primitiveOrNull("preview_thumbnail_url"),
-                viewCount = obj.intOrNull("views") ?: obj.intOrNull("view_count") ?: obj.intOrNull("viewer_count") ?: livestream?.intOrNull("viewer_count"),
+                viewCount = obj.intOrNull("views") ?: obj.intOrNull("view_count") ?: obj.intOrNull("viewer_count")
+                    ?: livestream?.intOrNull("viewer_count"),
                 type = "ARCHIVE",
                 isLive = obj.isLiveFlag() || livestream?.isLiveFlag() == true,
                 videoRecordId = obj.objOrNull("video")?.primitiveOrNull("id")
+                    ?: obj.primitiveOrNull("video_id")?.takeUnless { it == resolvedId }
                     ?: obj.primitiveOrNull("id")?.takeUnless { it == resolvedId },
                 duration = videoDurationSeconds(obj) ?: livestream?.let(::videoDurationSeconds),
                 gameId = category?.primitiveOrNull("id"),
                 gameSlug = category?.primitiveOrNull("slug"),
                 gameName = category?.primitiveOrNull("name"),
                 profileImageUrl = channelLogoResolved,
-                uuid = obj.objOrNull("video")?.primitiveOrNull("uuid") ?: obj.primitiveOrNull("uuid") ?: resolvedId.takeIf { KickSubOnlyVodUtils.isUuidShaped(it) },
+                uuid = uuid ?: resolvedId.takeIf { KickSubOnlyVodUtils.isUuidShaped(it) },
                 slug = obj.primitiveOrNull("slug") ?: livestream?.primitiveOrNull("slug"),
-                vodId = obj.primitiveOrNull("vod_id") ?: livestream?.primitiveOrNull("vod_id") ?: resolvedId.takeIf { KickSubOnlyVodUtils.isUuidShaped(it) },
+                vodId = obj.primitiveOrNull("vod_id") ?: livestream?.primitiveOrNull("vod_id")
+                    ?: resolvedId.takeIf { KickSubOnlyVodUtils.isUuidShaped(it) },
+                startedAt = normalizeDate(obj.primitiveOrNull("start_time") ?: livestream?.primitiveOrNull("start_time")),
             )
+            if (broadcastId != null) {
+                broadcastVideo = resolvedVideo
+            } else {
+                fallbackVideo = playableLinkedVideo(resolvedVideo, id, fallbackVideo)
+            }
+            broadcastVideo?.let { playableLinkedVideo(it, id, fallbackVideo) }?.let { return@withContext it }
         }
-        null
+        fallbackVideo
+    }
+
+    private data class VodPlayback(val url: String, val channelId: String?)
+
+    private suspend fun requestVodPlayback(id: String): VodPlayback? {
+        if (!KickSubOnlyVodUtils.isUuidShaped(id)) return null
+        val payload = """{"video_player":{"player":{}},"video_session":{},"user_session":{"non_personalised_ads":true}}"""
+        val raw = try {
+            executeKickWebSessionRequest(
+                "https://web.kick.com/api/v1/stream/${urlEncode(id)}/playback",
+                body = payload,
+                requireAuth = false,
+            )
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: IOException) {
+            return null
+        }
+        val root = json.parseToJsonElement(raw) as? JsonObject ?: return null
+        val url = root.objOrNull("playback_url")?.primitiveOrNull("vod")
+            ?.let(::normalizeKickVideoUrl) ?: return null
+        return VodPlayback(url, root.objOrNull("video_session")?.primitiveOrNull("creator_id"))
+    }
+
+    private suspend fun resolveWebVideo(id: String, channelLogin: String?, channelId: String?): Video? {
+        val legacyVideos = channelLogin?.let { getChannelVideos(it, channelId, limit = 50) }.orEmpty()
+        val listed = legacyVideos.firstOrNull {
+            id == it.id || id == it.uuid || id == it.vodId || id == it.videoRecordId || id == it.slug
+        }
+        val directPlayback = if (listed == null && channelId == null) requestVodPlayback(id) else null
+        val actualChannelId = listed?.channelId ?: channelId ?: directPlayback?.channelId ?: return null
+        val videos = getWebChannelVideos(actualChannelId)
+        val metadata = videos.firstOrNull { it.id == id } ?: listed?.let {
+            videos.matchWebVideo(it.startedAt ?: it.uploadDate, it.title, it.duration)
+        } ?: return null
+        val playback = directPlayback ?: requestVodPlayback(metadata.id) ?: return null
+        val canonical = listed ?: legacyVideos.singleOrNull {
+            (it.startedAt ?: it.uploadDate)?.let(KickApiHelper::parseIso8601DateUTC) == metadata.startTimeMillis
+        }
+        val startedAt = java.time.Instant.ofEpochMilli(metadata.startTimeMillis).toString()
+        val video = Video(
+            id = canonical?.id ?: metadata.id,
+            source = AppConstants.KICK,
+            url = playback.url,
+            channelId = actualChannelId,
+            channelLogin = metadata.channelLogin ?: channelLogin,
+            channelName = metadata.channelName,
+            title = metadata.title,
+            uploadDate = startedAt,
+            startedAt = startedAt,
+            thumbnailUrl = metadata.thumbnailUrl,
+            duration = metadata.durationSeconds?.toString(),
+            type = "ARCHIVE",
+            isLive = metadata.isLive,
+            uuid = canonical?.uuid ?: metadata.id,
+            videoRecordId = canonical?.videoRecordId,
+            vodId = metadata.id,
+        )
+        return playableLinkedVideo(video, id, canonical)
+    }
+
+    suspend fun resolveLiveVideo(video: Video): Stream? {
+        val login = video.channelLogin?.takeIf { it.isNotBlank() } ?: return null
+        val channel = getChannel(login, forceRefresh = true)
+        val live = channel.livestream ?: return null
+        val selectedStart = video.startedAt?.let(KickApiHelper::parseIso8601DateUTC)
+        val isSelectedBroadcast = video.id == live.id?.toString() ||
+            (video.id?.toLongOrNull() == null && selectedStart != null &&
+                selectedStart == live.createdAt?.let(KickApiHelper::parseIso8601DateUTC))
+        return if (isSelectedBroadcast) toStream(channel) else null
     }
 
     // Subscriber-only replays withhold playback_url on every web API, but the IVS
@@ -6030,7 +6199,9 @@ class KickRepository @Inject constructor(
     private fun playbackCacheKey(channelSlug: String): String =
         accountCacheKey() + "|" + channelSlug.trim().lowercase(Locale.ROOT)
 
-    fun getCachedPlaybackUrl(channelSlug: String): String? {
+    data class LivePlaybackSource(val url: String, val livestreamId: String?, val startedAt: String?)
+
+    private fun getCachedLivePlayback(channelSlug: String): LivePlaybackSource? {
         if (channelSlug.isBlank()) return null
         val key = playbackCacheKey(channelSlug)
         val cached = playbackUrlCache[key] ?: return null
@@ -6041,10 +6212,11 @@ class KickRepository @Inject constructor(
         return null
     }
 
-    fun cachePlaybackUrl(channelSlug: String, url: String) {
-        if (channelSlug.isBlank() || url.isBlank()) return
+    private fun cacheLivePlayback(channelSlug: String, url: String, livestream: KickChannelLivestream?): LivePlaybackSource {
         val key = playbackCacheKey(channelSlug)
-        playbackUrlCache[key] = System.currentTimeMillis() to url
+        val source = LivePlaybackSource(url, livestream?.id?.toString(), livestream?.createdAt)
+        playbackUrlCache[key] = System.currentTimeMillis() to source
+        return source
     }
 
     fun evictPlaybackUrl(channelSlug: String) {
@@ -6055,7 +6227,7 @@ class KickRepository @Inject constructor(
 
     fun prefetchPlaybackUrl(channelSlug: String) {
         val normalizedSlug = channelSlug.trim().lowercase(Locale.ROOT)
-        if (normalizedSlug.isBlank() || getCachedPlaybackUrl(normalizedSlug) != null) return
+        if (normalizedSlug.isBlank() || getCachedLivePlayback(normalizedSlug) != null) return
         badgeCacheScope.launch {
             runCatching {
                 getPlaybackUrl(normalizedSlug, forceRefresh = false)
@@ -6063,15 +6235,34 @@ class KickRepository @Inject constructor(
         }
     }
 
-    suspend fun getPlaybackUrl(channelSlug: String, forceRefresh: Boolean = false): String? = coroutineScope {
+    suspend fun getPlaybackUrl(channelSlug: String, forceRefresh: Boolean = false): String? =
+        resolveLivePlayback(channelSlug, forceRefresh)?.url
+
+    suspend fun resolveLivePlayback(
+        channelSlug: String,
+        forceRefresh: Boolean = false,
+        expectedLivestreamId: String? = null,
+        expectedStartedAt: String? = null,
+    ): LivePlaybackSource? = coroutineScope {
         val normalizedSlug = channelSlug.trim().lowercase(Locale.ROOT)
         if (normalizedSlug.isBlank()) return@coroutineScope null
 
+        val expectedStart = expectedStartedAt?.let(KickApiHelper::parseIso8601DateUTC)
+        val expectsBroadcast = !expectedLivestreamId.isNullOrBlank() || expectedStart != null
         if (!forceRefresh) {
-            getCachedPlaybackUrl(normalizedSlug)?.let { return@coroutineScope it }
+            val cached = getCachedLivePlayback(normalizedSlug)
+            if (cached != null) {
+                val matchesExpected = when {
+                    !expectsBroadcast -> true
+                    !expectedLivestreamId.isNullOrBlank() && cached.livestreamId != null -> expectedLivestreamId == cached.livestreamId
+                    else -> expectedStart != null && expectedStart == cached.startedAt?.let(KickApiHelper::parseIso8601DateUTC)
+                }
+                if (matchesExpected) return@coroutineScope cached
+            }
         }
 
         val isRewardsEligible = isDailyRewardsEnabled() && hasUsableKickWebsiteSession()
+        val refreshMetadata = forceRefresh || expectsBroadcast || isRewardsEligible
 
         val authenticatedUrlDeferred = if (isRewardsEligible) {
             async {
@@ -6080,7 +6271,7 @@ class KickRepository @Inject constructor(
         } else null
 
         val livestreamDeferred = async {
-            runCatching { getChannelLivestream(normalizedSlug, forceRefresh = forceRefresh) }
+            runCatching { getChannelLivestream(normalizedSlug, forceRefresh = refreshMetadata) }
         }
 
         val livestreamResult = livestreamDeferred.await()
@@ -6090,15 +6281,11 @@ class KickRepository @Inject constructor(
             if (authenticatedUrlDeferred != null) {
                 val authenticatedUrl = authenticatedUrlDeferred.await()
                 if (!authenticatedUrl.isNullOrBlank()) {
-                    cachePlaybackUrl(normalizedSlug, authenticatedUrl)
-                    return@coroutineScope authenticatedUrl
+                    return@coroutineScope cacheLivePlayback(normalizedSlug, authenticatedUrl, livestream)
                 }
             }
             val fallbackUrl = livestream.playbackUrl?.takeIf { it.isNotBlank() }
-            if (fallbackUrl != null) {
-                cachePlaybackUrl(normalizedSlug, fallbackUrl)
-            }
-            return@coroutineScope fallbackUrl
+            return@coroutineScope fallbackUrl?.let { cacheLivePlayback(normalizedSlug, it, livestream) }
         }
 
         authenticatedUrlDeferred?.cancel()
@@ -6114,15 +6301,14 @@ class KickRepository @Inject constructor(
         if (livestreamException is CancellationException) throw livestreamException
 
         // Livestream request itself failed — fall back to the channel endpoint.
-        val channelResult = runCatching { getChannel(normalizedSlug, forceRefresh = forceRefresh) }
+        val channelResult = runCatching { getChannel(normalizedSlug, forceRefresh = refreshMetadata) }
         val channelException = channelResult.exceptionOrNull()
         if (channelException is CancellationException) throw channelException
 
         val channel = channelResult.getOrNull()
-        val playableUrl = channel?.let { getPlayableUrl(it) }
+        val playableUrl = channel?.let(::getPlayableUrl)?.takeIf { it.isNotBlank() }
         if (playableUrl != null) {
-            cachePlaybackUrl(normalizedSlug, playableUrl)
-            return@coroutineScope playableUrl
+            return@coroutineScope cacheLivePlayback(normalizedSlug, playableUrl, channel.livestream)
         }
 
         // If both resolution attempts failed due to network / IO exceptions, propagate the
@@ -6180,16 +6366,14 @@ class KickRepository @Inject constructor(
 
         internal fun normalizeKickVideoUrl(url: String?): String? {
             val normalizedUrl = url?.trim().takeUnless { it.isNullOrBlank() } ?: return null
+            val path = normalizedUrl.substringBefore('?').substringBefore('#')
             return when {
-                normalizedUrl.endsWith(".m3u8", ignoreCase = true) -> normalizedUrl
+                path.endsWith(".m3u8", ignoreCase = true) -> normalizedUrl
                 normalizedUrl.contains("kick.com", ignoreCase = true) &&
                         (normalizedUrl.contains("hls", ignoreCase = true) ||
                                 normalizedUrl.contains("stream", ignoreCase = true)) -> {
-                    if (normalizedUrl.endsWith("/")) {
-                        "${normalizedUrl}playlist.m3u8"
-                    } else {
-                        "$normalizedUrl/playlist.m3u8"
-                    }
+                    normalizedUrl.toHttpUrlOrNull()?.newBuilder()?.addPathSegment("playlist.m3u8")?.build()?.toString()
+                        ?: normalizedUrl
                 }
                 else -> normalizedUrl
             }

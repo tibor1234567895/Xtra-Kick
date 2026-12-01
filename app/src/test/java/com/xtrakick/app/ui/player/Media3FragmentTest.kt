@@ -30,7 +30,12 @@ import com.xtrakick.app.repository.ShownNotificationsRepository
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
 import kotlinx.serialization.json.Json
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertFalse
@@ -87,6 +92,8 @@ class Media3FragmentTest {
     private val notifications = NotificationUsersRepository(
         appContext, database.notificationsDao(), kick, dagger.Lazy { error("Unused FCM") },
     )
+    private val positionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val positionWriter = PlaybackPositionWriter(positionScope)
     private val playbackModel = PlayerViewModel(
         publicApi, kick, follows,
         ShownNotificationsRepository(appContext, database.shownNotificationsDao(), kick, publicApi, notifications, follows),
@@ -97,6 +104,7 @@ class Media3FragmentTest {
         ),
         BookmarksRepository(database.bookmarks(), database.videos()),
         OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()),
+        positionWriter,
     )
     private val fragment = Media3Fragment().apply {
         val prefs = appContext.prefs()
@@ -114,6 +122,7 @@ class Media3FragmentTest {
 
     @After
     fun close() {
+        positionScope.cancel()
         database.close()
         executor.shutdownNow()
     }
@@ -132,6 +141,40 @@ class Media3FragmentTest {
         assertEquals(7_000L, fragment.getChatPosition())
         playbackModel.quality = "auto"
         assertEquals(fragment.getCurrentPosition(), fragment.getChatPosition())
+    }
+
+    @Test
+    fun aSavedLiveRecordingStartsRewoundAndKeepsTheReturnToLiveUrl() {
+        attachForModeChanges()
+        ReflectionHelpers.setField(fragment, "componentContext", android.content.ContextWrapper(appContext))
+        ReflectionHelpers.setField(fragment, "videoType", "stream")
+        fragment.arguments = Bundle().apply {
+            putString("type", "stream")
+            putString("streamId", "123")
+            putString("resolvedStreamUrl", "https://stream.kick.com/live/master.m3u8")
+        }
+        fragment.setInitialLiveRewind("https://stream.kick.com/recording/master.m3u8", 60_000L)
+        ReflectionHelpers.callInstanceMethod<Void>(fragment, "startPlayer")
+        assertTrue(playbackModel.isLiveRewound)
+        val resume = playback.commands.last { it.customAction == PlaybackService.START_VIDEO }.customExtras
+        assertEquals(60_000L, resume.getLong(PlaybackService.PLAYBACK_POSITION))
+        assertTrue(resume.getBoolean(PlaybackService.LIVE_RECORDING))
+        assertTrue(resume.getBoolean(PlaybackService.FORCE_VIDEO_SEEK))
+        assertFalse(fragment.requireArguments().containsKey("initialRewindUrl"))
+        val liveUrl = ReflectionHelpers.callInstanceMethod<String>(fragment, "prepareReturnToLive")
+        assertFalse(playbackModel.isLiveRewound)
+        assertEquals("https://stream.kick.com/live/master.m3u8", liveUrl)
+    }
+
+    @Test
+    fun playAtTheRecordedEdgeDoesNotRestartTheRecording() {
+        attachForModeChanges()
+        playbackModel.isLiveRewound = true
+        playback.state = androidx.media3.common.Player.STATE_ENDED
+        playback.playRequested = false
+        fragment.playPause()
+        assertTrue(playback.playRequested)
+        assertEquals(0, playback.defaultSeeks)
     }
 
     private fun attachForModeChanges(target: PlayerFragment = fragment) {
@@ -315,9 +358,68 @@ class Media3FragmentTest {
         assertTrue(playbackModel.restoreQuality)
     }
 
+    @Test
+    fun closingMedia3FragmentSendsStopPlaybackBeforeClearingTracks() {
+        attachForModeChanges()
+        Media3Fragment::class.java.superclass!!.getDeclaredField("componentContext").apply {
+            isAccessible = true
+            set(fragment, android.content.ContextWrapper(appContext))
+        }
+        ReflectionHelpers.setField(fragment, "videoType", "stream")
+        fragment.arguments = Bundle().apply {
+            putString("channelLogin", "alpha")
+            putString("streamId", "136551024")
+        }
+
+        fragment.close()
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+        assertFalse(playback.playRequested)
+        assertEquals(0, playback.stops)
+        assertTrue(playback.commands.any { it.customAction == PlaybackService.STOP_PLAYBACK })
+    }
+
+    @Test
+    fun liveRewindOnMedia3SendsStreamIdAndChannelLoginMetadata() {
+        attachForModeChanges()
+        ReflectionHelpers.setField(fragment, "videoType", "stream")
+        fragment.arguments = Bundle().apply {
+            putString("channelLogin", "alpha")
+            putString("streamId", "136551024")
+        }
+
+        fragment.startVideo("https://stream.kick.com/vod/master.m3u8", 120_000L, true)
+
+        val startVideo = playback.commands.last { it.customAction == PlaybackService.START_VIDEO }.customExtras
+        assertEquals("136551024", startVideo.getString(PlaybackService.VIDEO_ID_STRING))
+        assertEquals(136551024L, startVideo.getLong(PlaybackService.VIDEO_ID))
+
+        fragment.updateStreamMetadata("136551024", "2026-11-30T12:00:00Z")
+        val metadata = playback.commands.last { it.customAction == PlaybackService.UPDATE_STREAM_METADATA }.customExtras
+        assertEquals("alpha", metadata.getString(PlaybackService.CHANNEL_LOGIN))
+        assertEquals("136551024", metadata.getString(PlaybackService.LIVESTREAM_ID))
+        assertTrue(metadata.getLong(PlaybackService.STREAM_STARTED_AT_MS) > 0L)
+    }
+
+    @Test
+    fun playerViewModelSavePositionSurvivesViewModelClear() {
+        val store = androidx.lifecycle.ViewModelStore()
+        store.put("player", playbackModel)
+        playbackModel.saveVideoPosition("136551024", 420_000L, allowBeforeLoaded = true)
+        store.clear()
+
+        val saved = runBlocking(Dispatchers.IO) {
+            ReflectionHelpers.getField<Job?>(positionWriter, "tail")?.join()
+            database.videoPositions().getByIds(listOf("136551024")).singleOrNull()?.position
+        }
+        assertEquals(420_000L, saved)
+    }
+
     @Implements(MediaController::class, isInAndroidSdk = false)
     class RecordingController {
         var playRequested = true
+        var state = androidx.media3.common.Player.STATE_IDLE
+        var defaultSeeks = 0
         var stops = 0
         var tracks = androidx.media3.common.TrackSelectionParameters.DEFAULT
         val commands = mutableListOf<SessionCommand>()
@@ -332,7 +434,10 @@ class Media3FragmentTest {
         fun getCurrentMediaItem(): androidx.media3.common.MediaItem? = null
 
         @Implementation
-        fun getPlaybackState() = androidx.media3.common.Player.STATE_IDLE
+        fun getPlaybackState() = state
+
+        @Implementation
+        fun seekToDefaultPosition() { defaultSeeks++ }
 
         @Implementation
         fun getBufferedPosition() = 0L

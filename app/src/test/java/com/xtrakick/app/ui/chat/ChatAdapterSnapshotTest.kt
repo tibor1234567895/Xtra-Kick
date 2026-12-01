@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Color
 import android.os.Looper
 import android.view.View
+import android.widget.TextView
 import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -115,6 +116,40 @@ class ChatAdapterSnapshotTest {
         assertEquals(listOf("srv-0", "srv-1", "srv-2"), adapter.currentList.map { it.id })
     }
 
+    @Test fun twoPhaseReplyAndNonTailPendingUpgradesCommitSynchronouslyInPlace() {
+        val pendingReply = ChatMessage(id = "pending_reply:1", message = "parent", isReply = true, isPending = true)
+        val pendingMsg = ChatMessage(id = "pending:1", message = "my reply", isPending = true)
+        val pendingNullId = ChatMessage(id = "pending:2", message = "no server id", isPending = true)
+        val trailing = ChatMessage(id = "srv-tail", message = "other chatter")
+        val adapter = adapter(listOf(pendingReply, pendingMsg, pendingNullId, trailing))
+
+        val events = mutableListOf<String>()
+        adapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
+            override fun onItemRangeChanged(positionStart: Int, itemCount: Int) { events += "change:$positionStart:$itemCount" }
+            override fun onItemRangeChanged(positionStart: Int, itemCount: Int, payload: Any?) { events += "change:$positionStart:$itemCount" }
+            override fun onItemRangeInserted(positionStart: Int, itemCount: Int) { events += "insert:$positionStart:$itemCount" }
+            override fun onItemRangeRemoved(positionStart: Int, itemCount: Int) { events += "remove:$positionStart:$itemCount" }
+            override fun onChanged() { fail("Unexpected full reset") }
+        })
+
+        // Phase 1 (HTTP 200): reply preview keeps pending_reply ID with isPending=false; null-id msg keeps pending:2 ID.
+        val httpReply = pendingReply.copyContent(isPending = false)
+        val httpMsg = pendingMsg.copyContent(id = "srv-1", isPending = false)
+        val httpNullId = pendingNullId.copyContent(isPending = false)
+        adapter.submitList(listOf(httpReply, httpMsg, httpNullId, trailing))
+        assertEquals(listOf("change:0:1", "change:1:1", "change:2:1"), events)
+        assertEquals(listOf("pending_reply:1", "srv-1", "pending:2", "srv-tail"), adapter.currentList.map { it.id })
+
+        // Phase 2 (Pusher echo): reply preview switches to id=null; null-id msg switches to srv-2.
+        events.clear()
+        val echoReply = ChatMessage(id = null, message = "parent", isReply = true, isPending = false)
+        val echoMsg = ChatMessage(id = "srv-1", message = "my reply", isPending = false)
+        val echoNullId = ChatMessage(id = "srv-2", message = "no server id", isPending = false)
+        adapter.submitList(listOf(echoReply, echoMsg, echoNullId, trailing))
+        assertEquals(listOf("change:0:1", "change:1:1", "change:2:1"), events)
+        assertEquals(listOf(null, "srv-1", "srv-2", "srv-tail"), adapter.currentList.map { it.id })
+    }
+
     @Test fun rollbackFollowedByRapidAppendsConvergesWithoutStarvation() {
         val m0 = ChatMessage(id = "0", message = "m0")
         val pending = ChatMessage(id = "pending:1", message = "fail", isPending = true)
@@ -132,6 +167,25 @@ class ChatAdapterSnapshotTest {
         assertEquals(12, adapter.itemCount)
     }
 
+    @Test fun pendingMessagesRenderAtFullOpacityUnlessDimmingIsEnabled() {
+        val pending = ChatMessage(id = "pending:1", message = "my reply", isPending = true)
+
+        assertEquals(1f, boundMessageAlpha(adapter(listOf(pending)), pending))
+        assertEquals(0.55f, boundMessageAlpha(adapter(listOf(pending), dimPendingMessages = true), pending))
+    }
+
+    private fun boundMessageAlpha(adapter: ChatAdapter, pending: ChatMessage): Float {
+        val rv = RecyclerView(RuntimeEnvironment.getApplication()).apply {
+            layoutManager = LinearLayoutManager(context)
+            this.adapter = adapter
+        }
+        layout(rv)
+        awaitList(adapter, listOf(pending))
+        layout(rv)
+        val holder = rv.findViewHolderForAdapterPosition(0) ?: error("no row bound")
+        return holder.itemView.findViewById<TextView>(com.xtrakick.app.R.id.chatMessageText).alpha
+    }
+
     private fun layout(rv: RecyclerView) {
         rv.measure(View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY))
@@ -147,7 +201,7 @@ class ChatAdapterSnapshotTest {
         assertEquals(expected, adapter.currentList)
     }
 
-    private fun adapter(messages: List<ChatMessage>) = ChatAdapter(
+    private fun adapter(messages: List<ChatMessage>, dimPendingMessages: Boolean = false) = ChatAdapter(
         initialMessages = messages,
         localChatEmotes = emptyList(), thirdPartyEmotes = emptyList(), globalBadges = emptyList(),
         channelBadges = emptyList(), namePaints = emptyList(),
@@ -162,5 +216,6 @@ class ChatAdapterSnapshotTest {
         messageTextSize = 14f, emoteSize = 28, badgeSize = 18, emoteQuality = "1", animateGifs = false,
         animatedEmoteFps = 15, enableOverlayEmotes = false, channelId = null, loggedInUser = null,
         messageClickListener = null, replyClickListener = null, replyModeClickListener = null, imageClickListener = null,
+        dimPendingMessages = dimPendingMessages,
     )
 }

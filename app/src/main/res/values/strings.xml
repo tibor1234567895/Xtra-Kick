@@ -230,7 +230,6 @@
     <string name="chat_identity_channel_badges">Channel badges</string>
     <string name="chat_identity_badge_locked">Always shown</string>
     <string name="chat_identity_badge_active">Selected</string>
-    <string name="chat_identity_save">Save</string>
     <string name="chat_identity_saving">Saving…</string>
     <string name="chat_identity_saved">Chat identity updated</string>
     <string name="chat_identity_save_failed">Could not update chat identity</string>
@@ -728,6 +727,7 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="download_chat_emotes">Download emotes and badges</string>
     <string name="redownload_chat">Redownload chat</string>
     <string name="open_in_folder">Show in file explorer</string>
+    <string name="opening_stream">Opening stream…</string>
     <string name="no_file_explorer">No file explorer found</string>
     <string name="chat_downloading_progress">Chat: %d%%</string>
     <string name="change_chat_file">Change chat file</string>

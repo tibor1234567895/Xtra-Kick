@@ -108,6 +108,7 @@ import com.xtrakick.app.repository.LocalFollowChannelRepository
 import com.xtrakick.app.repository.ShownNotificationsRepository
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -232,6 +233,8 @@ class MainActivity : BaseStateActivity() {
             Log.d(TAG, message)
         }
     }
+
+    private var videoOpenJob: Job? = null
 
     //Lifecycle methods
 
@@ -962,6 +965,7 @@ class MainActivity : BaseStateActivity() {
                                 }
                             }
                             if (livestream != null) {
+                                livestream.id?.toString()?.takeIf { it.isNotBlank() }?.let { stream.id = it }
                                 stream.startedAt = livestream.createdAt?.takeIf { it.isNotBlank() } ?: stream.startedAt
                                 livestream.category?.let { category ->
                                     stream.gameId = category.id?.toString() ?: stream.gameId
@@ -1021,7 +1025,13 @@ class MainActivity : BaseStateActivity() {
 
 //Navigation listeners
 
-    fun startStream(stream: Stream, resolvedUrl: String? = null, forceStandardLiveEngine: Boolean = false) {
+    fun startStream(
+        stream: Stream,
+        resolvedUrl: String? = null,
+        forceStandardLiveEngine: Boolean = false,
+        rewindUrl: String? = null,
+        rewindPositionMs: Long? = null,
+    ) {
         lifecycleScope.launch {
             runCatching {
                 val startedAtMs = stream.startedAt?.takeUnless { it.isBlank() }
@@ -1036,10 +1046,16 @@ class MainActivity : BaseStateActivity() {
         closeMultiPovInternal()
         val effectiveResolvedUrl = when {
             !resolvedUrl.isNullOrBlank() -> resolvedUrl
-            stream.source == AppConstants.KICK -> stream.channelLogin?.let { kickRepository.getCachedPlaybackUrl(it) }
-            else -> stream.playbackUrl
+            stream.source != AppConstants.KICK -> stream.playbackUrl
+            else -> null
         }
-        startPlayer(createStreamFragment(stream, effectiveResolvedUrl, forceStandardLiveEngine))
+        val fragment = if (rewindUrl != null) {
+            createModernPlayerFragment(stream, effectiveResolvedUrl, forceStandardLiveEngine)
+        } else {
+            createStreamFragment(stream, effectiveResolvedUrl, forceStandardLiveEngine)
+        }
+        if (rewindUrl != null && rewindPositionMs != null) fragment.setInitialLiveRewind(rewindUrl, rewindPositionMs)
+        startPlayer(fragment)
     }
 
     fun startMultiPov(
@@ -1122,6 +1138,52 @@ class MainActivity : BaseStateActivity() {
     fun isLaunchingSettings(): Boolean = launchingSettings
 
     fun startVideo(video: Video, offset: Long?, ignoreSavedPosition: Boolean = false) {
+        videoOpenJob?.cancel()
+        val liveRecording = video.isLive && video.source == AppConstants.KICK
+        if (!ignoreSavedPosition && liveRecording) {
+            videoOpenJob = lifecycleScope.launch {
+                // Resolving the live broadcast can take a moment on slow connections;
+                // only surface a hint when it genuinely does.
+                val slowResolveHint = launch {
+                    kotlinx.coroutines.delay(1500L)
+                    Toast.makeText(this@MainActivity, R.string.opening_stream, Toast.LENGTH_SHORT).show()
+                }
+                try {
+                    val live = try {
+                        kickRepository.resolveLiveVideo(video)
+                    } catch (error: kotlinx.coroutines.CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (isFinishing || isDestroyed) return@launch
+                    if (live != null) {
+                        val recording = if (offset != null) {
+                            try {
+                                kickRepository.getLiveVodInfo(video.channelLogin.orEmpty(), live.id, live.startedAt)
+                            } catch (error: kotlinx.coroutines.CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                null
+                            }
+                        } else null
+                        if (offset != null && recording == null) {
+                            Toast.makeText(this@MainActivity, R.string.rewind_unavailable, Toast.LENGTH_SHORT).show()
+                        }
+                        startStream(live, rewindUrl = recording?.url, rewindPositionMs = offset)
+                    } else {
+                        startReplayVideo(video, offset, ignoreSavedPosition)
+                    }
+                } finally {
+                    slowResolveHint.cancel()
+                }
+            }
+            return
+        }
+        startReplayVideo(video, offset, ignoreSavedPosition)
+    }
+
+    private fun startReplayVideo(video: Video, offset: Long?, ignoreSavedPosition: Boolean) {
         closeMultiPovInternal()
         val fragment = Media3Fragment.newInstance(video, offset, ignoreSavedPosition)
         startPlayer(fragment)
@@ -1168,6 +1230,8 @@ class MainActivity : BaseStateActivity() {
 //Player methods
 
     private fun startPlayer(fragment: PlayerFragment) {
+        videoOpenJob?.cancel()
+        videoOpenJob = null
         if (isFinishing || isDestroyed) {
             logPlayerShell(
                 "startPlayer ignored finishing=$isFinishing destroyed=$isDestroyed " +
@@ -1215,6 +1279,8 @@ class MainActivity : BaseStateActivity() {
     }
 
     fun closePlayer() {
+        videoOpenJob?.cancel()
+        videoOpenJob = null
         val containerFragment = supportFragmentManager.findFragmentById(R.id.playerContainer)
         if (containerFragment != null) {
             (containerFragment as? PlayerFragment)?.close()

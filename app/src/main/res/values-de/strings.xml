@@ -224,7 +224,6 @@
     <string name="chat_identity_channel_badges">Kanal-Badges</string>
     <string name="chat_identity_badge_locked">Immer sichtbar</string>
     <string name="chat_identity_badge_active">Ausgewählt</string>
-    <string name="chat_identity_save">Speichern</string>
     <string name="chat_identity_saving">Speichern…</string>
     <string name="chat_identity_saved">Chat-Identität aktualisiert</string>
     <string name="chat_identity_save_failed">Chat-Identität konnte nicht aktualisiert werden</string>
@@ -720,6 +719,7 @@
     <string name="download_chat_emotes">Emotes und Abzeichen herunterladen</string>
     <string name="redownload_chat">Chat erneut herunterladen</string>
     <string name="open_in_folder">Im Dateimanager anzeigen</string>
+    <string name="opening_stream">Stream wird geöffnet…</string>
     <string name="no_file_explorer">Kein Dateimanager gefunden</string>
     <string name="chat_downloading_progress">Chat: %d%%</string>
     <string name="change_chat_file">Chat-Datei ändern</string>

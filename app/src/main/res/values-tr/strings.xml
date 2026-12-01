@@ -224,7 +224,6 @@
     <string name="chat_identity_channel_badges">Kanal rozetleri</string>
     <string name="chat_identity_badge_locked">Her zaman görünür</string>
     <string name="chat_identity_badge_active">Seçili</string>
-    <string name="chat_identity_save">Kaydet</string>
     <string name="chat_identity_saving">Kaydediliyor…</string>
     <string name="chat_identity_saved">Sohbet kimliği güncellendi</string>
     <string name="chat_identity_save_failed">Sohbet kimliği güncellenemedi</string>
@@ -722,6 +721,7 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="download_chat_emotes">İfadeleri ve rozetleri indir</string>
     <string name="redownload_chat">Sohbeti yeniden indir</string>
     <string name="open_in_folder">Dosya yöneticisinde göster</string>
+    <string name="opening_stream">Yayın açılıyor…</string>
     <string name="no_file_explorer">Dosya yöneticisi bulunamadı</string>
     <string name="chat_downloading_progress">Sohbet: %%%d</string>
     <string name="change_chat_file">Sohbet dosyasını değiştir</string>

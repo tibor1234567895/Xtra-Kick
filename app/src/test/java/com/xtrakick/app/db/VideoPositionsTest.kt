@@ -86,4 +86,18 @@ class VideoPositionsTest {
         val legacy = VideoPosition.index(listOf(VideoPosition("136551024", 579000, updatedAt = 0)))
         assertEquals(579000L, VideoPosition.findPosition(legacy, "140853209", uuid, "136551024"))
     }
+
+    @Test fun liveStreamPositionResumesAndMergesWhenVodAppears() {
+        val livestreamId = "136551024"
+        val videoRecordId = "140853209"
+        positions.save(VideoPosition(livestreamId, 1_800_000L, updatedAt = 10))
+
+        val index = VideoPosition.index(listOf(positions.getByIds(listOf(livestreamId)).single()))
+        assertEquals(1_800_000L, VideoPosition.findPosition(index, livestreamId, uuid, videoRecordId))
+        assertEquals(1_800_000L, positions.getByIds(listOf(livestreamId, uuid, videoRecordId)).firstOrNull()?.position)
+
+        positions.save(VideoPosition(livestreamId, 2_400_000L, uuid, updatedAt = 20), listOf(videoRecordId))
+        assertEquals(2_400_000L, positions.getByIds(listOf(uuid)).single().position)
+        assertEquals(2_400_000L, positions.getByIds(listOf(videoRecordId)).single().position)
+    }
 }

@@ -503,10 +503,12 @@ class LoginActivity : BaseStateActivity() {
                     ?: throw IllegalStateException("missing kick user")
                 val loginName = user.name ?: user.channelSlug ?: userId
 
+                val previousUserId = tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
                 AuthStateHelper.clearLegacyWebAuth(this@LoginActivity)
                 val websiteSessionCaptured = AuthStateHelper.captureKickWebsiteSession()
                 Log.i(TAG, "Kick website session after OAuth callback present=$websiteSessionCaptured")
                 tokenPrefs().edit {
+                    if (previousUserId != userId) remove(AppConstants.KICK_CHAT_COLOR)
                     putString(AppConstants.KICK_ACCESS_TOKEN, accessToken)
                     putString(AppConstants.KICK_REFRESH_TOKEN, refreshToken)
                     putLong(AppConstants.KICK_ACCESS_TOKEN_EXPIRES_AT, expiresAt)
@@ -714,11 +716,16 @@ class LoginActivity : BaseStateActivity() {
                     return@launch
                 }
 
+                val previousUserId = tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
+                val previousLogin = tokenPrefs().getString(AppConstants.KICK_USER_LOGIN, null)
                 AuthStateHelper.clearLegacyWebAuth(this@LoginActivity)
                 // The mobile bearer is cookie-independent; drop any previous account's
                 // website session so web requests can't mix accounts.
                 AuthStateHelper.clearWebViewSession()
                 tokenPrefs().edit {
+                    if (previousUserId != userId || (userId.isNullOrBlank() && !previousLogin.equals(loginName, ignoreCase = true))) {
+                        remove(AppConstants.KICK_CHAT_COLOR)
+                    }
                     putString(AppConstants.KICK_ACCESS_TOKEN, mobileToken)
                     remove(AppConstants.KICK_REFRESH_TOKEN)
                     putLong(AppConstants.KICK_ACCESS_TOKEN_EXPIRES_AT, 0L)

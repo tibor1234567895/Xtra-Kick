@@ -24,10 +24,17 @@ import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.repository.KickRewardsRepository
 import com.xtrakick.app.repository.LocalFollowChannelRepository
 import com.xtrakick.app.repository.NotificationUsersRepository
+import com.xtrakick.app.repository.PlayerRepository
 import com.xtrakick.app.repository.ShownNotificationsRepository
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
@@ -236,7 +243,7 @@ class IvsPlayerFragmentTest {
         val start = System.currentTimeMillis() - 44 * 60_000L
 
         try {
-            service.updateStreamStartedAt(start)
+            service.updateStreamMetadata(livestreamId = null, startedAt = start)
             val metadata = requireNotNull(published.metadata)
             val state = requireNotNull(published.state)
             assertTrue(metadata.getLong(MediaMetadata.METADATA_KEY_DURATION) >= 44 * 60_000L)
@@ -246,7 +253,7 @@ class IvsPlayerFragmentTest {
             assertEquals(0L, state.actions and seekActions)
 
             context.prefs().edit().putBoolean(AppConstants.PLAYER_SHOW_STREAM_NOTIFICATION_SEEKBAR, false).commit()
-            service.updateStreamStartedAt(start - 1)
+            service.updateStreamMetadata(livestreamId = null, startedAt = start - 1)
             assertEquals(-1L, requireNotNull(published.metadata).getLong(MediaMetadata.METADATA_KEY_DURATION))
         } finally {
             session.release()
@@ -480,6 +487,10 @@ class IvsPlayerFragmentTest {
         service.shownNotificationsRepository = ShownNotificationsRepository(
             context, database.shownNotificationsDao(), kick, publicApi, notifications, follows,
         )
+        service.playerRepository = PlayerRepository(
+            context, null, null, executor, client, json, kick, database.recentEmotes(), database.videoPositions(),
+        )
+        service.positionWriter = PlaybackPositionWriter(CoroutineScope(SupervisorJob() + Dispatchers.IO))
         return service to database
     }
 
@@ -739,5 +750,237 @@ class IvsPlayerFragmentTest {
 
         assertTrue(isReducedField.getBoolean(restoredFragment))
         assertEquals(0.45f, preMuteField.get(restoredFragment))
+    }
+
+    private fun createLiveTestIvsService(): Triple<IvsPlayerService, AppDatabase, CoroutineScope> {
+        val (service, db) = createTestIvsPlayerService()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        service.positionWriter = PlaybackPositionWriter(scope)
+        return Triple(service, db, scope)
+    }
+
+    @Test
+    fun livePlayStreamRolloverPauseAndStopSavesPositionsViaRealHandlers() {
+        val (service, db, scope) = createLiveTestIvsService()
+        try {
+            var state = Player.State.IDLE
+            val latencyMs = 3_000L
+            val mockPlayer = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "getState" -> state
+                    "getLiveLatency" -> latencyMs
+                    "getPosition" -> 0L
+                    "getPlaybackRate" -> 1f
+                    else -> null
+                }
+            } as Player
+            ReflectionHelpers.setField(service, "player", mockPlayer)
+            val now = System.currentTimeMillis()
+            val streamAStart = now - 600_000L
+            service.playStream(
+                url = "https://stream.kick.com/a.m3u8",
+                title = "Stream A",
+                channelName = "Alpha",
+                channelLogo = null,
+                streamStartedAtMs = null,
+                channelId = "1",
+                livestreamId = null,
+                channelLogin = "alpha",
+            )
+            state = Player.State.PLAYING
+            service.handleLivePositionStateChange(Player.State.PLAYING)
+
+            // Cross-channel update from Stream B must be rejected and must NOT contaminate Stream B
+            service.updateStreamMetadata("222", now - 30_000L, expectedChannelLogin = "beta")
+            val rejectedB = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("222"))
+            }
+            assertTrue("Wrong-channel update must not write Stream A under Stream B's ID", rejectedB.isEmpty())
+
+            // Metadata arriving after the pause recovers the last watched frame.
+            service.pause(clearPlaybackRequest = true)
+            state = Player.State.READY
+            service.handleLivePositionStateChange(Player.State.READY)
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMinutes(5))
+            service.updateStreamMetadata("111", streamAStart, expectedChannelLogin = "alpha")
+            val savedA = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("111")).singleOrNull()?.position
+            }
+            assertTrue("Expected ~597s for Stream A, got $savedA", savedA != null && savedA in 590_000L..605_000L)
+
+            // Polling sees the new broadcast while IVS still plays the old source.
+            service.play()
+            state = Player.State.PLAYING
+            service.handleLivePositionStateChange(Player.State.PLAYING)
+            val streamRolloverStart = System.currentTimeMillis() - 15_000L
+            service.updateStreamMetadata("333", streamRolloverStart, expectedChannelLogin = "alpha")
+            assertTrue(runBlocking(Dispatchers.IO) { db.videoPositions().getByIds(listOf("333")).isEmpty() })
+            service.playStream(
+                url = "https://stream.kick.com/restarted.m3u8",
+                title = "Restarted",
+                channelName = "Alpha",
+                channelLogo = null,
+                streamStartedAtMs = streamRolloverStart,
+                livestreamId = "333",
+                channelLogin = "alpha",
+            )
+            service.saveLivePosition(force = true)
+            assertTrue(runBlocking(Dispatchers.IO) { db.videoPositions().getByIds(listOf("333")).isEmpty() })
+            service.handleLivePositionStateChange(Player.State.PLAYING)
+            service.saveLivePosition(force = true)
+            val (flushedA, savedRollover) = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("111")).singleOrNull()?.position to
+                    db.videoPositions().getByIds(listOf("333")).singleOrNull()?.position
+            }
+            assertTrue("Expected the old broadcast to retain progress, got $flushedA", flushedA != null && flushedA >= 590_000L)
+            assertTrue("Expected ~12s for rolled-over 333 (not 597s), got $savedRollover", savedRollover != null && savedRollover in 5_000L..25_000L)
+
+            // Switching directly to Stream B saves 333 and resets tracking so unplayed Stream B writes nothing
+            val streamBStart = System.currentTimeMillis() - 60_000L
+            state = Player.State.IDLE
+            service.playStream(
+                url = "https://stream.kick.com/b.m3u8",
+                title = "Stream B",
+                channelName = "Beta",
+                channelLogo = null,
+                streamStartedAtMs = streamBStart,
+                channelId = "2",
+                livestreamId = "222",
+                channelLogin = "beta",
+            )
+            val unplayedB = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("222"))
+            }
+            assertTrue("Unplayed Stream B should not have a saved position yet", unplayedB.isEmpty())
+
+            // Stream B plays, pauses (freezes position), wall clock advances, then stops
+            state = Player.State.PLAYING
+            service.handleLivePositionStateChange(Player.State.PLAYING)
+            service.pause(clearPlaybackRequest = true)
+            val pausedB = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("222")).singleOrNull()?.position
+            }
+            assertTrue("Expected ~57s for Stream B, got $pausedB", pausedB != null && pausedB in 50_000L..65_000L)
+
+            state = Player.State.READY
+            service.handleLivePositionStateChange(Player.State.READY)
+            ReflectionHelpers.setField(service, "startedAtMs", streamBStart - 300_000L)
+            service.stopPlayback()
+            val afterStopB = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("222")).single().position
+            }
+            assertEquals(pausedB, afterStopB)
+
+            // Disabling the preference prevents further live position saves
+            service.prefs().edit().putBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, false).commit()
+            service.playStream(
+                url = "https://stream.kick.com/c.m3u8",
+                title = "Stream C",
+                channelName = "Gamma",
+                channelLogo = null,
+                streamStartedAtMs = System.currentTimeMillis() - 120_000L,
+                channelId = "3",
+                livestreamId = "999999",
+                channelLogin = "gamma",
+            )
+            state = Player.State.PLAYING
+            service.handleLivePositionStateChange(Player.State.PLAYING)
+            service.stopPlayback()
+            val disabledEntries = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("999999"))
+            }
+            assertTrue(disabledEntries.isEmpty())
+        } finally {
+            scope.cancel()
+            db.close()
+        }
+    }
+
+    @Test
+    fun ivsLiveRewindDoesNotOverwriteSavedPositionWithZeroBeforeSeekCompletes() {
+        val (service, db, scope) = createLiveTestIvsService()
+        try {
+            var state = Player.State.PLAYING
+            var positionMs = 0L
+            val mockPlayer = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "getState" -> state
+                    "getLiveLatency" -> 2_000L
+                    "getPosition" -> positionMs
+                    "getPlaybackRate" -> 1f
+                    else -> null
+                }
+            } as Player
+            ReflectionHelpers.setField(service, "player", mockPlayer)
+            val startedAtMs = System.currentTimeMillis() - 2_700_000L // 45m live
+            service.playStream(
+                url = "https://stream.kick.com/live.m3u8",
+                title = "Live",
+                channelName = "Alpha",
+                channelLogo = null,
+                streamStartedAtMs = startedAtMs,
+                channelId = "1",
+                livestreamId = "111",
+                channelLogin = "alpha",
+            )
+            service.handleLivePositionStateChange(Player.State.PLAYING)
+
+            // Rewind 5m to 40m (2_400_000L); IVS initially reports position == 0L until seek completes
+            service.playStream(
+                url = "https://stream.kick.com/vod.m3u8",
+                title = "Live",
+                channelName = "Alpha",
+                channelLogo = null,
+                streamStartedAtMs = startedAtMs,
+                channelId = "1",
+                livestreamId = "111",
+                channelLogin = "alpha",
+                isLiveRewound = true,
+                initialRewindPositionMs = 2_400_000L,
+            )
+            // Drive real state transitions while player.position is still 0L
+            positionMs = 0L
+            state = Player.State.PLAYING
+            service.handleLivePositionStateChange(Player.State.PLAYING)
+            service.saveLivePosition(force = false)
+            state = Player.State.BUFFERING
+            service.handleLivePositionStateChange(Player.State.BUFFERING)
+
+            val duringRewindSeek = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("111")).single().position
+            }
+            assertEquals(2_400_000L, duringRewindSeek)
+
+            // Real onSeekCompleted clears pending seek; advancing to 41m and stopping saves 41m
+            service.handleSeekCompleted(2_400_000L)
+            service.saveLivePosition(force = true)
+            val afterSeek = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("111")).single().position
+            }
+            assertEquals(2_400_000L, afterSeek)
+            positionMs = 2_460_000L
+            state = Player.State.PLAYING
+            service.handleLivePositionStateChange(Player.State.PLAYING)
+            service.updateStreamMetadata("222", System.currentTimeMillis() - 15_000L, expectedChannelLogin = "alpha")
+            service.stopPlayback()
+            val afterRewindStop = runBlocking(Dispatchers.IO) {
+                ReflectionHelpers.getField<Job?>(service.positionWriter, "tail")?.join()
+                db.videoPositions().getByIds(listOf("111")).single().position
+            }
+            assertEquals(2_460_000L, afterRewindStop)
+            assertTrue(runBlocking(Dispatchers.IO) { db.videoPositions().getByIds(listOf("222")).isEmpty() })
+        } finally {
+            scope.cancel()
+            db.close()
+        }
     }
 }

@@ -47,6 +47,7 @@ import com.xtrakick.app.ui.download.DownloadDialog
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.DiagnosticLogger
+import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.getAlertDialogBuilder
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
@@ -643,6 +644,11 @@ class Media3Fragment : PlayerFragment() {
                         "currentMediaItemPresent=${player?.currentMediaItem != null}"
                 )
                 startPlayer()
+            } else if (videoType == STREAM && viewModel.started) {
+                sendStreamMetadataUpdate(
+                    livestreamId = requireArguments().getString(KEY_STREAM_ID)?.takeIf { it.isNotBlank() },
+                    startedAtMs = requireArguments().getString(KEY_STARTED_AT)?.let { KickApiHelper.parseIso8601DateUTC(it) } ?: 0L,
+                )
             }
             player?.let { player ->
                 setPipActions(player.playbackState != Player.STATE_ENDED && player.playbackState != Player.STATE_IDLE && player.playWhenReady)
@@ -668,6 +674,29 @@ class Media3Fragment : PlayerFragment() {
             Bundle.EMPTY
         )
     }
+
+    override fun updateStreamMetadata(streamId: String?, startedAt: String?) {
+        val startedAtMs = startedAt?.let { KickApiHelper.parseIso8601DateUTC(it) } ?: 0L
+        sendStreamMetadataUpdate(livestreamId = streamId, startedAtMs = startedAtMs)
+    }
+
+    private fun sendStreamMetadataUpdate(livestreamId: String?, startedAtMs: Long) {
+        if (livestreamId.isNullOrBlank() && startedAtMs <= 0L) return
+        player?.sendCustomCommand(
+            SessionCommand(
+                PlaybackService.UPDATE_STREAM_METADATA,
+                bundleOf(
+                    PlaybackService.CHANNEL_LOGIN to requireArguments().getString(KEY_CHANNEL_LOGIN),
+                    PlaybackService.LIVESTREAM_ID to livestreamId,
+                    PlaybackService.STREAM_STARTED_AT_MS to startedAtMs,
+                )
+            ),
+            Bundle.EMPTY
+        )
+    }
+
+    override fun getLiveBehindOffsetMs(): Long =
+        player?.currentLiveOffset?.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: 0L
 
     override fun startStream(url: String?) {
         hideOfflineOverlay()
@@ -705,6 +734,7 @@ class Media3Fragment : PlayerFragment() {
                     PlaybackService.CHANNEL_ID to requireArguments().getString(KEY_CHANNEL_ID),
                     PlaybackService.CHANNEL_LOGIN to requireArguments().getString(KEY_CHANNEL_LOGIN),
                     PlaybackService.LIVESTREAM_ID to requireArguments().getString(KEY_STREAM_ID),
+                    PlaybackService.STREAM_STARTED_AT_MS to (requireArguments().getString(KEY_STARTED_AT)?.let { KickApiHelper.parseIso8601DateUTC(it) } ?: 0L),
                     PlaybackService.IS_KICK_STREAM to requireArguments().getString(KEY_STREAM_SOURCE)
                         .equals(AppConstants.KICK, ignoreCase = true),
                 )
@@ -779,16 +809,21 @@ class Media3Fragment : PlayerFragment() {
             } else {
                 showVideoSurface(player)
             }
+            val videoIdArg = requireArguments().getString(KEY_VIDEO_ID)?.takeIf { it.isNotBlank() }
+                ?: requireArguments().getString(KEY_STREAM_ID)?.takeIf { videoType == STREAM && it.isNotBlank() }
             player.sendCustomCommand(
                 SessionCommand(
                     PlaybackService.START_VIDEO, bundleOf(
                         PlaybackService.URI to url,
                         PlaybackService.PLAYBACK_POSITION to playbackPosition,
-                        PlaybackService.VIDEO_ID to requireArguments().getString(KEY_VIDEO_ID)?.toLongOrNull(),
-                        PlaybackService.VIDEO_ID_STRING to requireArguments().getString(KEY_VIDEO_ID),
+                        PlaybackService.VIDEO_ID to videoIdArg?.toLongOrNull(),
+                        PlaybackService.VIDEO_ID_STRING to videoIdArg,
                         PlaybackService.VIDEO_UUID to requireArguments().getString(KEY_VIDEO_UUID),
                         PlaybackService.VIDEO_RECORD_ID to requireArguments().getString(KEY_VIDEO_RECORD_ID),
                         PlaybackService.FORCE_VIDEO_SEEK to viewModel.pendingVideoSeek,
+                        PlaybackService.LIVE_RECORDING to viewModel.isLiveRewound,
+                        PlaybackService.CHANNEL_LOGIN to requireArguments().getString(KEY_CHANNEL_LOGIN),
+                        PlaybackService.STREAM_STARTED_AT to requireArguments().getString(KEY_STARTED_AT),
                         PlaybackService.TITLE to requireArguments().getString(KEY_TITLE),
                         PlaybackService.CHANNEL_NAME to requireArguments().getString(KEY_CHANNEL_NAME),
                         PlaybackService.CHANNEL_LOGO to requireArguments().getString(KEY_CHANNEL_LOGO),
@@ -905,6 +940,10 @@ class Media3Fragment : PlayerFragment() {
         }
         player?.let { player ->
             if (player.playbackState == Player.STATE_ENDED) {
+                if (viewModel.isLiveRewound) {
+                    player.play()
+                    return
+                }
                 clearFreezeFrame()
                 player.seekToDefaultPosition()
                 player.play()
@@ -972,12 +1011,11 @@ class Media3Fragment : PlayerFragment() {
         }
         updateLiveRewindUi(isRewound = true)
         val effectiveStart = startedAtStr ?: requireArguments().getString(KEY_STARTED_AT) ?: viewModel.stream.value?.startedAt
-        activeChatFragment()?.startLiveRewind(effectiveStart, targetPositionMs)
+        startChatLiveRewind(effectiveStart, targetPositionMs)
     }
 
     override fun returnLiveEdge() {
-        val liveUrl = viewModel.liveStreamUrl ?: requireArguments().getString(KEY_RESOLVED_STREAM_URL)
-        viewModel.isLiveRewound = false
+        val liveUrl = prepareReturnToLive()
         if (!liveUrl.isNullOrBlank()) {
             startStream(liveUrl)
         } else {
@@ -1375,9 +1413,14 @@ class Media3Fragment : PlayerFragment() {
 
     override fun startAudioOnly() {
         super.startAudioOnly()
+        if (viewModel.quality == CHAT_ONLY_QUALITY) {
+            savePosition()
+        }
         player?.let { player ->
             if (player.isConnected) {
-                savePosition()
+                if (viewModel.quality != CHAT_ONLY_QUALITY) {
+                    savePosition()
+                }
                 if (viewModel.quality != AUDIO_ONLY_QUALITY) {
                     viewModel.restoreQuality = true
                     viewModel.previousQuality = viewModel.quality
@@ -1449,7 +1492,9 @@ class Media3Fragment : PlayerFragment() {
     override fun close() {
         super.close()
         clearFreezeFrame()
-        savePosition()
+        if (videoType != STREAM || viewModel.quality == CHAT_ONLY_QUALITY || player?.isConnected != true) {
+            savePosition()
+        }
         DiagnosticLogger.logPause(
             callingContext = context,
             source = "Media3Fragment.close",
@@ -1460,9 +1505,7 @@ class Media3Fragment : PlayerFragment() {
         )
         player?.let { p ->
             p.pause()
-            p.stop()
             p.clearVideoSurface()
-            p.clearMediaItems()
             p.sendCustomCommand(SessionCommand(PlaybackService.STOP_PLAYBACK, Bundle.EMPTY), Bundle.EMPTY)
         }
         playerListener?.let { player?.removeListener(it) }
@@ -1480,9 +1523,14 @@ class Media3Fragment : PlayerFragment() {
             clearPipDismissState()
             return
         }
+        if (viewModel.quality == CHAT_ONLY_QUALITY) {
+            savePosition()
+        }
         player?.let { player ->
             if (player.isConnected) {
-                savePosition()
+                if (viewModel.quality != CHAT_ONLY_QUALITY) {
+                    savePosition()
+                }
                 if (shouldContinuePlaybackInBackground()) {
                     if (isGenuinePip() && !isScreenLockedOrOff() &&
                         prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_CLOSED, false)

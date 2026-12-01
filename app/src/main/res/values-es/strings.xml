@@ -224,7 +224,6 @@
     <string name="chat_identity_channel_badges">Insignias del canal</string>
     <string name="chat_identity_badge_locked">Siempre visible</string>
     <string name="chat_identity_badge_active">Seleccionada</string>
-    <string name="chat_identity_save">Guardar</string>
     <string name="chat_identity_saving">Guardando…</string>
     <string name="chat_identity_saved">Identidad del chat actualizada</string>
     <string name="chat_identity_save_failed">No se pudo actualizar la identidad del chat</string>
@@ -722,6 +721,7 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="download_chat_emotes">Descargar emotes e insignias</string>
     <string name="redownload_chat">Volver a descargar el chat</string>
     <string name="open_in_folder">Mostrar en el explorador de archivos</string>
+    <string name="opening_stream">Abriendo el directo…</string>
     <string name="no_file_explorer">No se encontró explorador de archivos</string>
     <string name="chat_downloading_progress">Chat: %d%%</string>
     <string name="change_chat_file">Cambiar archivo del chat</string>

@@ -34,6 +34,7 @@ import com.xtrakick.app.model.chat.ChatBadge
 import com.xtrakick.app.model.chat.ChatEmote
 import com.xtrakick.app.model.chat.GiftedSubInfo
 import com.xtrakick.app.model.chat.KicksDonation
+import com.xtrakick.app.model.kick.KickChatIdentityBadge
 import com.xtrakick.app.model.kick.KickChatIdentityState
 import com.xtrakick.app.model.kick.KickMessage
 import com.xtrakick.app.model.kick.KickOfficialReward
@@ -58,6 +59,7 @@ import com.xtrakick.app.util.chat.StvEmotePrefetcher
 import com.xtrakick.app.util.chat.StvEventApiUtils
 import com.xtrakick.app.util.chat.StvEventApiWebSocket
 import com.xtrakick.app.util.chat.WebSocketDisconnectUtils
+import com.xtrakick.app.util.chat.matchesTargetMessageId
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -67,6 +69,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -79,6 +82,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import org.json.JSONArray
@@ -181,7 +186,11 @@ class ChatViewModel @Inject constructor(
     private val shownNotificationsRepository: ShownNotificationsRepository,
     private val trustManager: X509TrustManager?,
     private val json: Json,
+    applicationScope: CoroutineScope,
 ) : ViewModel() {
+
+    internal val chatIdentitySaveScope = CoroutineScope(applicationScope.coroutineContext + Dispatchers.Main.immediate)
+    private val chatIdentitySaveMutex = Mutex()
 
     data class ChatRestriction(
         val reason: KickChatSendErrorMapper.Reason,
@@ -228,6 +237,7 @@ class ChatViewModel @Inject constructor(
     )
     private val allEmotes = LinkedHashSet<String>()
     private val bannerDismissalStore = ChatBannerDismissalStore(applicationContext)
+    @Volatile
     private var activeBannerChannelScope: String? = null
     private var channelPointStateJob: Job? = null
     private var usedRaidId: String? = null
@@ -267,27 +277,20 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    private fun matchesTargetMessageId(messageId: String?, targetId: String?): Boolean {
-        if (messageId.isNullOrBlank() || targetId.isNullOrBlank()) return false
-        if (messageId.equals(targetId, ignoreCase = true)) return true
-        if (messageId.length >= 8 && targetId.length >= 8) {
-            if (messageId.endsWith(":$targetId", ignoreCase = true) || targetId.endsWith(":$messageId", ignoreCase = true)) {
-                return true
-            }
-        }
-        return false
-    }
     private val kickBroadcasterUserIds = ConcurrentHashMap<String, Long>()
     private val optimisticChatTracker = OptimisticChatTracker()
     @Volatile
     private var kickEmoteTokenMap: Map<String, String> = emptyMap()
     private val selectedKickEmoteTokens = mutableMapOf<String, String>()
-    @Volatile
+    private val ownIdentityLock = Any()
     private var cachedOwnKickColor: String? = null
-    @Volatile
     private var cachedOwnKickBadges: List<Badge>? = null
-    @Volatile
     private var cachedOwnKickUserName: String? = null
+    private var cachedOwnIdentityChannelScope: String? = null
+    private var cachedOwnIdentityAccountKey: String? = null
+    private var ownIdentityRevision: Long = 0L
+    private var cachedOwnIdentityHasAuthoritativeSource: Boolean = false
+    private val cachedOwnKickColorByChannel = HashMap<String, String>()
     private var kickReplayFallbackEnabled = false
     private var kickReplayIsClip = false
     private var kickReplayIsPlaying: () -> Boolean = { false }
@@ -647,6 +650,7 @@ class ChatViewModel @Inject constructor(
         channelId: String?,
         channelLogin: String?,
     ): KickChatIdentityState = withContext(Dispatchers.IO) {
+        val expectedAccountKey = synchronized(ownIdentityLock) { currentOwnIdentityAccountKey() }
         val (resolvedChannelId, resolvedUserId) = resolveKickIdentityTargets(channelId, channelLogin)
         val chatScopeId = currentKickChatroomId
             ?: channelId?.trim()?.takeIf { it.isNotBlank() }
@@ -655,7 +659,13 @@ class ChatViewModel @Inject constructor(
             channelId = resolvedChannelId,
             userId = resolvedUserId,
             chatScopeId = chatScopeId,
-        )
+        ).also { state ->
+            cacheOwnIdentityFromState(
+                state = state,
+                channelScope = normalizeChannelScope(channelLogin, resolvedChannelId),
+                expectedAccountKey = expectedAccountKey,
+            )
+        }
     }
 
     suspend fun saveKickChatIdentity(
@@ -664,15 +674,37 @@ class ChatViewModel @Inject constructor(
         badgesV1: List<String>,
         badgesV2: List<String>,
         color: String,
-    ) = withContext(Dispatchers.IO) {
-        kickRepository.updateKickChatIdentity(
-            channelId = resolvedChannelId,
-            userId = resolvedUserId,
-            badgesV1 = badgesV1,
-            badgesV2 = badgesV2,
-            color = color,
-        )
-        color.trim().takeIf { it.isNotBlank() }?.let { cachedOwnKickColor = it }
+        selectedBadges: List<KickChatIdentityBadge>? = null,
+        channelLogin: String? = null,
+        expectedAccountKey: String? = currentOwnIdentityAccountKey(),
+    ): Unit = withContext(Dispatchers.IO) {
+        chatIdentitySaveMutex.withLock {
+            check(expectedAccountKey != null && currentOwnIdentityAccountKey() == expectedAccountKey) { "Chat account changed" }
+            kickRepository.updateKickChatIdentity(
+                channelId = resolvedChannelId,
+                userId = resolvedUserId,
+                badgesV1 = badgesV1,
+                badgesV2 = badgesV2,
+                color = color,
+            )
+            val targetScope = normalizeChannelScope(channelLogin, resolvedChannelId)
+            synchronized(ownIdentityLock) {
+                val activeAccount = currentOwnIdentityAccountKey()
+                if (activeAccount != expectedAccountKey) return@withContext
+                val effectiveScope = targetScope
+                    ?: cachedOwnIdentityChannelScope
+                    ?: normalizeChannelScope(activeBannerChannelScope)
+                syncOwnIdentityScopeLocked(cachedOwnIdentityChannelScope ?: effectiveScope)
+                if (isActiveChannelScopeLocked(effectiveScope)) {
+                    if (selectedBadges != null) {
+                        cachedOwnKickBadges = toOwnBadges(selectedBadges)
+                    }
+                    cachedOwnIdentityHasAuthoritativeSource = true
+                    ownIdentityRevision++
+                }
+                applyOwnColorLocked(expectedAccountKey, effectiveScope, color)
+            }
+        }
     }
 
     val userEmotesUpdated = MutableSharedFlow<Unit>()
@@ -1387,6 +1419,10 @@ class ChatViewModel @Inject constructor(
 
     fun loadRecentMessages(networkLibrary: String?, channelLogin: String, channelId: String?): Job {
         recentMessagesJob?.cancel()
+        val preloadScope = normalizeChannelScope(channelLogin, channelId)
+        val (expectedAccountKey, preloadStartRevision) = synchronized(ownIdentityLock) {
+            currentOwnIdentityAccountKey() to ownIdentityRevision
+        }
         return viewModelScope.launch {
             val debugKickRealtimeChat = isKickRecentChatDebugEnabled()
             try {
@@ -1447,6 +1483,15 @@ class ChatViewModel @Inject constructor(
                         Log.d(
                             "KickRecentChat",
                             "sources=$kickMessageSources fetched=${fetchedMessages.size} display=${displayMessages.size} channelId=$channelId channelLogin=$channelLogin"
+                        )
+                    }
+                    displayMessages.lastOrNull { !it.isReply && isOwnChatIdentityMessage(it) }?.let { ownMsg ->
+                        cacheOwnIdentityFromMessage(
+                            message = ownMsg,
+                            channelScope = preloadScope,
+                            fromHistory = true,
+                            expectedAccountKey = expectedAccountKey,
+                            expectedRevision = preloadStartRevision,
                         )
                     }
                     displayMessages
@@ -2365,18 +2410,157 @@ class ChatViewModel @Inject constructor(
         return ownLogin.equals(msgLogin, ignoreCase = true)
     }
 
-    private fun cacheOwnIdentityFromMessage(message: ChatMessage) {
-        if (!isOwnIncomingMessage(message)) return
-        message.color?.trim()?.takeIf { it.isNotBlank() }?.let { cachedOwnKickColor = it }
-        message.badges?.let { cachedOwnKickBadges = it }
-        message.userName?.trim()?.takeIf { it.isNotBlank() }?.let { cachedOwnKickUserName = it }
+    private fun normalizeChannelScope(channelLogin: String?, channelId: String? = null): String? =
+        (channelLogin?.trim()?.takeIf { it.isNotBlank() } ?: channelId?.trim()?.takeIf { it.isNotBlank() })
+            ?.lowercase(Locale.ROOT)
+
+    internal fun currentOwnIdentityAccountKey(): String? =
+        getKickAccountId()?.trim()?.takeIf { it.isNotBlank() }
+            ?: getKickAccountLogin()?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+
+    private fun readPersistedOwnKickColor(accountKey: String?): String? {
+        if (accountKey.isNullOrBlank()) return null
+        val stored = applicationContext.tokenPrefs()
+            .getString(AppConstants.KICK_CHAT_COLOR, null)
+            ?: return null
+        val sep = stored.indexOf('|')
+        if (sep <= 0 || stored.substring(0, sep) != accountKey) return null
+        return stored.substring(sep + 1).trim().takeIf { it.isNotBlank() }
+    }
+
+    private fun persistOwnKickColorLocked(accountKey: String, color: String) {
+        val encoded = "$accountKey|$color"
+        val prefs = applicationContext.tokenPrefs()
+        if (prefs.getString(AppConstants.KICK_CHAT_COLOR, null) == encoded) return
+        prefs.edit {
+            putString(AppConstants.KICK_CHAT_COLOR, encoded)
+        }
+    }
+
+    private fun isActiveChannelScopeLocked(channelScope: String?): Boolean =
+        channelScope == null || cachedOwnIdentityChannelScope == null || channelScope == cachedOwnIdentityChannelScope
+
+    private fun syncOwnIdentityScopeLocked(channelScope: String?): String? {
+        val accountKey = currentOwnIdentityAccountKey()
+        if (accountKey == null || accountKey != cachedOwnIdentityAccountKey) {
+            cachedOwnKickColor = null
+            cachedOwnKickBadges = null
+            cachedOwnKickUserName = null
+            cachedOwnKickColorByChannel.clear()
+            cachedOwnIdentityHasAuthoritativeSource = false
+            ownIdentityRevision++
+            cachedOwnIdentityAccountKey = accountKey
+            cachedOwnIdentityChannelScope = channelScope
+            if (accountKey != null) {
+                cachedOwnKickColor = readPersistedOwnKickColor(accountKey)
+            }
+            return accountKey
+        }
+        if (channelScope != null && channelScope != cachedOwnIdentityChannelScope) {
+            cachedOwnIdentityChannelScope = channelScope
+            cachedOwnKickBadges = null
+            cachedOwnIdentityHasAuthoritativeSource = false
+            ownIdentityRevision++
+            cachedOwnKickColor = cachedOwnKickColorByChannel[channelScope] ?: readPersistedOwnKickColor(accountKey)
+        } else if (cachedOwnKickColor == null) {
+            cachedOwnKickColor = channelScope?.let { cachedOwnKickColorByChannel[it] } ?: readPersistedOwnKickColor(accountKey)
+        }
+        return accountKey
+    }
+
+    private fun applyOwnColorLocked(accountKey: String, channelScope: String?, rawColor: String?) {
+        val normalized = rawColor?.trim()?.takeIf { it.isNotBlank() } ?: return
+        if (channelScope != null) {
+            cachedOwnKickColorByChannel[channelScope] = normalized
+        }
+        if (isActiveChannelScopeLocked(channelScope)) {
+            cachedOwnKickColor = normalized
+        }
+        persistOwnKickColorLocked(accountKey, normalized)
+    }
+
+    private fun toOwnBadges(
+        badges: List<KickChatIdentityBadge>,
+        onlySelected: Boolean = false,
+    ): List<Badge>? =
+        badges.mapNotNull { badge ->
+            if (onlySelected && !badge.selected) return@mapNotNull null
+            val url = badge.imageUrl?.trim()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val key = badge.key.trim().lowercase(Locale.ROOT).takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            Badge(
+                setId = "kick:$key",
+                version = "1",
+                title = badge.label,
+                url1x = url,
+                url2x = url,
+                url3x = url,
+                url4x = url,
+            )
+        }.takeIf { it.isNotEmpty() }
+
+    private fun cacheOwnIdentityFromState(
+        state: KickChatIdentityState,
+        channelScope: String?,
+        expectedAccountKey: String? = null,
+        expectedRevision: Long? = null,
+    ) {
+        synchronized(ownIdentityLock) {
+            val activeAccount = currentOwnIdentityAccountKey()
+            if (activeAccount == null || (expectedAccountKey != null && activeAccount != expectedAccountKey)) return
+            if (expectedRevision != null && ownIdentityRevision != expectedRevision) return
+            syncOwnIdentityScopeLocked(cachedOwnIdentityChannelScope ?: channelScope)
+            val explicitColor = if (state.hasExplicitColor) state.color else null
+            if (isActiveChannelScopeLocked(channelScope)) {
+                cachedOwnKickBadges = toOwnBadges(state.badges, onlySelected = true)
+                cachedOwnIdentityHasAuthoritativeSource = true
+                ownIdentityRevision++
+            }
+            applyOwnColorLocked(activeAccount, channelScope, explicitColor)
+        }
+    }
+
+    private fun isOwnChatIdentityMessage(message: ChatMessage): Boolean =
+        isOwnIncomingMessage(message) &&
+            message.systemMsg == null &&
+            message.msgId == null &&
+            message.kicksDonation == null &&
+            message.giftedSubInfo == null &&
+            message.reward == null
+
+    private fun cacheOwnIdentityFromMessage(
+        message: ChatMessage,
+        channelScope: String? = null,
+        fromHistory: Boolean = false,
+        expectedAccountKey: String? = null,
+        expectedRevision: Long? = null,
+    ) {
+        if (!isOwnChatIdentityMessage(message)) return
+        synchronized(ownIdentityLock) {
+            val activeAccount = currentOwnIdentityAccountKey()
+            if (activeAccount == null || (expectedAccountKey != null && activeAccount != expectedAccountKey)) return
+            val effectiveScope = channelScope
+                ?: cachedOwnIdentityChannelScope
+                ?: normalizeChannelScope(activeBannerChannelScope)
+            if (expectedRevision != null && ownIdentityRevision != expectedRevision) return
+            if (effectiveScope != null && cachedOwnIdentityChannelScope != null && effectiveScope != cachedOwnIdentityChannelScope) {
+                return
+            }
+            if (fromHistory && cachedOwnIdentityHasAuthoritativeSource) return
+            syncOwnIdentityScopeLocked(effectiveScope)
+            cachedOwnKickBadges = message.badges
+            message.userName?.trim()?.takeIf { it.isNotBlank() }?.let { cachedOwnKickUserName = it }
+            if (!fromHistory) {
+                cachedOwnIdentityHasAuthoritativeSource = true
+                ownIdentityRevision++
+            }
+            applyOwnColorLocked(activeAccount, effectiveScope, message.color)
+        }
     }
 
     private suspend fun reconcileOptimisticEcho(
-        match: OptimisticChatTracker.EchoMatch,
+        entry: OptimisticChatTracker.Entry,
         serverMessage: ChatMessage,
     ) {
-        val entry = match.entry
         val wasDeleted = synchronized(rawChatMessages) {
             rawChatMessages.any { (it.id == entry.localId || it.id == entry.serverMessageId) && it.isDeleted }
         }
@@ -2390,15 +2574,11 @@ class ChatViewModel @Inject constructor(
         fun matchesPendingReply(candidate: ChatMessage): Boolean =
             candidate.isReply && entry.replyPreviewLocalId != null && candidate.id == entry.replyPreviewLocalId
 
-        val inPlaceUpdates: List<ChatMessage>? = synchronized(rawChatMessages) {
+        val inPlaceUpdates: List<ChatMessage> = synchronized(rawChatMessages) {
             synchronized(chatMessages) {
+                val updated = mutableListOf<ChatMessage>()
                 val visibleIdx = chatMessages.indexOfLast(::matchesPending)
-                val noConfirmedAfter = visibleIdx != -1 &&
-                    (visibleIdx + 1 until chatMessages.size).all { chatMessages[it].isPending }
-                val upgradeInPlace = visibleIdx != -1 && (match.keepInPlace || noConfirmedAfter)
-
-                if (upgradeInPlace) {
-                    val updated = mutableListOf<ChatMessage>()
+                if (visibleIdx != -1) {
                     confirmedMessage.visualParitySlot = chatMessages[visibleIdx].visualParitySlot
                     chatMessages[visibleIdx] = confirmedMessage
                     updated += confirmedMessage
@@ -2410,51 +2590,33 @@ class ChatViewModel @Inject constructor(
                     }
                     if (visibleReplyIdx != -1) {
                         val existingReply = chatMessages[visibleReplyIdx]
-                        val confirmedReply = (replyPreview ?: existingReply.copyContent(isPending = false))
-                            .also { it.visualParitySlot = existingReply.visualParitySlot }
+                        val confirmedReply = (
+                            replyPreview ?: existingReply.copyContent(
+                                timestamp = confirmedMessage.timestamp,
+                                isPending = false,
+                            )
+                        ).also { it.visualParitySlot = existingReply.visualParitySlot }
                         chatMessages[visibleReplyIdx] = confirmedReply
                         updated += confirmedReply
                     }
-
-                    val rawIdx = rawChatMessages.indexOfLast(::matchesPending)
-                    if (rawIdx != -1) rawChatMessages[rawIdx] = confirmedMessage
-                    if (entry.replyPreviewLocalId != null) {
-                        val rawReplyIdx = rawChatMessages.indexOfLast(::matchesPendingReply)
-                        if (rawReplyIdx != -1) {
-                            rawChatMessages[rawReplyIdx] = replyPreview ?: rawChatMessages[rawReplyIdx].copyContent(isPending = false)
-                        }
-                    }
-                    updated
-                } else {
-                    rawChatMessages.removeAll { matchesPending(it) || matchesPendingReply(it) }
-                    chatMessages.removeAll { matchesPending(it) || matchesPendingReply(it) }
-                    val toAppend = buildList {
-                        if (replyPreview != null) add(replyPreview)
-                        add(confirmedMessage)
-                    }
-                    toAppend.forEach { msg ->
-                        rawChatMessages.add(msg)
-                        var removeCount = 0
-                        while (rawChatMessages.size > messageLimit) {
-                            val removed = rawChatMessages.removeFirst()
-                            if (!isMutedMessage(removed)) removeCount++
-                        }
-                        repeat(removeCount.coerceAtMost(chatMessages.size)) {
-                            chatMessages.removeFirst()
-                        }
-                        if (!isMutedMessage(msg)) {
-                            chatMessages.add(msg)
-                            ChatListParityUtils.assignSlotForAppendedMessage(chatMessages)
-                        }
-                    }
-                    null
                 }
+
+                val rawIdx = rawChatMessages.indexOfLast(::matchesPending)
+                if (rawIdx != -1) rawChatMessages[rawIdx] = confirmedMessage
+                if (entry.replyPreviewLocalId != null) {
+                    val rawReplyIdx = rawChatMessages.indexOfLast(::matchesPendingReply)
+                    if (rawReplyIdx != -1) {
+                        rawChatMessages[rawReplyIdx] = replyPreview ?: rawChatMessages[rawReplyIdx].copyContent(
+                            timestamp = confirmedMessage.timestamp,
+                            isPending = false,
+                        )
+                    }
+                }
+                updated
             }
         }
-        if (inPlaceUpdates != null) {
+        if (inPlaceUpdates.isNotEmpty()) {
             updateMessages.emit(inPlaceUpdates)
-        } else {
-            refreshMessages.emit(Unit)
         }
     }
 
@@ -2465,6 +2627,15 @@ class ChatViewModel @Inject constructor(
         if (accountLogin.isNullOrBlank() && accountId.isNullOrBlank()) return null
         val (displayText, inlineEmotes) = kickRepository.extractContentAndEmotes(content)
         if (displayText.isNullOrBlank()) return null
+        val (optimisticUserName, optimisticColor, optimisticBadges) = synchronized(ownIdentityLock) {
+            val activeScope = cachedOwnIdentityChannelScope ?: normalizeChannelScope(activeBannerChannelScope)
+            val accountKey = syncOwnIdentityScopeLocked(activeScope)
+            Triple(
+                cachedOwnKickUserName ?: accountLogin,
+                cachedOwnKickColor ?: readPersistedOwnKickColor(accountKey),
+                cachedOwnKickBadges,
+            )
+        }
 
         val uuid = UUID.randomUUID().toString()
         val localId = "pending:$uuid"
@@ -2485,11 +2656,11 @@ class ChatViewModel @Inject constructor(
             id = localId,
             userId = accountId,
             userLogin = accountLogin?.lowercase(Locale.ROOT),
-            userName = cachedOwnKickUserName ?: accountLogin,
+            userName = optimisticUserName,
             message = displayText,
-            color = cachedOwnKickColor,
+            color = optimisticColor,
             emotes = inlineEmotes,
-            badges = cachedOwnKickBadges,
+            badges = optimisticBadges,
             reply = optimisticReply,
             timestamp = System.currentTimeMillis(),
             fullMsg = content,
@@ -2500,7 +2671,7 @@ class ChatViewModel @Inject constructor(
         val pendingPreview = rawPreview?.copyContent(id = replyPreviewLocalId, isPending = true)
 
         optimisticChatTracker.retainVisibleEntries(synchronized(rawChatMessages) {
-            rawChatMessages.mapNotNull { it.id }.toSet()
+            rawChatMessages.mapNotNullTo(HashSet()) { it.id }
         })
         optimisticChatTracker.register(
             localId = localId,
@@ -2508,8 +2679,9 @@ class ChatViewModel @Inject constructor(
             rawDisplayContent = displayText,
             userId = accountId,
             userLogin = accountLogin,
-            delayedModeAtSend = delayMs > 0L,
             delayMs = delayMs,
+            replyToMessageId = replyId,
+            emoteIds = inlineEmotes.orEmpty().mapNotNull { it.id },
         )
 
         val emittedEvents = synchronized(rawChatMessages) {
@@ -2551,6 +2723,7 @@ class ChatViewModel @Inject constructor(
         sessionGeneration: Long,
     ) {
         if (sessionGeneration != chatSessionGeneration) return
+        val deletedByServerId = isMessageIdDeleted(entry.serverMessageId)
         val updated = synchronized(rawChatMessages) {
             synchronized(chatMessages) {
                 val updates = mutableListOf<ChatMessage>()
@@ -2559,6 +2732,7 @@ class ChatViewModel @Inject constructor(
                     val existing = chatMessages[visibleIdx]
                     val confirmed = existing.copyContent(
                         id = entry.serverMessageId ?: existing.id,
+                        isDeleted = existing.isDeleted || deletedByServerId,
                         isPending = false,
                     ).also { it.visualParitySlot = existing.visualParitySlot }
                     chatMessages[visibleIdx] = confirmed
@@ -2579,6 +2753,7 @@ class ChatViewModel @Inject constructor(
                     val existing = rawChatMessages[rawIdx]
                     rawChatMessages[rawIdx] = existing.copyContent(
                         id = entry.serverMessageId ?: existing.id,
+                        isDeleted = existing.isDeleted || deletedByServerId,
                         isPending = false,
                     )
                 }
@@ -2606,26 +2781,40 @@ class ChatViewModel @Inject constructor(
             is OptimisticChatTracker.HttpConfirmAction.ConfirmInPlaceNow -> {
                 confirmOptimisticInPlace(action.entry, sessionGeneration)
             }
-            is OptimisticChatTracker.HttpConfirmAction.WaitForEcho -> {
-                viewModelScope.launch {
-                    delay(OptimisticChatTracker.ECHO_FALLBACK_CONFIRM_MS)
-                    if (sessionGeneration != chatSessionGeneration) return@launch
-                    val timedOut = optimisticChatTracker.onEchoFallbackTimeout(localId) ?: return@launch
-                    confirmOptimisticInPlace(timedOut, sessionGeneration)
-                }
-            }
             is OptimisticChatTracker.HttpConfirmAction.RemoveDuplicate -> {
                 removeOptimisticEntry(action.entry)
             }
             OptimisticChatTracker.HttpConfirmAction.AlreadyReconciled, null -> Unit
         }
+        publishDeferredOptimisticEchoes(sessionGeneration)
     }
 
     private suspend fun rollbackOptimisticMessage(localId: String?, sessionGeneration: Long) {
         if (localId == null || sessionGeneration != chatSessionGeneration) return
-        val entry = optimisticChatTracker.onHttpFailure(localId) ?: return
-        removeOptimisticEntry(entry)
+        optimisticChatTracker.onHttpFailure(localId)?.let { removeOptimisticEntry(it) }
+        publishDeferredOptimisticEchoes(sessionGeneration)
     }
+
+    private suspend fun publishDeferredOptimisticEchoes(sessionGeneration: Long) {
+        if (sessionGeneration != chatSessionGeneration) return
+        for (echo in optimisticChatTracker.drainDeferredEchoes()) {
+            if (sessionGeneration != chatSessionGeneration) return
+            publishOptimisticEcho(echo)
+        }
+    }
+
+    private suspend fun publishOptimisticEcho(echo: OptimisticChatTracker.EchoResolution) {
+        val currentMessage = applyKnownDeletion(echo.message)
+        if (echo.entry != null) {
+            reconcileOptimisticEcho(echo.entry, currentMessage)
+        } else {
+            buildReplyPreviewMessage(currentMessage)?.let { onMessage(it) }
+            onMessage(currentMessage)
+        }
+    }
+
+    private fun applyKnownDeletion(message: ChatMessage): ChatMessage =
+        if (!message.isDeleted && isMessageIdDeleted(message.id)) createDeletedMessage(message) else message
 
     private suspend fun removeOptimisticEntry(entry: OptimisticChatTracker.Entry) {
         val removed = synchronized(rawChatMessages) {
@@ -2679,33 +2868,24 @@ class ChatViewModel @Inject constructor(
                 } else {
                     message
                 }
-                val effectiveMessage = if (!displayMessage.isDeleted && isMessageIdDeleted(displayMessage.id)) {
-                    createDeletedMessage(displayMessage)
-                } else {
-                    displayMessage
-                }
-                if (bulk != null) {
+                if (bulk == null && replayStartTimeMs == null) {
+                    cacheOwnIdentityFromMessage(displayMessage)
+                    optimisticChatTracker.matchIncomingEcho(displayMessage)?.let { publishOptimisticEcho(it) }
+                } else if (bulk != null) {
+                    if (replayStartTimeMs == null) {
+                        cacheOwnIdentityFromMessage(displayMessage)
+                    }
+                    val effectiveMessage = applyKnownDeletion(displayMessage)
                     buildReplyPreviewMessage(effectiveMessage)?.let { bulk += it }
                     bulk += effectiveMessage
                 } else {
-                    if (replayStartTimeMs == null) {
-                        cacheOwnIdentityFromMessage(effectiveMessage)
-                    }
-                    val optimisticMatch = if (replayStartTimeMs == null) {
-                        optimisticChatTracker.matchIncomingEcho(effectiveMessage)
-                    } else {
-                        null
-                    }
-                    if (optimisticMatch != null) {
-                        reconcileOptimisticEcho(optimisticMatch, effectiveMessage)
-                    } else {
-                        if (replayStartTimeMs != null) ChatReplayPacing.awaitPlayback(kickReplayIsPlaying)
-                        buildReplyPreviewMessage(effectiveMessage)?.let { onMessage(it, replayGeneration) }
-                        if (replayStartTimeMs != null) ChatReplayPacing.awaitPlayback(kickReplayIsPlaying)
-                        onMessage(effectiveMessage, replayGeneration)
-                    }
+                    val effectiveMessage = applyKnownDeletion(displayMessage)
+                    ChatReplayPacing.awaitPlayback(kickReplayIsPlaying)
+                    buildReplyPreviewMessage(effectiveMessage)?.let { onMessage(it, replayGeneration) }
+                    ChatReplayPacing.awaitPlayback(kickReplayIsPlaying)
+                    onMessage(effectiveMessage, replayGeneration)
                 }
-                addChatter(effectiveMessage.userName)
+                addChatter(displayMessage.userName)
                 emitted += 1
             } else {
                 deduped += 1
@@ -3220,34 +3400,32 @@ class ChatViewModel @Inject constructor(
     }
 
     private suspend fun markUserMessagesDeleted(userId: String?, userLogin: String?, userName: String?) {
-        synchronized(rawChatMessages) {
-            rawChatMessages.replaceAll { message ->
-                val matchesUser = (!userId.isNullOrBlank() && message.userId == userId) ||
+        fun shouldDelete(message: ChatMessage): Boolean =
+            !message.isReply && !message.isDeleted && (
+                (!userId.isNullOrBlank() && message.userId == userId) ||
                     (!userLogin.isNullOrBlank() && message.userLogin.equals(userLogin, true)) ||
                     (!userName.isNullOrBlank() && message.userName.equals(userName, true))
-                if (!message.isReply && !message.isDeleted && matchesUser) {
-                    createDeletedMessage(message)
-                } else {
-                    message
-                }
+                )
+
+        optimisticChatTracker.markDeferredMessagesDeleted(::shouldDelete)
+        synchronized(rawChatMessages) {
+            rawChatMessages.replaceAll { message ->
+                if (shouldDelete(message)) createDeletedMessage(message) else message
             }
         }
         val updates = synchronized(chatMessages) {
             chatMessages.mapIndexedNotNull { index, message ->
-                val matchesUser = (!userId.isNullOrBlank() && message.userId == userId) ||
-                    (!userLogin.isNullOrBlank() && message.userLogin.equals(userLogin, true)) ||
-                    (!userName.isNullOrBlank() && message.userName.equals(userName, true))
-                if (!message.isReply && !message.isDeleted && matchesUser) {
+                if (shouldDelete(message)) {
                     val updatedMessage = createDeletedMessage(message)
                     chatMessages[index] = updatedMessage
-                    index to updatedMessage
+                    updatedMessage
                 } else {
                     null
                 }
             }
         }
         if (updates.isNotEmpty()) {
-            updateMessages.emit(updates.map { it.second })
+            updateMessages.emit(updates)
         }
     }
 
@@ -3271,11 +3449,7 @@ class ChatViewModel @Inject constructor(
     }
 
     private suspend fun processMessage(message: ChatMessage) {
-        val effectiveMessage = if (!message.isDeleted && isMessageIdDeleted(message.id)) {
-            createDeletedMessage(message)
-        } else {
-            message
-        }
+        val effectiveMessage = applyKnownDeletion(message)
         synchronized(rawChatMessages) {
             rawChatMessages.add(effectiveMessage)
             var removeCount = 0
@@ -3386,6 +3560,10 @@ class ChatViewModel @Inject constructor(
     fun startLiveChat(channelId: String?, channelLogin: String) {
         stopLiveChat()
         activeBannerChannelScope = channelLogin.trim().lowercase(Locale.ROOT)
+        val channelScope = normalizeChannelScope(channelLogin, channelId)
+        val (prefetchAccountKey, prefetchStartRevision) = synchronized(ownIdentityLock) {
+            syncOwnIdentityScopeLocked(channelScope) to ownIdentityRevision
+        }
         kickViewerCount.value = null
         val sessionGeneration = chatSessionGeneration
         val networkLibrary = applicationContext.prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp")
@@ -3451,6 +3629,28 @@ class ChatViewModel @Inject constructor(
             }
             if (!isActive || sessionGeneration != chatSessionGeneration) {
                 return@launch
+            }
+            if (isLoggedIn && kickRepository.hasKickAccountFollowCapability() && !effectiveChannelId.isNullOrBlank()) {
+                launch(Dispatchers.IO) {
+                    val resolvedUserId = accountId?.trim()?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
+                        ?: runCatchingPreserveCancellation { kickRepository.getKickWebUserId() }.getOrNull()
+                        ?: return@launch
+                    val state = runCatchingPreserveCancellation {
+                        kickRepository.getKickChatIdentity(
+                            channelId = effectiveChannelId,
+                            userId = resolvedUserId,
+                            chatScopeId = kickChatroomId,
+                        )
+                    }.getOrNull() ?: return@launch
+                    if (sessionGeneration == chatSessionGeneration) {
+                        cacheOwnIdentityFromState(
+                            state = state,
+                            channelScope = normalizeChannelScope(channelLogin, effectiveChannelId),
+                            expectedAccountKey = prefetchAccountKey,
+                            expectedRevision = prefetchStartRevision,
+                        )
+                    }
+                }
             }
             val kickCentrifugoListener = KickCentrifugoChatListener(
                 channelLogin,
@@ -3708,9 +3908,6 @@ class ChatViewModel @Inject constructor(
             recentDeletedMessageIds.clear()
         }
         optimisticChatTracker.clear()
-        cachedOwnKickColor = null
-        cachedOwnKickBadges = null
-        cachedOwnKickUserName = null
         val centrifugoSocket = kickCentrifugoChatWebSocket
         if (centrifugoSocket != null) {
             MainScope().launch(Dispatchers.IO) {
@@ -5011,7 +5208,7 @@ class ChatViewModel @Inject constructor(
                     }.onSuccess { response ->
                         if (response.data?.isSent == false) {
                             rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                            reportKickChatSendFailure(java.io.IOException(response.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration)
+                            reportKickChatSendFailure(java.io.IOException(response.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration, sentContent = content)
                             return@launch
                         }
                         handleOptimisticHttpSuccess(optimisticLocalId, response.data?.messageId, sessionGeneration)
@@ -5050,7 +5247,7 @@ class ChatViewModel @Inject constructor(
                                 }.onSuccess { retryResponse ->
                                     if (retryResponse.data?.isSent == false) {
                                         rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                                        reportKickChatSendFailure(java.io.IOException(retryResponse.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration)
+                                        reportKickChatSendFailure(java.io.IOException(retryResponse.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration, sentContent = content)
                                         return@launch
                                     }
                                     handleOptimisticHttpSuccess(optimisticLocalId, retryResponse.data?.messageId, sessionGeneration)
@@ -5062,7 +5259,7 @@ class ChatViewModel @Inject constructor(
                                         clearChatAuthIfCurrent(retryToken, retryRefreshToken)
                                     }
                                     rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                                    reportKickChatSendFailure(retryError, channelLogin, channelId, sessionGeneration)
+                                    reportKickChatSendFailure(retryError, channelLogin, channelId, sessionGeneration, sentContent = content)
                                 }
                             } else {
                                 // The refresh either threw (message captured above, logout
@@ -5078,7 +5275,7 @@ class ChatViewModel @Inject constructor(
                         } else {
                             logChatSendFailure(initialError, "initial", content)
                             rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                            reportKickChatSendFailure(initialError, channelLogin, channelId, sessionGeneration)
+                            reportKickChatSendFailure(initialError, channelLogin, channelId, sessionGeneration, sentContent = content)
                         }
                     }
                 } else {
@@ -5125,9 +5322,10 @@ class ChatViewModel @Inject constructor(
         val status = (error as? KickAuthRequestException.HttpFailure)?.statusCode
             ?: Regex("""\((\d{3})\)""").find(error.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull()
         val loginMethod = if (AuthStateHelper.isKickGoogleSession(applicationContext)) "google" else "oauth"
+        val restriction = chatRestriction.value?.reason?.name?.lowercase(Locale.ROOT) ?: "none"
         DiagnosticLogger.w(
             "KickChatSend",
-            "stage=$stage status=${status ?: "unknown"} login=$loginMethod nativeEmote=${KICK_INLINE_EMOTE_REGEX.containsMatchIn(content)}",
+            "stage=$stage status=${status ?: "unknown"} login=$loginMethod nativeEmote=${KICK_INLINE_EMOTE_REGEX.containsMatchIn(content)} restriction=$restriction",
         )
     }
 
@@ -5136,6 +5334,7 @@ class ChatViewModel @Inject constructor(
         channelLogin: String?,
         channelId: String?,
         sessionGeneration: Long,
+        sentContent: String? = null,
     ) {
         if (error is CancellationException) throw error
         if (sessionGeneration != chatSessionGeneration) return
@@ -5154,7 +5353,29 @@ class ChatViewModel @Inject constructor(
             val confirmedState = if (latestState === previousState) refreshedState else latestState
             confirmedState?.subs == "1"
         } else false
-        val message = formatKickChatSendError(error, reason, subscriberModeConfirmed)
+        val message = if (reason == KickChatSendErrorMapper.Reason.FORBIDDEN) {
+            val specificDetail = extractKickErrorMessage(error)
+                ?.takeUnless { it.equals("Forbidden", ignoreCase = true) }
+            val restrictionTargetsCurrentChannel = channelLogin.isNullOrBlank() ||
+                currentChatChannelLogin.isNullOrBlank() ||
+                channelLogin.equals(currentChatChannelLogin, ignoreCase = true)
+            val verifiedRestriction = if (specificDetail == null && restrictionTargetsCurrentChannel) {
+                evaluateChatRestriction(channelLogin ?: currentChatChannelLogin, currentChatChannelName)
+                chatRestriction.value
+                    ?.takeIf { channelUserRelationship.value != null }
+                    ?.takeUnless {
+                        it.reason == KickChatSendErrorMapper.Reason.EMOTES_ONLY &&
+                            sentContent != null &&
+                            sentContent.replace(KICK_INLINE_EMOTE_REGEX, "").isBlank()
+                    }
+                    ?.message
+            } else {
+                null
+            }
+            specificDetail ?: verifiedRestriction ?: applicationContext.getString(R.string.kick_chat_send_forbidden)
+        } else {
+            formatKickChatSendError(error, reason, subscriberModeConfirmed)
+        }
         emitChatSendError(message, sessionGeneration)
     }
 
@@ -5193,7 +5414,9 @@ class ChatViewModel @Inject constructor(
             KickChatSendErrorMapper.Reason.BOT_PROTECTION -> applicationContext.getString(R.string.kick_chat_send_bot_protection)
             KickChatSendErrorMapper.Reason.RATE_LIMITED -> applicationContext.getString(R.string.irc_notice_msg_ratelimit)
             KickChatSendErrorMapper.Reason.FORBIDDEN -> {
-                extractKickErrorMessage(error) ?: applicationContext.getString(R.string.kick_chat_send_forbidden)
+                extractKickErrorMessage(error)
+                    ?.takeUnless { it.equals("Forbidden", ignoreCase = true) }
+                    ?: applicationContext.getString(R.string.kick_chat_send_forbidden)
             }
             KickChatSendErrorMapper.Reason.GENERIC -> {
                 extractKickErrorMessage(error)

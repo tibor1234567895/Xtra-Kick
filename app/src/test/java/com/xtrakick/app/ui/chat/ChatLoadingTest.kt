@@ -27,10 +27,12 @@ import com.xtrakick.app.repository.ShownNotificationsRepository
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
+import com.xtrakick.app.ui.player.PlaybackPositionWriter
 import com.xtrakick.app.ui.player.PlayerViewModel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -68,6 +70,86 @@ import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 @Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class ChatLoadingTest {
+    class IdentityHost : androidx.fragment.app.Fragment() {
+        var dismissEditor: (() -> Unit)? = null
+        override fun onCreateView(inflater: android.view.LayoutInflater, container: android.view.ViewGroup?, state: android.os.Bundle?): android.view.View =
+            android.widget.FrameLayout(requireContext())
+        override fun onDestroyView() {
+            super.onDestroyView()
+            dismissEditor?.invoke()
+        }
+    }
+
+    private fun findIdentitySwatch(view: android.view.View, color: String): android.view.View? {
+        if (view.contentDescription == color) return view
+        if (view is android.view.ViewGroup) {
+            for (i in 0 until view.childCount) findIdentitySwatch(view.getChildAt(i), color)?.let { return it }
+        }
+        return null
+    }
+
+    @Test fun identityAutoSaveSurvivesViewAndViewModelDestruction() = runBlocking {
+        assertIdentitySaveSurvivesDestruction(inFlight = false)
+    }
+
+    @Test fun inFlightIdentitySaveDrainsNewerSelectionAfterDestruction() = runBlocking {
+        assertIdentitySaveSurvivesDestruction(inFlight = true)
+    }
+
+    private suspend fun assertIdentitySaveSurvivesDestruction(inFlight: Boolean) {
+        login()
+        val releaseSave = kotlinx.coroutines.CompletableDeferred<Unit>()
+        sendHandler = { req ->
+            if (req.url.encodedPath.endsWith("/identity")) {
+                if (req.method == "PUT") runBlocking { releaseSave.await() }
+                sendResponse(req, 200, if (req.method == "GET") """{"data":{"color":"#00F1FF","badges":[]}}""" else "{}")
+            } else null
+        }
+        val controller = org.robolectric.Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java)
+        controller.get().setTheme(com.xtrakick.app.R.style.BaseDarkTheme)
+        controller.setup()
+        val activity = controller.get()
+        activity.setContentView(android.widget.FrameLayout(activity).apply { id = 34567 })
+        val host = IdentityHost()
+        activity.supportFragmentManager.beginTransaction().add(34567, host).commitNow()
+        val helper = KickChatIdentityUiHelper(host, viewModel, { "42" }, { "test" })
+        host.dismissEditor = helper::dismiss
+        try {
+            helper.showChatIdentityDialog()
+            val dialog = org.robolectric.util.ReflectionHelpers.getField<android.app.Dialog>(helper, "activeDialog")
+            awaitMainUntil { findIdentitySwatch(dialog.window!!.decorView, "#FFA600") != null }
+            findIdentitySwatch(dialog.window!!.decorView, "#FFA600")!!.performClick()
+            if (inFlight) {
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(300))
+                awaitMainUntil { requests.any { it.method == "PUT" } }
+                findIdentitySwatch(dialog.window!!.decorView, "#4CFF75")!!.performClick()
+            }
+            activity.supportFragmentManager.beginTransaction().remove(host).commitNow()
+            store.clear()
+            awaitMainUntil { requests.any { it.method == "PUT" } }
+            releaseSave.complete(Unit)
+            val expectedColor = if (inFlight) "#4CFF75" else "#FFA600"
+            awaitMainUntil { context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null) == "43|$expectedColor" }
+            assertEquals(if (inFlight) 2 else 1, requests.count { it.method == "PUT" })
+        } finally {
+            releaseSave.complete(Unit)
+            helper.dismiss()
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test fun queuedIdentitySaveIsRejectedAfterAccountSwitchOrLogout() = runBlocking {
+        login()
+        for (nextId in listOf("99", null)) {
+            context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, nextId).commit()
+            val error = runCatching {
+                viewModel.saveKickChatIdentity("42", "43", emptyList(), emptyList(), "#FFA600", expectedAccountKey = "43")
+            }.exceptionOrNull()
+            assertTrue(error is IllegalStateException)
+            assertFalse(requests.any { it.method == "PUT" })
+        }
+    }
+
     private fun sendResponse(request: Request, status: Int, body: String): Response =
         Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("fixture")
             .body(body.toResponseBody("application/json".toMediaType())).build()
@@ -104,6 +186,91 @@ class ChatLoadingTest {
             assertEquals(1, requests.count { it.method == "POST" })
             assertEquals("test-session", context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
         }
+    }
+
+    @Test fun genericForbiddenUsesVerifiedFollowersOnlyRestriction() = runBlocking {
+        oauthLogin()
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_LOGIN, "tester").commit()
+        viewModel.roomState.value = com.xtrakick.app.model.chat.RoomState(null, "6", null, "7", null)
+        viewModel.channelUserRelationship.value = KickRepository.KickChannelUserRelationship(followingSince = null)
+        ChatViewModel::class.java.getDeclaredMethod(
+            "evaluateChatRestriction",
+            String::class.java,
+            String::class.java,
+        ).apply { isAccessible = true }.invoke(viewModel, "test", "Test")
+        sendHandler = { req ->
+            if (req.method == "POST") sendResponse(req, 403, """{"data":{},"message":"Forbidden"}""") else null
+        }
+
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+
+        val expectedDuration = com.xtrakick.app.util.KickApiHelper.getDurationFromSeconds(context, "360")
+        val expectedError = context.getString(
+            com.xtrakick.app.R.string.chat_send_msg_error,
+            context.getString(com.xtrakick.app.R.string.kick_chat_send_followers_for, expectedDuration),
+        )
+        assertEquals(expectedError, viewModel.chatMessages.last { it.systemMsg != null }.systemMsg)
+        val logs = org.robolectric.shadows.ShadowLog.getLogsForTag("KickChatSend").map { it.msg }
+        assertTrue(logs.last().contains("restriction=followers_only"))
+    }
+
+    @Test fun genericForbiddenDoesNotBlameFollowersOnceElapsedOrWhenRelationshipMissing() = runBlocking {
+        oauthLogin()
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_LOGIN, "tester").commit()
+        viewModel.roomState.value = com.xtrakick.app.model.chat.RoomState(null, "6", null, "7", null)
+        sendHandler = { req ->
+            if (req.method == "POST") sendResponse(req, 403, """{"message":"Forbidden"}""") else null
+        }
+        val expectedFallback = context.getString(
+            com.xtrakick.app.R.string.chat_send_msg_error,
+            context.getString(com.xtrakick.app.R.string.kick_chat_send_forbidden),
+        )
+
+        val tenMinutesAgo = DateTimeFormatter.ISO_INSTANT.format(Instant.now().minusSeconds(600))
+        viewModel.channelUserRelationship.value = KickRepository.KickChannelUserRelationship(followingSince = tenMinutesAgo)
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals(expectedFallback, viewModel.chatMessages.last { it.systemMsg != null }.systemMsg)
+
+        viewModel.chatMessages.clear()
+        viewModel.channelUserRelationship.value = null
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals(expectedFallback, viewModel.chatMessages.last { it.systemMsg != null }.systemMsg)
+    }
+
+    @Test fun genericForbiddenPreservesSpecificServerErrorAndIgnoresEmoteOnlyForNativeEmotes() = runBlocking {
+        oauthLogin()
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_LOGIN, "tester").commit()
+        viewModel.roomState.value = com.xtrakick.app.model.chat.RoomState(null, "6", null, "7", null)
+        viewModel.channelUserRelationship.value = KickRepository.KickChannelUserRelationship(followingSince = null)
+        sendHandler = { req ->
+            if (req.method == "POST") sendResponse(req, 403, """{"message":"You are timed out"}""") else null
+        }
+
+        viewModel.send("hello", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals(
+            context.getString(com.xtrakick.app.R.string.chat_send_msg_error, "You are timed out"),
+            viewModel.chatMessages.last { it.systemMsg != null }.systemMsg,
+        )
+
+        viewModel.chatMessages.clear()
+        viewModel.roomState.value = com.xtrakick.app.model.chat.RoomState("1", "-1", null, "0", "0")
+        viewModel.channelUserRelationship.value = KickRepository.KickChannelUserRelationship(followingSince = null)
+        sendHandler = { req ->
+            if (req.method == "POST") sendResponse(req, 403, """{"message":"Forbidden"}""") else null
+        }
+        viewModel.send("[emote:5950922:KEKW]", null, "OkHttp", "42", "test", false)
+        awaitSendError()
+        assertEquals(
+            context.getString(
+                com.xtrakick.app.R.string.chat_send_msg_error,
+                context.getString(com.xtrakick.app.R.string.kick_chat_send_forbidden),
+            ),
+            viewModel.chatMessages.last { it.systemMsg != null }.systemMsg,
+        )
     }
 
     @Test fun refreshTransportFailurePreservesSessionAndRollsBackSend() = runBlocking {
@@ -292,7 +459,7 @@ class ChatLoadingTest {
         assertSame(donation, relative.kicksDonation)
         assertSame(gift, relative.giftedSubInfo)
     }
-    @Test fun moderatedOptimisticRowsStayDeletedAfterEchoInPlaceAndAfterReordering() = runBlocking {
+    @Test fun moderatedOptimisticRowsStayDeletedAndInPlaceAfterEcho() = runBlocking {
         for (hasFollowingMessage in listOf(false, true)) {
             val pending = ChatMessage(id = "pending:test", userId = "43", message = "hello", isPending = true, isDeleted = true)
             @Suppress("UNCHECKED_CAST")
@@ -308,18 +475,126 @@ class ChatLoadingTest {
                 viewModel.chatMessages += other
             }
             val tracker = com.xtrakick.app.util.chat.OptimisticChatTracker()
-            tracker.register("pending:test", null, "hello", "43", "tester", false, 0L)
+            tracker.register("pending:test", null, "hello", "43", "tester")
             val server = ChatMessage(id = "server", userId = "43", message = "hello")
-            val match = tracker.matchIncomingEcho(server)!!
+            val match = tracker.matchIncomingEcho(server)!!.entry!!
             val method = ChatViewModel::class.java.getDeclaredMethod("reconcileOptimisticEcho",
-                com.xtrakick.app.util.chat.OptimisticChatTracker.EchoMatch::class.java,
+                com.xtrakick.app.util.chat.OptimisticChatTracker.Entry::class.java,
                 ChatMessage::class.java, Continuation::class.java).apply { isAccessible = true }
             suspendCoroutineUninterceptedOrReturn<Unit> { cont -> method.invoke(viewModel, match, server, cont) }
             assertFalse(viewModel.chatMessages.any { it.id == "pending:test" })
             assertTrue(viewModel.chatMessages.single { it.id == "server" }.isDeleted)
             assertTrue(raw.single { it.id == "server" }.isDeleted)
-            if (hasFollowingMessage) assertEquals("server", viewModel.chatMessages.last().id)
+            assertEquals("server", viewModel.chatMessages.first().id)
+            if (hasFollowingMessage) assertEquals("other", viewModel.chatMessages.last().id)
         }
+    }
+
+    @Test fun confirmOptimisticInPlacePreservesPreHttpServerIdDeletion() = runBlocking {
+        val pending = ChatMessage(id = "pending:mod", userId = "43", message = "bad", isPending = true)
+        @Suppress("UNCHECKED_CAST")
+        val raw = ChatViewModel::class.java.getDeclaredField("rawChatMessages").apply { isAccessible = true }
+            .get(viewModel) as MutableList<ChatMessage>
+        raw.clear()
+        viewModel.chatMessages.clear()
+        raw += pending
+        viewModel.chatMessages += pending
+
+        val recordDeleted = ChatViewModel::class.java.getDeclaredMethod("recordDeletedMessageId", String::class.java)
+            .apply { isAccessible = true }
+        recordDeleted.invoke(viewModel, "srv-mod")
+
+        val entry = com.xtrakick.app.util.chat.OptimisticChatTracker.Entry(
+            localId = "pending:mod",
+            replyPreviewLocalId = null,
+            normalizedContent = "bad",
+            userId = "43",
+            userLogin = "tester",
+            createdAtMs = 1_000L,
+            ttlMs = 20_000L,
+            serverMessageId = "srv-mod",
+            httpConfirmed = true,
+        )
+        val generation = ChatViewModel::class.java.getDeclaredField("chatSessionGeneration")
+            .apply { isAccessible = true }.getLong(viewModel)
+        val confirm = ChatViewModel::class.java.getDeclaredMethod(
+            "confirmOptimisticInPlace",
+            com.xtrakick.app.util.chat.OptimisticChatTracker.Entry::class.java,
+            Long::class.javaPrimitiveType,
+            Continuation::class.java,
+        ).apply { isAccessible = true }
+        suspendCoroutineUninterceptedOrReturn<Unit> { cont -> confirm.invoke(viewModel, entry, generation, cont) }
+
+        val visible = viewModel.chatMessages.single()
+        assertEquals("srv-mod", visible.id)
+        assertFalse(visible.isPending)
+        assertTrue(visible.isDeleted)
+        assertTrue(raw.single().isDeleted)
+    }
+
+    @Test fun fallbackReplyPreviewSyncsTimestampForVisualGrouping() = runBlocking {
+        val pendingReply = ChatMessage(id = "pending_reply:1", message = "parent", isReply = true, isPending = true, timestamp = 1_000L)
+        val pendingMsg = ChatMessage(id = "pending:1", userId = "43", message = "child", isPending = true, timestamp = 1_000L)
+        @Suppress("UNCHECKED_CAST")
+        val raw = ChatViewModel::class.java.getDeclaredField("rawChatMessages").apply { isAccessible = true }
+            .get(viewModel) as MutableList<ChatMessage>
+        raw.clear()
+        viewModel.chatMessages.clear()
+        raw += listOf(pendingReply, pendingMsg)
+        viewModel.chatMessages += listOf(pendingReply, pendingMsg)
+
+        val tracker = com.xtrakick.app.util.chat.OptimisticChatTracker()
+        tracker.register("pending:1", "pending_reply:1", "child", "43", "tester")
+        // Server echo has no reply metadata so buildReplyPreviewMessage returns null, exercising the fallback path.
+        val server = ChatMessage(id = "srv-child", userId = "43", message = "child", timestamp = 5_000L)
+        val entry = tracker.matchIncomingEcho(server)!!.entry!!
+        val reconcile = ChatViewModel::class.java.getDeclaredMethod(
+            "reconcileOptimisticEcho",
+            com.xtrakick.app.util.chat.OptimisticChatTracker.Entry::class.java,
+            ChatMessage::class.java,
+            Continuation::class.java,
+        ).apply { isAccessible = true }
+        suspendCoroutineUninterceptedOrReturn<Unit> { cont -> reconcile.invoke(viewModel, entry, server, cont) }
+
+        assertEquals(5_000L, viewModel.chatMessages[0].timestamp)
+        assertEquals(5_000L, viewModel.chatMessages[1].timestamp)
+        assertFalse(viewModel.chatMessages[0].isPending)
+    }
+
+    @Test fun bulkClearStillAppliesToDeferredEchoAfterBothOptimisticSendsFail() = runBlocking {
+        login()
+        val insert = ChatViewModel::class.java.getDeclaredMethod(
+            "insertOptimisticMessage", String::class.java, String::class.java,
+        ).apply { isAccessible = true }
+        val localIds = List(2) { insert.invoke(viewModel, "hello", null) as String }
+        val receive = ChatViewModel::class.java.getDeclaredMethod(
+            "emitKickMessages", List::class.java, Long::class.javaObjectType,
+            Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Continuation::class.java,
+        ).apply { isAccessible = true }
+        suspend fun receiveMessage(id: String) {
+            val message = ChatMessage(id = id, userId = "43", userLogin = "tester", message = "hello")
+            suspendCoroutineUninterceptedOrReturn<Any> { cont ->
+                receive.invoke(viewModel, listOf(message), null, false, false, cont)
+            }
+        }
+        receiveMessage("accepted")
+        assertEquals(localIds, viewModel.chatMessages.map { it.id })
+
+        val clear = ChatViewModel::class.java.getDeclaredMethod(
+            "markUserMessagesDeleted", String::class.java, String::class.java, String::class.java, Continuation::class.java,
+        ).apply { isAccessible = true }
+        suspendCoroutineUninterceptedOrReturn<Unit> { cont -> clear.invoke(viewModel, "43", null, null, cont) }
+        val generation = currentSessionGeneration()
+        val rollback = ChatViewModel::class.java.getDeclaredMethod(
+            "rollbackOptimisticMessage", String::class.java, Long::class.javaPrimitiveType, Continuation::class.java,
+        ).apply { isAccessible = true }
+        for (id in localIds) {
+            suspendCoroutineUninterceptedOrReturn<Unit> { cont -> rollback.invoke(viewModel, id, generation, cont) }
+        }
+        assertEquals("accepted", viewModel.chatMessages.single().id)
+        assertTrue(viewModel.chatMessages.single().isDeleted)
+        receiveMessage("after-clear")
+        assertFalse(viewModel.chatMessages.last().isDeleted)
     }
 
     @Test fun emoteOnlyModeUsesHintWithoutDuplicatingTheSendErrorInChat() {
@@ -392,6 +667,7 @@ class ChatLoadingTest {
     private var channelCategory = ""
     private var livestreamStatus = 200
     private var testChannelMode = "live"
+    private var testLivestreamId = 17
     private var testLivestreamCreatedAt: String? = null
     private var pollJson = "{}"
     private var predictionJson = "{}"
@@ -415,7 +691,7 @@ class ChatLoadingTest {
                     val createdAtJson = testLivestreamCreatedAt?.let { ""","created_at":"$it"""" }.orEmpty()
                     """
                         {"id":42,"user_id":43,"slug":"test","livestream":{
-                        "id":17,"session_title":"Live title","viewer_count":50$createdAtJson$channelCategory}}
+                        "id":$testLivestreamId,"session_title":"Live title","viewer_count":50$createdAtJson$channelCategory}}
                     """
                 }
             }
@@ -444,11 +720,13 @@ class ChatLoadingTest {
     private val notifications = NotificationUsersRepository(context, database.notificationsDao(), kick, dagger.Lazy { error("Unused FCM") })
     private val shown = ShownNotificationsRepository(context, database.shownNotificationsDao(), kick, publicApi, notifications, follows)
     private val player = PlayerRepository(context, null, null, executor, client, json, kick, database.recentEmotes(), database.videoPositions())
+    private val identitySaveScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val viewModel = ChatViewModel(context, kick, MutedChatUsersRepository(database.mutedChatUsers()),
-        KickAccountMutedUsersStore(kick), player, shown, null, json)
+        KickAccountMutedUsersStore(kick), player, shown, null, json, identitySaveScope)
     private val store = ViewModelStore().apply { put("chat", viewModel) }
 
     @After fun close() {
+        identitySaveScope.coroutineContext[Job]?.cancel()
         store.clear()
         shadowOf(Looper.getMainLooper()).idle()
         database.close()
@@ -593,7 +871,7 @@ class ChatLoadingTest {
         // Simulate reopening the stream (fresh ChatViewModel).
         val reopened = ChatViewModel(
             context, kick, MutedChatUsersRepository(database.mutedChatUsers()),
-            KickAccountMutedUsersStore(kick), player, shown, null, json
+            KickAccountMutedUsersStore(kick), player, shown, null, json, identitySaveScope
         )
         try {
             withTimeout(5_000) {
@@ -630,7 +908,7 @@ class ChatLoadingTest {
 
         val reopened = ChatViewModel(
             context, kick, MutedChatUsersRepository(database.mutedChatUsers()),
-            KickAccountMutedUsersStore(kick), player, shown, null, json
+            KickAccountMutedUsersStore(kick), player, shown, null, json, identitySaveScope
         )
         try {
             requests.clear()
@@ -667,7 +945,7 @@ class ChatLoadingTest {
         // Even if server briefly returns the same poll again, reopened ViewModel stays closed.
         val reopened = ChatViewModel(
             context, kick, MutedChatUsersRepository(database.mutedChatUsers()),
-            KickAccountMutedUsersStore(kick), player, shown, null, json
+            KickAccountMutedUsersStore(kick), player, shown, null, json, identitySaveScope
         )
         try {
             predictionJson = """{"prediction":{"id":"p_marker2","status":"RESOLVED","title":"Done","outcomes":[]}}"""
@@ -1139,7 +1417,8 @@ class ChatLoadingTest {
     ): PlayerViewModel {
         val model = PlayerViewModel(publicApi, kick, follows, shown, notifications,
             player, BookmarksRepository(database.bookmarks(), database.videos()),
-            OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()))
+            OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()),
+            PlaybackPositionWriter(CoroutineScope(SupervisorJob() + Dispatchers.IO)))
         store.put("player", model)
         model.loadStream(
             channelId = channelId,
@@ -1182,6 +1461,44 @@ class ChatLoadingTest {
 
         assertEquals("Just Chatting", loadPlayerStream().stream.value!!.gameName)
         assertFalse(requests.any { it.url.encodedPath == "/api/v2/channels/test/livestream" })
+    }
+
+    @Test fun staleChannelCacheWithOlderStartedAtForcesRefreshEvenWhenStreamIdIsNull() = runBlocking {
+        channelCategory = """, "category":{"id":16,"name":"Just Chatting","slug":"just-chatting"}"""
+        testLivestreamId = 111
+        testLivestreamCreatedAt = "2026-11-30 10:00:00"
+        // Warm the 3-minute channelCache with Stream 1
+        assertEquals(111L, kick.getChannel("test", prefetchBadgeCatalog = false).livestream?.id)
+
+        // Broadcaster restarts as Stream 2; user opens from Following tab (id = null, startedAt = T2)
+        testLivestreamId = 222
+        testLivestreamCreatedAt = "2026-11-30 12:00:00"
+        val model = PlayerViewModel(
+            publicApi, kick, follows, shown, notifications,
+            player, BookmarksRepository(database.bookmarks(), database.videos()),
+            OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()),
+            PlaybackPositionWriter(CoroutineScope(SupervisorJob() + Dispatchers.IO)),
+        )
+        store.put("player-stale-cache", model)
+        model.loadStream(
+            channelId = "43",
+            channelLogin = "test",
+            viewerCount = 50,
+            loop = false,
+            networkLibrary = "OkHttp",
+            kickPublicApiHeaders = emptyMap(),
+            kickWebHeaders = emptyMap(),
+            enableIntegrity = false,
+            expectedStreamId = null,
+            expectedStartedAt = "2026-11-30T12:00:00Z",
+        )
+        withTimeout(5_000) {
+            while (model.stream.value == null) {
+                shadowOf(Looper.getMainLooper()).idle()
+                delay(5)
+            }
+        }
+        assertEquals("222", model.stream.value!!.id)
     }
 
     @Test fun failedCategoryEnrichmentStillPublishesAvailableStreamInfo() = runBlocking {
@@ -1270,5 +1587,306 @@ class ChatLoadingTest {
         model.loadVideo("OkHttp", emptyMap(), null, "kick", "42", "quiet", null, null, false)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMinutes(3))
         assertEquals(2, requests.count { it.url.encodedPath.endsWith("/livestream") })
+    }
+
+    private fun insertOptimisticMessage(content: String): ChatMessage {
+        ChatViewModel::class.java.getDeclaredMethod(
+            "insertOptimisticMessage", String::class.java, String::class.java,
+        ).apply { isAccessible = true }.invoke(viewModel, content, null)
+        return viewModel.chatMessages.last()
+    }
+
+    @Test fun optimisticSendPreservesOwnColorAndBadgesAcrossPauseAndFallsBackAcrossChannelsAndAccountSwitch() = runBlocking {
+        login()
+        sendHandler = { req ->
+            when (req.url.encodedPath) {
+                "/api/v2/channels/other" -> sendResponse(req, 200, """{"id":99,"user_id":100,"slug":"other","chatroom":{"id":99}}""")
+                "/api/v2/channels/42/users/43/identity",
+                "/api/v2/channels/99/users/43/identity" -> sendResponse(req, 404, "{}")
+                else -> null
+            }
+        }
+        val receive = ChatViewModel::class.java.getDeclaredMethod(
+            "emitKickMessages", List::class.java, Long::class.javaObjectType,
+            Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Continuation::class.java,
+        ).apply { isAccessible = true }
+
+        viewModel.startLiveChat("42", "test")
+        val ownEcho = ChatMessage(
+            id = "echo-1",
+            userId = "43",
+            userLogin = "tester",
+            userName = "Tester",
+            message = "hi",
+            color = "#4CFF75",
+            badges = listOf(com.xtrakick.app.model.chat.Badge(setId = "kick:subscriber", version = "1", url1x = "https://example.com/sub.png")),
+        )
+        suspendCoroutineUninterceptedOrReturn<Any> { cont ->
+            receive.invoke(viewModel, listOf(ownEcho), null, false, false, cont)
+        }
+        assertEquals("43|#4CFF75", context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null))
+
+        viewModel.stopLiveChat()
+        viewModel.startLiveChat("42", "test")
+        val resumedMsg = insertOptimisticMessage("after-resume")
+        assertEquals("#4CFF75", resumedMsg.color)
+        assertEquals(listOf("kick:subscriber"), resumedMsg.badges?.map { it.setId })
+
+        viewModel.startLiveChat("99", "other")
+        val otherChannelMsg = insertOptimisticMessage("in-other-channel")
+        assertEquals("#4CFF75", otherChannelMsg.color)
+        assertNull(otherChannelMsg.badges)
+
+        // Direct KICK_USER_ID change without clearKickAuth must still isolate persisted color by account.
+        context.tokenPrefs().edit()
+            .putString(AppConstants.KICK_USER_ID, "77")
+            .putString(AppConstants.KICK_ACCESS_TOKEN, "switched-session")
+            .commit()
+        val directSwitchMsg = insertOptimisticMessage("direct-switch")
+        assertNull(directSwitchMsg.color)
+        assertNull(directSwitchMsg.badges)
+
+        com.xtrakick.app.util.AuthStateHelper.clearKickAuth(context)
+        assertNull(context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null))
+        context.tokenPrefs().edit()
+            .putString(AppConstants.KICK_USER_ID, "99")
+            .putString(AppConstants.KICK_ACCESS_TOKEN, "other-session")
+            .putString(AppConstants.KICK_LOGIN_METHOD, AppConstants.KICK_LOGIN_METHOD_GOOGLE)
+            .commit()
+        val newAccountMsg = insertOptimisticMessage("new-account")
+        assertNull(newAccountMsg.color)
+        assertNull(newAccountMsg.badges)
+    }
+
+    @Test fun recentMessagesPreloadSeedsOwnColorAndBadgesBeforeFirstSend() = runBlocking {
+        login()
+        sendHandler = { req ->
+            if (req.url.encodedPath == "/api/v1/chat/42/history") {
+                sendResponse(
+                    req,
+                    200,
+                    """{"data":{"messages":[{"id":"hist-1","content":"earlier","created_at":"2026-11-02T10:00:00Z","sender":{"id":43,"username":"Tester","slug":"tester","identity":{"color":"#FF2C56","badges":[{"type":"vip","text":"VIP"}]}}}]}}""",
+                )
+            } else {
+                null
+            }
+        }
+
+        finish(viewModel.loadRecentMessages("OkHttp", "test", "42"))
+        val pending = insertOptimisticMessage("first-after-load")
+        assertTrue(pending.isPending)
+        assertEquals("#FF2C56", pending.color)
+        assertEquals("Tester", pending.userName)
+        assertEquals(listOf("kick:vip"), pending.badges?.map { it.setId })
+    }
+
+    @Test fun startLiveChatPrefetchesOwnIdentityColorAndSelectedBadges() = runBlocking {
+        login()
+        sendHandler = { req ->
+            if (req.url.encodedPath == "/api/v2/channels/42/users/43/identity") {
+                sendResponse(
+                    req,
+                    200,
+                    """{"data":{"color":"#BDFF28","badges":[{"type":"subscriber","text":"Sub","active":true,"badge_image":{"src":"https://example.com/sub.png"}}]}}""",
+                )
+            } else {
+                null
+            }
+        }
+
+        viewModel.startLiveChat("42", "test")
+        awaitMainUntil { context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null) == "43|#BDFF28" }
+
+        val pending = insertOptimisticMessage("prefetched")
+        assertEquals("#BDFF28", pending.color)
+        assertEquals(listOf("kick:subscriber"), pending.badges?.map { it.setId })
+    }
+
+    @Test fun loadAndSaveKickChatIdentityUpdateOptimisticColorAndBadgesIncludingNewlyEquipped() = runBlocking {
+        login()
+        sendHandler = { req ->
+            if (req.url.encodedPath == "/api/v2/channels/42/users/43/identity") {
+                if (req.method == "GET") {
+                    sendResponse(
+                        req,
+                        200,
+                        """{"data":{"color":"#E26EFF","badges":[{"type":"vip","text":"VIP","active":true,"badge_image":{"src":"https://example.com/vip.png"}}]}}""",
+                    )
+                } else {
+                    sendResponse(req, 200, """{"data":{}}""")
+                }
+            } else {
+                null
+            }
+        }
+
+        viewModel.loadKickChatIdentity("42", "test")
+        val loadedPending = insertOptimisticMessage("after-load-identity")
+        assertEquals("#E26EFF", loadedPending.color)
+        assertEquals(listOf("kick:vip"), loadedPending.badges?.map { it.setId })
+
+        // Newly equipped badge starts with selected=false in KickChatIdentityState.badges.
+        val newlyEquipped = com.xtrakick.app.model.kick.KickChatIdentityBadge(
+            key = "og",
+            label = "OG",
+            isV2 = false,
+            isGlobal = false,
+            isLocked = false,
+            selected = false,
+            imageUrl = "https://example.com/og.png",
+        )
+        viewModel.saveKickChatIdentity(
+            resolvedChannelId = "42",
+            resolvedUserId = "43",
+            badgesV1 = listOf("og"),
+            badgesV2 = emptyList(),
+            color = "#FFA600",
+            selectedBadges = listOf(newlyEquipped),
+            channelLogin = "test",
+        )
+        val savedPending = insertOptimisticMessage("after-save-equipped")
+        assertEquals("#FFA600", savedPending.color)
+        assertEquals(listOf("kick:og"), savedPending.badges?.map { it.setId })
+        assertEquals("43|#FFA600", context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null))
+
+        viewModel.saveKickChatIdentity("42", "43", emptyList(), emptyList(), "#FFA600", selectedBadges = emptyList(), channelLogin = "test")
+        assertNull(insertOptimisticMessage("after-save-cleared").badges)
+    }
+
+    @Test fun identityWithoutExplicitColorAndOwnNonChatEventsPreserveCachedColorAndBadges() = runBlocking {
+        login()
+        context.tokenPrefs().edit().putString(AppConstants.KICK_CHAT_COLOR, "43|#4CFF75").commit()
+        sendHandler = { req ->
+            if (req.url.encodedPath == "/api/v2/channels/42/users/43/identity") {
+                sendResponse(
+                    req,
+                    200,
+                    """{"data":{"color":null,"badges":[{"type":"subscriber","text":"Sub","active":true,"badge_image":{"src":"https://example.com/sub.png"}}]}}""",
+                )
+            } else {
+                null
+            }
+        }
+
+        val state = viewModel.loadKickChatIdentity("42", "test")
+        assertFalse(state.hasExplicitColor)
+        assertEquals("43|#4CFF75", context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null))
+
+        val receive = ChatViewModel::class.java.getDeclaredMethod(
+            "emitKickMessages", List::class.java, Long::class.javaObjectType,
+            Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Continuation::class.java,
+        ).apply { isAccessible = true }
+        val nonChatEvents = listOf(
+            ChatMessage(
+                id = "reward-1",
+                userId = "43",
+                userLogin = "tester",
+                message = "hi",
+                color = "#FF4444",
+                reward = com.xtrakick.app.model.chat.ChannelPointReward(id = "r1", title = "Hydrate"),
+            ),
+            ChatMessage(
+                id = "gift-1",
+                userId = "43",
+                userLogin = "tester",
+                color = "#00E701",
+                giftedSubInfo = GiftedSubInfo(gifterName = "tester", gifterColor = "#00E701"),
+            ),
+            ChatMessage(
+                id = "kicks-1",
+                userId = "43",
+                userLogin = "tester",
+                color = "#FF4444",
+                kicksDonation = KicksDonation(100),
+            ),
+            ChatMessage(
+                id = "sub-1",
+                userId = "43",
+                userLogin = "tester",
+                systemMsg = "tester subscribed",
+            ),
+        )
+        suspendCoroutineUninterceptedOrReturn<Any> { cont ->
+            receive.invoke(viewModel, nonChatEvents, null, false, false, cont)
+        }
+
+        val pending = insertOptimisticMessage("after-non-chat-events")
+        assertEquals("#4CFF75", pending.color)
+        assertEquals(listOf("kick:subscriber"), pending.badges?.map { it.setId })
+    }
+
+    @Test fun staleHistoryAndSlowPrefetchDoNotOverwriteNewerIdentityOrPolluteAfterLogout() = runBlocking {
+        login()
+        val releaseSlowPrefetch = kotlinx.coroutines.CompletableDeferred<Unit>()
+        sendHandler = { req ->
+            when (req.url.encodedPath) {
+                "/api/v2/channels/42/users/43/identity" -> {
+                    if (req.method == "GET") {
+                        runBlocking { releaseSlowPrefetch.await() }
+                        sendResponse(
+                            req,
+                            200,
+                            """{"data":{"color":"#6F87FF","badges":[{"type":"vip","text":"VIP","active":true,"badge_image":{"src":"https://example.com/vip.png"}}]}}""",
+                        )
+                    } else {
+                        sendResponse(req, 200, """{"data":{}}""")
+                    }
+                }
+                "/api/v1/chat/42/history" -> sendResponse(
+                    req,
+                    200,
+                    """{"data":{"messages":[{"id":"hist-old","content":"old","created_at":"2026-11-02T10:00:00Z","sender":{"id":43,"username":"Tester","slug":"tester","identity":{"color":"#FF2C56","badges":[]}}}]}}""",
+                )
+                else -> null
+            }
+        }
+
+        viewModel.startLiveChat("42", "test")
+        awaitMainUntil { requests.any { it.url.encodedPath == "/api/v2/channels/42/users/43/identity" && it.method == "GET" } }
+        viewModel.saveKickChatIdentity(
+            resolvedChannelId = "42",
+            resolvedUserId = "43",
+            badgesV1 = listOf("og"),
+            badgesV2 = emptyList(),
+            color = "#FFA600",
+            selectedBadges = listOf(
+                com.xtrakick.app.model.kick.KickChatIdentityBadge(
+                    key = "og",
+                    label = "OG",
+                    isV2 = false,
+                    isGlobal = false,
+                    isLocked = false,
+                    selected = false,
+                    imageUrl = "https://example.com/og.png",
+                ),
+            ),
+            channelLogin = "test",
+        )
+        releaseSlowPrefetch.complete(Unit)
+        finish(viewModel.loadRecentMessages("OkHttp", "test", "42"))
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val pending = insertOptimisticMessage("after-stale-history-and-prefetch")
+        assertEquals("#FFA600", pending.color)
+        assertEquals(listOf("kick:og"), pending.badges?.map { it.setId })
+
+        // In-flight identity GET completing after logout must not repopulate tokenPrefs.
+        val releasePostLogoutLoad = kotlinx.coroutines.CompletableDeferred<Unit>()
+        sendHandler = { req ->
+            if (req.url.encodedPath == "/api/v2/channels/42/users/43/identity") {
+                runBlocking { releasePostLogoutLoad.await() }
+                sendResponse(req, 200, """{"data":{"color":"#E26EFF","badges":[]}}""")
+            } else {
+                null
+            }
+        }
+        val loadJob = launch(Dispatchers.IO) {
+            runCatching { viewModel.loadKickChatIdentity("42", "test") }
+        }
+        awaitMainUntil { requests.count { it.url.encodedPath == "/api/v2/channels/42/users/43/identity" && it.method == "GET" } >= 2 }
+        com.xtrakick.app.util.AuthStateHelper.clearKickAuth(context)
+        releasePostLogoutLoad.complete(Unit)
+        loadJob.join()
+        assertNull(context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null))
     }
 }

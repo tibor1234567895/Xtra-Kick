@@ -3540,7 +3540,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             animatedEmoteFps = prefs.getString(AppConstants.CHAT_ANIMATED_EMOTE_FPS, "15")?.toIntOrNull()?.coerceIn(5, 60) ?: 15,
             enableOverlayEmotes = prefs.getBoolean(AppConstants.CHAT_ZEROWIDTH, true),
             messageSpacingDp = prefs.getInt(AppConstants.CHAT_MESSAGE_SPACING, ChatAdapter.DEFAULT_MESSAGE_SPACING_DP).coerceIn(0, 12),
-            dimPendingMessages = prefs.getBoolean(AppConstants.CHAT_DIM_PENDING_MESSAGES, true),
+            dimPendingMessages = prefs.getBoolean(AppConstants.CHAT_DIM_PENDING_MESSAGES, false),
         )
     }
 

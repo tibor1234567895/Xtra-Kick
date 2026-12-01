@@ -50,9 +50,11 @@ import com.amazonaws.ivs.player.Player
 import com.amazonaws.ivs.player.PlayerException
 import com.amazonaws.ivs.player.Source
 import com.xtrakick.app.R
+import com.xtrakick.app.model.VideoPosition
 import com.xtrakick.app.model.ui.Stream
 import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.repository.KickRewardsRepository
+import com.xtrakick.app.repository.PlayerRepository
 import com.xtrakick.app.repository.ShownNotificationsRepository
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
@@ -64,6 +66,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import java.util.Locale
 import javax.inject.Inject
 import javax.net.ssl.X509TrustManager
 
@@ -80,7 +83,19 @@ class IvsPlayerService : Service() {
     @Inject
     lateinit var rewardsRepository: KickRewardsRepository
 
+    @Inject
+    lateinit var playerRepository: PlayerRepository
+
+    @Inject
+    lateinit var positionWriter: PlaybackPositionWriter
+
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val liveRewindRecovery by lazy {
+        LiveRewindRecovery(recoveryScope) { login, id, start ->
+            kickRepository.getLiveVodInfo(login, id, start, includeDuration = true)
+        }
+    }
 
     @Inject
     @JvmField
@@ -130,6 +145,15 @@ class IvsPlayerService : Service() {
     private var retryCount = 0
     private var startedAtMs = 0L
     private var isLiveRewound = false
+    private var currentLivestreamId: String? = null
+    private var currentChannelLogin: String? = null
+    private var pendingRewindSeekPositionMs: Long? = null
+    private var recoverySeekPositionMs: Long? = null
+    private var hasPlayedCurrentStream = false
+    private var wasPlayingLive = false
+    private var lastLivePlaybackSample: LivePlaybackSample? = null
+    private var lastLiveWatchedPositionMs: Long? = null
+    private var lastSavedLivePositionMs: Long? = null
     private var chatOnly = false
     private var surfaceAttached = false
     private var attachedSurfaceRef: android.view.Surface? = null
@@ -364,8 +388,135 @@ class IvsPlayerService : Service() {
                 // keep the synthetic live timeline (stream uptime) in sync with the session
                 updatePlaybackState()
                 updateMetadata()
+                saveLivePosition(force = false)
                 applicationHandler?.postDelayed(this, 30_000L)
             }
+        }
+    }
+
+    private fun clearLivePositionTracking() {
+        liveRewindRecovery.cancel()
+        recoverySeekPositionMs = null
+        currentLivestreamId = null
+        currentChannelLogin = null
+        pendingRewindSeekPositionMs = null
+        hasPlayedCurrentStream = false
+        wasPlayingLive = false
+        lastLivePlaybackSample = null
+        lastLiveWatchedPositionMs = null
+        lastSavedLivePositionMs = null
+    }
+
+    private fun matchesActiveChannel(expectedChannelLogin: String?): Boolean {
+        if (currentUrl == null) return false
+        val normalizedExpected = expectedChannelLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        return normalizedExpected == currentChannelLogin
+    }
+
+    internal fun handleLivePositionStateChange(state: Player.State) {
+        if (state == Player.State.PLAYING) {
+            hasPlayedCurrentStream = true
+            wasPlayingLive = true
+            if (!isLiveRewound) captureLiveWatchedPosition()
+        } else if (wasPlayingLive) {
+            saveLivePosition(force = true)
+            wasPlayingLive = false
+        }
+    }
+
+    internal fun handleSeekCompleted(position: Long) {
+        if (isLiveRewound && position >= 0L) {
+            pendingRewindSeekPositionMs = null
+            lastLiveWatchedPositionMs = position
+            if (hasPlayedCurrentStream) {
+                saveLivePosition(force = true, completedRewindPositionMs = position)
+            }
+        }
+        recoverLiveRewind()
+    }
+
+    fun noteRewindSeek(positionMs: Long) {
+        if (isLiveRewound) {
+            liveRewindRecovery.cancel()
+            pendingRewindSeekPositionMs = positionMs.coerceAtLeast(0L)
+        }
+    }
+
+    internal fun recoverLiveRewind(): Boolean {
+        val login = currentChannelLogin ?: return false
+        val ivsPlayer = player ?: return false
+        if (!isLiveRewound || !canResumeRewind() || ivsPlayer.state != Player.State.ENDED) {
+            liveRewindRecovery.cancel()
+            return false
+        }
+        val url = currentUrl
+        val position = ivsPlayer.position
+        liveRewindRecovery.start(login, currentLivestreamId, startedAtMs.takeIf { it > 0L }?.let {
+            java.time.Instant.ofEpochMilli(it).toString()
+        }, position,
+            shouldRecover = {
+                isLiveRewound && currentUrl == url && currentChannelLogin == login &&
+                    canResumeRewind() &&
+                    ivsPlayer.state == Player.State.ENDED && kotlin.math.abs(ivsPlayer.position - position) < 1_000L
+            },
+            reload = { newUrl, resumePosition ->
+                currentUrl = newUrl
+                pendingRewindSeekPositionMs = resumePosition
+                recoverySeekPositionMs = resumePosition
+                runPlayerOp("rewind-refresh") {
+                    it.load(Uri.parse(newUrl))
+                    it.play()
+                }
+            },
+            onFinished = { if (boundClients == 0) stopPlaybackForGood() },
+        )
+        return position > 0L
+    }
+
+    private fun canResumeRewind(): Boolean = playbackRequested && !isPaused && !suspendedByFocusLoss
+
+    private fun applyRecoverySeek() {
+        val position = recoverySeekPositionMs ?: return
+        val ivsPlayer = player ?: return
+        val duration = ivsPlayer.duration
+        if (duration <= 0L && ivsPlayer.state != Player.State.PLAYING) return
+        recoverySeekPositionMs = null
+        val target = if (duration > 0L) position.coerceAtMost((duration - 1_000L).coerceAtLeast(0L)) else position
+        runPlayerOp("rewind-refresh-seek") { it.seekTo(target) }
+    }
+
+    private fun captureLiveWatchedPosition(): Long? {
+        if (chatOnly || multiPovDelegate != null) return null
+        val sample = LivePlaybackSample(System.currentTimeMillis(), player?.liveLatency ?: 0L)
+        lastLivePlaybackSample = sample
+        return sample.positionFrom(startedAtMs)?.also { lastLiveWatchedPositionMs = it }
+    }
+
+    internal fun saveLivePosition(force: Boolean, completedRewindPositionMs: Long? = null) {
+        if (chatOnly || multiPovDelegate != null || !hasPlayedCurrentStream) return
+        val ivsPlayer = player
+        val liveActive = ivsPlayer?.state == Player.State.PLAYING && !isPaused
+        val position = when {
+            isLiveRewound -> resolveLiveVodPositionMs(
+                startedAtMs = startedAtMs,
+                isLiveRewound = true,
+                rewoundPositionMs = completedRewindPositionMs ?: pendingRewindSeekPositionMs
+                    ?: ivsPlayer?.position?.takeIf { it >= 0L && (it != 0L || (lastLiveWatchedPositionMs ?: 0L) == 0L) }
+                    ?: lastLiveWatchedPositionMs,
+            )?.also { lastLiveWatchedPositionMs = it }
+            liveActive || wasPlayingLive -> captureLiveWatchedPosition() ?: lastLiveWatchedPositionMs
+            else -> lastLiveWatchedPositionMs
+                ?: lastLivePlaybackSample?.positionFrom(startedAtMs)?.also { lastLiveWatchedPositionMs = it }
+        } ?: return
+        if (!prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) return
+        val liveId = currentLivestreamId?.takeIf { it.isNotBlank() } ?: return
+        val previous = lastSavedLivePositionMs
+        if (!force && previous != null && position - previous in 0..2000) return
+        lastSavedLivePositionMs = position
+        if (!::playerRepository.isInitialized || !::positionWriter.isInitialized) return
+        val saved = VideoPosition(liveId, position)
+        positionWriter.enqueue {
+            playerRepository.saveVideoPosition(saved)
         }
     }
     fun onUserVolumeChanged(volume: Float) {
@@ -584,6 +735,10 @@ class IvsPlayerService : Service() {
                     if (state == Player.State.PLAYING || state == Player.State.BUFFERING) {
                         hasStablePlayback = true
                     }
+                    handleLivePositionStateChange(state)
+                    if (state == Player.State.READY || state == Player.State.PLAYING) applyRecoverySeek()
+                    val recoveringRewind = state == Player.State.ENDED && recoverLiveRewind()
+                    if (state != Player.State.ENDED) liveRewindRecovery.cancel()
                     if (state == Player.State.PLAYING) {
                         UsagePing.noteWatchStarted()
                         UsagePing.notePlaybackStarted(this@IvsPlayerService, KickLivePlayback.ENGINE_IVS, playbackUsageId)
@@ -603,7 +758,7 @@ class IvsPlayerService : Service() {
                     ) {
                         player?.play()
                     }
-                    if (state == Player.State.ENDED && boundClients == 0) {
+                    if (state == Player.State.ENDED && boundClients == 0 && !recoveringRewind) {
                         // Unbound session (background/headset-restored) ended — tear down
                         // instead of leaving a stale "playing" notification behind. A still
                         // bound fragment (in-app, incl. audio-only) keeps its ended-state UI.
@@ -639,6 +794,7 @@ class IvsPlayerService : Service() {
                 }
 
                 override fun onDurationChanged(duration: Long) {
+                    applyRecoverySeek()
                     updatePlaybackState()
                     updateMetadata()
                     updateNotification()
@@ -714,7 +870,9 @@ class IvsPlayerService : Service() {
                     }
                 }
 
-                override fun onSeekCompleted(position: Long) = Unit
+                override fun onSeekCompleted(position: Long) {
+                    handleSeekCompleted(position)
+                }
 
                 override fun onVideoSizeChanged(width: Int, height: Int) = Unit
 
@@ -808,6 +966,8 @@ class IvsPlayerService : Service() {
                             multiPovDelegate?.onPause()
                             detachMultiPovSession()
                         } else {
+                            saveLivePosition(force = true)
+                            clearLivePositionTracking()
                             playbackRequested = false
                             abandonAudioFocus()
                             runPlayerOp("session-stop-pause") { it.pause() }
@@ -922,8 +1082,27 @@ class IvsPlayerService : Service() {
         channelLogin: String? = null,
         initialBitrate: Int = 0,
         isLiveRewound: Boolean = false,
+        initialRewindPositionMs: Long? = null,
     ) {
+        liveRewindRecovery.cancel()
+        recoverySeekPositionMs = null
+        val nextLivestreamId = livestreamId?.takeIf { it.isNotBlank() }
+        val nextChannelLogin = channelLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        val currentStart = startedAtMs.takeIf { it > 0L }
+        val nextStart = streamStartedAtMs?.takeIf { it > 0L }
+        val sameSource = url == currentUrl && !isDifferentLivestream(currentLivestreamId, currentStart, nextLivestreamId, nextStart)
+        val sameBroadcast = hasMatchingLivestreamIdentity(currentLivestreamId, currentStart, nextLivestreamId, nextStart)
+        val sameStream = nextChannelLogin == currentChannelLogin && (sameSource || sameBroadcast)
+        if (!sameStream || this.isLiveRewound != isLiveRewound) {
+            saveLivePosition(force = true)
+            clearLivePositionTracking()
+        }
+        this.currentChannelLogin = nextChannelLogin
+        if (nextLivestreamId != null) {
+            this.currentLivestreamId = nextLivestreamId
+        }
         this.isLiveRewound = isLiveRewound
+        this.pendingRewindSeekPositionMs = if (isLiveRewound) initialRewindPositionMs?.takeIf { it >= 0L } else null
         chatOnly = false
         this.currentUrl = url
         this.title = title
@@ -934,8 +1113,17 @@ class IvsPlayerService : Service() {
             loadedArtworkUrl = null
         }
         setKickViewerMetadata(channelId, livestreamId, channelLogin)
-        this.startedAtMs = streamStartedAtMs ?: 0L
-        saveLastPlaybackRequest(url, title, channelName, channelLogo, startedAtMs, channelId, livestreamId, channelLogin)
+        if (streamStartedAtMs != null && streamStartedAtMs > 0L) {
+            this.startedAtMs = streamStartedAtMs
+        } else if (!sameStream) {
+            this.startedAtMs = 0L
+        }
+        // A rewound position stays session-local: after process death the service comes
+        // back at the live edge, and the position row keeps the last edge-relative sample
+        // for the later VOD resume.
+        if (!isLiveRewound) {
+            saveLastPlaybackRequest(url, title, channelName, channelLogo, startedAtMs, channelId, currentLivestreamId, channelLogin)
+        }
         saveActiveLiveChannel(channelId, channelLogin)
         hasStablePlayback = false
         retryCount = 0
@@ -993,12 +1181,35 @@ class IvsPlayerService : Service() {
         }
     }
 
-    fun updateStreamStartedAt(startedAt: Long) {
-        if (startedAt <= 0L || startedAtMs == startedAt) return
-        startedAtMs = startedAt
-        if (currentUrl != null) prefs().edit { putLong(AppConstants.LAST_PLAYBACK_STARTED_AT_MS, startedAt) }
-        updatePlaybackState()
-        updateMetadata()
+    fun updateStreamMetadata(
+        livestreamId: String?,
+        startedAt: Long?,
+        expectedChannelLogin: String? = null,
+    ) {
+        if (!matchesActiveChannel(expectedChannelLogin)) return
+        val cleanId = livestreamId?.takeIf { it.isNotBlank() }
+        val validStartedAt = startedAt?.takeIf { it > 0L }
+        if (isDifferentLivestream(currentLivestreamId, startedAtMs.takeIf { it > 0L }, cleanId, validStartedAt)) return
+        val updatedId = cleanId ?: currentLivestreamId
+        val updatedStart = validStartedAt ?: startedAtMs
+        val idChanged = updatedId != currentLivestreamId
+        val startedAtChanged = updatedStart != startedAtMs
+        if (!idChanged && !startedAtChanged) return
+        currentLivestreamId = updatedId
+        startedAtMs = updatedStart
+        if (!isLiveRewound) {
+            prefs().edit {
+                if (idChanged) putString(LAST_PLAYBACK_LIVESTREAM_ID, currentLivestreamId)
+                if (startedAtChanged) putLong(AppConstants.LAST_PLAYBACK_STARTED_AT_MS, startedAtMs)
+            }
+        }
+        if (hasPlayedCurrentStream) {
+            saveLivePosition(force = true)
+        }
+        if (startedAtChanged) {
+            updatePlaybackState()
+            updateMetadata()
+        }
     }
 
     private fun isLivePlayback(): Boolean = multiPovDelegate != null || currentUrl != null
@@ -1143,6 +1354,7 @@ class IvsPlayerService : Service() {
     }
 
     private fun isDeadStreamCandidate(): Boolean {
+        if (isLiveRewound && player?.state == Player.State.ENDED && canResumeRewind()) return false
         if (surfaceAttached || boundClients > 0 || suspendedByFocusLoss || !playbackRequested || multiPovDelegate != null || isPaused) return false
         val state = player?.state ?: return false
         return state == Player.State.ENDED ||
@@ -1272,6 +1484,7 @@ class IvsPlayerService : Service() {
         disarmDeadStreamWatchdog()
         disarmIdleStop()
         requestAudioFocus()
+        if (recoverLiveRewind()) return
         // Locks will be acquired on PLAYING/BUFFERING state change.
         runPlayerOp("play") { it.play() }
         // If player is already in PLAYING/BUFFERING, acquire now; otherwise wait for callback.
@@ -1289,6 +1502,8 @@ class IvsPlayerService : Service() {
             engine = "AmazonIVS",
             details = "channel=$channelName state=${player?.state} latency=${player?.liveLatency}ms pos=${player?.position}ms boundClients=$boundClients background=$backgroundPlaybackEnabled",
         )
+        saveLivePosition(force = true)
+        wasPlayingLive = false
         isPaused = true
         if (clearPlaybackRequest) {
             playbackRequested = false
@@ -1304,6 +1519,8 @@ class IvsPlayerService : Service() {
     }
 
     fun enterChatOnly() {
+        saveLivePosition(force = true)
+        wasPlayingLive = false
         chatOnly = true
         setBackgroundPlaybackEnabled(false)
         pause(clearPlaybackRequest = true)
@@ -1339,6 +1556,8 @@ class IvsPlayerService : Service() {
     }
 
     fun stopPlayback() {
+        saveLivePosition(force = true)
+        clearLivePositionTracking()
         watchPlaybackActive = false
         UsagePing.notePlaybackEnded(KickLivePlayback.ENGINE_IVS)
         DiagnosticLogger.logPause(
@@ -1878,6 +2097,9 @@ class IvsPlayerService : Service() {
     }
 
     override fun onDestroy() {
+        recoveryScope.cancel()
+        saveLivePosition(force = true)
+        clearLivePositionTracking()
         playerHandler.removeCallbacks(sleepTimerAction)
         destroying = true
         watchPlaybackActive = false

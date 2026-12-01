@@ -97,7 +97,7 @@ class ChatAdapter(
     private val replyModeClickListener: ((ChatMessage) -> Unit)?,
     private val imageClickListener: ((String?, String?, String?, Boolean?, Int?, Boolean?, String?) -> Unit)?,
     private var messageSpacingDp: Int = DEFAULT_MESSAGE_SPACING_DP,
-    private var dimPendingMessages: Boolean = true,
+    private var dimPendingMessages: Boolean = false,
 ) : RecyclerView.Adapter<ChatAdapter.ViewHolder>() {
 
     var currentList: List<ChatMessage> = emptyList()
@@ -173,9 +173,7 @@ class ChatAdapter(
             if (exactIdx != -1) {
                 exactIdx
             } else {
-                previous.indexOfFirst { old ->
-                    old.isPending && !firstNew.isPending && old.isReply == firstNew.isReply
-                }
+                previous.indexOfFirst { old -> isPendingIdUpgrade(old, firstNew) }
             }
         }
         if (removed < 0) return false
@@ -187,7 +185,7 @@ class ChatAdapter(
             val new = list[i]
             if (old === new) continue
             val sameSlotUpdate = (old.id != null && old.id == new.id && old.isReply == new.isReply) ||
-                (old.isPending && !new.isPending && old.isReply == new.isReply)
+                isPendingIdUpgrade(old, new)
             if (!sameSlotUpdate) return false
             if (changedIndices == null) changedIndices = mutableListOf()
             changedIndices.add(i)
@@ -199,6 +197,13 @@ class ChatAdapter(
         if (list.size > retained) notifyItemRangeInserted(retained, list.size - retained)
         commitCallback?.run()
         return true
+    }
+
+    private fun isPendingIdUpgrade(old: ChatMessage, new: ChatMessage): Boolean {
+        if (old.isReply != new.isReply || new.isPending) return false
+        val oldPending = old.isPending || old.id?.startsWith("pending") == true
+        val newPendingId = new.id?.startsWith("pending") == true
+        return oldPending && !newPendingId
     }
 
     init {
@@ -243,7 +248,7 @@ class ChatAdapter(
         val animatedEmoteFps: Int,
         val enableOverlayEmotes: Boolean,
         val messageSpacingDp: Int = DEFAULT_MESSAGE_SPACING_DP,
-        val dimPendingMessages: Boolean = true,
+        val dimPendingMessages: Boolean = false,
     )
 
     private fun renderConfigSignature(): Long {

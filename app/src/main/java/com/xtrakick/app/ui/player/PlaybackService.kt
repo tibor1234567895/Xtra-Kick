@@ -70,6 +70,7 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import dagger.Lazy
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,9 +87,11 @@ import java.net.Proxy
 import java.net.ProxySelector
 import java.net.SocketAddress
 import java.net.URI
+import java.util.Locale
 import java.util.Timer
 import java.util.concurrent.ExecutorService
 import javax.inject.Inject
+import javax.inject.Singleton
 import kotlin.concurrent.schedule
 import kotlin.concurrent.scheduleAtFixedRate
 
@@ -198,6 +201,7 @@ internal fun playbackControllerConnection(
             add(SessionCommand(PlaybackService.GET_MEDIA_PLAYLIST, Bundle.EMPTY))
             add(SessionCommand(PlaybackService.GET_MULTIVARIANT_PLAYLIST, Bundle.EMPTY))
             add(SessionCommand(PlaybackService.UPDATE_CHANNEL_LOGO, Bundle.EMPTY))
+            add(SessionCommand(PlaybackService.UPDATE_STREAM_METADATA, Bundle.EMPTY))
             add(SessionCommand(PlaybackService.SET_PIP_DISMISSED_BACKGROUND_AUDIO, Bundle.EMPTY))
         }
     }.build()
@@ -239,7 +243,59 @@ internal fun handleMediaButtonEvent(player: Player, intent: Intent): Boolean {
     return false
 }
 
-internal class PlaybackPositionWriter(private val scope: CoroutineScope) {
+// Estimates the VOD position matching the live edge the user is watching: time elapsed
+// since the broadcast started minus the distance behind the live edge. The result can
+// overshoot by the end-to-end pipeline latency (encode + CDN), which the client cannot
+// observe, so a resume may land a few seconds ahead of the last rendered frame — the
+// overshoot stays at the latency-target scale, typically a few seconds at most.
+internal fun resolveLiveVodPositionMs(
+    startedAtMs: Long,
+    nowMs: Long = System.currentTimeMillis(),
+    behindLiveMs: Long = 0L,
+    isLiveRewound: Boolean = false,
+    rewoundPositionMs: Long? = null,
+): Long? {
+    if (isLiveRewound) {
+        return rewoundPositionMs?.takeIf { it >= 0L }
+    }
+    if (startedAtMs <= 0L || nowMs <= startedAtMs) return null
+    val offsetMs = behindLiveMs.takeIf { it > 0L } ?: 0L
+    return (nowMs - startedAtMs - offsetMs).takeIf { it > 0L }
+}
+
+internal data class LivePlaybackSample(val capturedAtMs: Long, val behindLiveMs: Long) {
+    fun positionFrom(startedAtMs: Long): Long? =
+        resolveLiveVodPositionMs(startedAtMs, capturedAtMs, behindLiveMs)
+}
+
+// Same-broadcast metadata refreshes can jitter the parsed start time by a few hundred
+// milliseconds; under one second still counts as the same stream.
+internal fun isDifferentLivestream(
+    currentId: String?,
+    currentStart: Long?,
+    incomingId: String?,
+    incomingStart: Long?,
+): Boolean {
+    if (currentId?.toLongOrNull() != null && incomingId?.toLongOrNull() != null) {
+        return currentId != incomingId
+    }
+    return currentStart != null && incomingStart != null &&
+        kotlin.math.abs(currentStart - incomingStart) >= 1_000L
+}
+
+internal fun hasMatchingLivestreamIdentity(
+    currentId: String?,
+    currentStart: Long?,
+    incomingId: String?,
+    incomingStart: Long?,
+): Boolean {
+    if (isDifferentLivestream(currentId, currentStart, incomingId, incomingStart)) return false
+    return (currentId != null && currentId == incomingId) ||
+        (currentStart != null && incomingStart != null)
+}
+
+@Singleton
+class PlaybackPositionWriter @Inject constructor(private val scope: CoroutineScope) {
     private var tail: Job? = null
 
     @Synchronized
@@ -247,7 +303,13 @@ internal class PlaybackPositionWriter(private val scope: CoroutineScope) {
         val previous = tail
         return scope.launch {
             previous?.join()
-            write()
+            try {
+                write()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                DiagnosticLogger.w("PlaybackPositionWriter", "Failed to save playback position", e)
+            }
         }.also { tail = it }
     }
 }
@@ -300,9 +362,8 @@ class PlaybackService : MediaSessionService() {
     var trustManager: javax.net.ssl.X509TrustManager? = null
 
     @Inject
-    lateinit var applicationScope: CoroutineScope
+    lateinit var positionWriter: PlaybackPositionWriter
 
-    private val positionWriter by lazy { PlaybackPositionWriter(applicationScope) }
     private var mediaSession: MediaSession? = null
     private var notificationIsLive = false
     private var dynamicsProcessing: DynamicsProcessing? = null
@@ -314,12 +375,186 @@ class PlaybackService : MediaSessionService() {
     private var currentVideoIdString: String? = null
     private var currentVideoUuid: String? = null
     private var currentVideoRecordId: String? = null
+    private var rewindChannelLogin: String? = null
+    private var rewindStartedAt: String? = null
+    internal var pendingVideoRestorePositionMs: Long? = null
+    internal var pendingVideoRestoreIsLive: Boolean = false
+    private var currentLivestreamId: String? = null
+    private var currentLivestreamUrl: String? = null
+    private var currentChannelLogin: String? = null
+    private var currentStreamStartedAtMs: Long = 0L
+    private var isCurrentItemLiveStream = false
+    private var hasPlayedCurrentStream = false
+    private var wasPlayingLive = false
+    private var lastLivePlaybackSample: LivePlaybackSample? = null
+    private var lastLiveWatchedPositionMs: Long? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun clearCurrentVideo() {
+        liveRewindRecovery.cancel()
+        rewindChannelLogin = null
+        rewindStartedAt = null
+        pendingVideoRestorePositionMs = null
         videoId = null
         currentVideoIdString = null
         currentVideoUuid = null
         currentVideoRecordId = null
+    }
+
+    internal val videoRestoreListener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED)) {
+                clampVideoRestore(player)
+            }
+            if (events.containsAny(Player.EVENT_PLAYBACK_STATE_CHANGED, Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_POSITION_DISCONTINUITY)) {
+                if (events.contains(Player.EVENT_POSITION_DISCONTINUITY)) liveRewindRecovery.cancel()
+                recoverLiveRewind(player)
+            }
+        }
+    }
+
+    internal fun recoverLiveRewind(player: Player) {
+        val login = rewindChannelLogin
+        if (login == null || !player.playWhenReady || player.playbackState != Player.STATE_ENDED) {
+            liveRewindRecovery.cancel()
+            return
+        }
+        val uri = player.currentMediaItem?.localConfiguration?.uri ?: return
+        val videoId = currentVideoIdString
+        val position = player.currentPosition
+        liveRewindRecovery.start(login, videoId, rewindStartedAt, position,
+            shouldRecover = {
+                rewindChannelLogin == login && currentVideoIdString == videoId &&
+                    player.currentMediaItem?.localConfiguration?.uri == uri &&
+                    player.playWhenReady && player.playbackState == Player.STATE_ENDED &&
+                    kotlin.math.abs(player.currentPosition - position) < 1_000L
+            },
+            reload = { url, resumePosition ->
+                val exoPlayer = player as? ExoPlayer ?: return@start
+                exoPlayer.setMediaSource(recordingMediaSource(url, player.mediaMetadata), resumePosition)
+                exoPlayer.prepare()
+            },
+        )
+    }
+
+    private fun recordingMediaSource(uri: String?, metadata: MediaMetadata): HlsMediaSource =
+        HlsMediaSource.Factory(DefaultDataSource.Factory(this, buildHttpDataSourceFactory()))
+            .setPlaylistParserFactory(CustomHlsPlaylistParserFactory())
+            .createMediaSource(MediaItem.Builder().setMediaId(uri.orEmpty()).setUri(uri?.toUri()).setMediaMetadata(metadata).build())
+
+    private fun clampVideoRestore(player: Player) {
+        val position = pendingVideoRestorePositionMs ?: return
+        val duration = player.duration.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: return
+        pendingVideoRestorePositionMs = null
+        if (position >= duration) player.seekTo(if (pendingVideoRestoreIsLive) (duration - 1000L).coerceAtLeast(0L) else 0L)
+    }
+
+    private fun clearCurrentLiveStream() {
+        currentLivestreamId = null
+        currentLivestreamUrl = null
+        currentChannelLogin = null
+        currentStreamStartedAtMs = 0L
+        isCurrentItemLiveStream = false
+        hasPlayedCurrentStream = false
+        wasPlayingLive = false
+        lastLivePlaybackSample = null
+        lastLiveWatchedPositionMs = null
+    }
+
+    private fun clearAllTrackedPositions() {
+        clearCurrentLiveStream()
+        clearCurrentVideo()
+        offlineVideoId = null
+        lastSavedPosition = null
+    }
+
+    internal fun handleStartStreamTracking(livestreamId: String?, channelLogin: String?, startedAtMs: Long, url: String? = null) {
+        val newLivestreamId = livestreamId?.takeIf { it.isNotBlank() }
+        val newChannelLogin = channelLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        val newStartedAt = startedAtMs.takeIf { it > 0L }
+        val currentStartedAt = currentStreamStartedAtMs.takeIf { it > 0L }
+        val sameSource = url == currentLivestreamUrl &&
+            !isDifferentLivestream(currentLivestreamId, currentStartedAt, newLivestreamId, newStartedAt)
+        val sameBroadcast = hasMatchingLivestreamIdentity(currentLivestreamId, currentStartedAt, newLivestreamId, newStartedAt)
+        val isSameLiveStream = isCurrentItemLiveStream && newChannelLogin == currentChannelLogin && (sameSource || sameBroadcast)
+        if (!isSameLiveStream) {
+            savePosition()
+            clearCurrentLiveStream()
+        }
+        clearCurrentVideo()
+        offlineVideoId = null
+        lastSavedPosition = null
+        isCurrentItemLiveStream = true
+        currentChannelLogin = newChannelLogin
+        currentLivestreamUrl = url
+        if (newLivestreamId != null) {
+            currentLivestreamId = newLivestreamId
+        }
+        if (startedAtMs > 0L) {
+            currentStreamStartedAtMs = startedAtMs
+        }
+    }
+
+    internal fun handleLivePlayingStateChanged(isPlaying: Boolean, player: Player?) {
+        if (isPlaying) {
+            if (isCurrentItemLiveStream) {
+                hasPlayedCurrentStream = true
+                wasPlayingLive = true
+                if (player != null) captureLiveWatchedPosition(player)
+            }
+        } else if (wasPlayingLive) {
+            if (player != null) captureLiveWatchedPosition(player)
+            wasPlayingLive = false
+        }
+    }
+
+    internal fun applyStreamMetadataUpdate(
+        expectedChannelLogin: String?,
+        livestreamId: String?,
+        startedAtMs: Long,
+        player: Player?,
+    ) {
+        if (!isCurrentItemLiveStream || !matchesActiveChannel(expectedChannelLogin)) return
+        val cleanId = livestreamId?.takeIf { it.isNotBlank() }
+        val validStartedAt = startedAtMs.takeIf { it > 0L }
+        if (isDifferentLivestream(currentLivestreamId, currentStreamStartedAtMs.takeIf { it > 0L }, cleanId, validStartedAt)) return
+        val updatedId = cleanId ?: currentLivestreamId
+        val updatedStart = validStartedAt ?: currentStreamStartedAtMs
+        if (updatedId == currentLivestreamId && updatedStart == currentStreamStartedAtMs) return
+        currentLivestreamId = updatedId
+        currentStreamStartedAtMs = updatedStart
+        if (hasPlayedCurrentStream) {
+            if (player?.isPlaying == true) {
+                captureLiveWatchedPosition(player)
+                startSavePositionTimerIfNeeded()
+            }
+            savePosition()
+        }
+    }
+
+    private fun matchesActiveChannel(expectedChannelLogin: String?): Boolean {
+        return expectedChannelLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } == currentChannelLogin
+    }
+
+    private fun startSavePositionTimerIfNeeded() {
+        val trackable = videoId != null || currentVideoIdString != null || offlineVideoId != null ||
+            (isCurrentItemLiveStream && (currentLivestreamId != null || currentStreamStartedAtMs > 0L))
+        if (savePositionTimer == null && trackable) {
+            savePositionTimer = Timer().apply {
+                scheduleAtFixedRate(30000, 30000) {
+                    mainHandler.post {
+                        updateSavedPosition()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun captureLiveWatchedPosition(player: Player): Long? {
+        if (!isCurrentItemLiveStream) return null
+        val sample = LivePlaybackSample(System.currentTimeMillis(), player.currentLiveOffset)
+        lastLivePlaybackSample = sample
+        return sample.positionFrom(currentStreamStartedAtMs)?.also { lastLiveWatchedPositionMs = it }
     }
     private var playbackUsageId: String? = null
     private var offlineVideoId: Int? = null
@@ -330,6 +565,12 @@ class PlaybackService : MediaSessionService() {
     private var savePositionTimer: Timer? = null
     private var idleStopTimer: Timer? = null
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val liveRewindRecovery by lazy {
+        LiveRewindRecovery(recoveryScope) { login, id, start ->
+            kickRepository.getLiveVodInfo(login, id, start, includeDuration = true)
+        }
+    }
     private val watchOwner by lazy {        KickViewerWatchOwner(
             kickRepository = kickRepository,
             trustManager = trustManager,
@@ -444,6 +685,7 @@ class PlaybackService : MediaSessionService() {
         logBufferDebug(
             "PlaybackService created with latency=${LiveLatencySettings.describe(activeLatencyConfig)}"
         )
+        player.addListener(videoRestoreListener)
         player.addListener(
             object : Player.Listener {
                 override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
@@ -513,17 +755,11 @@ class PlaybackService : MediaSessionService() {
                         backgroundPrepareRetryCount = 0
                         startKickViewerWatchIfNeeded()
                         stopIdleTimer()
-                        if (savePositionTimer == null && (videoId != null || offlineVideoId != null)) {
-                            savePositionTimer = Timer().apply {
-                                scheduleAtFixedRate(30000, 30000) {
-                                    Handler(Looper.getMainLooper()).post {
-                                        updateSavedPosition()
-                                    }
-                                }
-                            }
-                        }
+                        handleLivePlayingStateChanged(isPlaying = true, player = player)
+                        startSavePositionTimerIfNeeded()
                     } else {
                         UsagePing.noteWatchStopped(this@PlaybackService)
+                        handleLivePlayingStateChanged(isPlaying = false, player = player)
                         if (!player.playWhenReady || player.playbackState != Player.STATE_BUFFERING) {
                             stopKickViewerWatch()
                         }
@@ -543,6 +779,8 @@ class PlaybackService : MediaSessionService() {
                     }
                     if (httpCode == 404 && videoId == null && offlineVideoId == null) {
                         DiagnosticLogger.w(TAG, "stream 404 terminal error in service, stopping playback")
+                        savePosition()
+                        clearCurrentLiveStream()
                         player.clearMediaItems()
                         player.stop()
                         if (!background) {
@@ -562,6 +800,7 @@ class PlaybackService : MediaSessionService() {
                         // immediate teardown instead. VOD/offline playback is excluded:
                         // those keep the old behavior (fragment-side handling only).
                         DiagnosticLogger.w(TAG, "foreground live playerError terminal, stopping foreground service")
+                        savePosition()
                         pauseAllPlayersAndStopSelf()
                         return
                     }
@@ -604,6 +843,7 @@ class PlaybackService : MediaSessionService() {
                                 TAG,
                                 "background playerError recovery exhausted after $backgroundPrepareRetryCount prepare() retries, stopping playback"
                             )
+                            savePosition()
                             pauseAllPlayersAndStopSelf()
                             return
                         }
@@ -707,8 +947,12 @@ class PlaybackService : MediaSessionService() {
                                     clearActiveLiveChannel()
                                 }
                                 stopIdleTimer()
-                                clearCurrentVideo()
-                                offlineVideoId = null
+                                handleStartStreamTracking(
+                                    livestreamId = customCommand.customExtras.getString(LIVESTREAM_ID),
+                                    channelLogin = customCommand.customExtras.getString(CHANNEL_LOGIN),
+                                    startedAtMs = customCommand.customExtras.getLong(STREAM_STARTED_AT_MS, 0L),
+                                    url = uri,
+                                )
                                 // A new stream gets its own full retry budget: a partial
                                 // count from the previous stream must not shorten it.
                                 backgroundPrepareRetryCount = 0
@@ -802,6 +1046,8 @@ class PlaybackService : MediaSessionService() {
                                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                             }
                             START_VIDEO -> {
+                                liveRewindRecovery.cancel()
+                                pendingVideoRestorePositionMs = null
                                 val uri = customCommand.customExtras.getString(URI)
                                 val title = customCommand.customExtras.getString(TITLE)
                                 val channelName = customCommand.customExtras.getString(CHANNEL_NAME)
@@ -822,40 +1068,31 @@ class PlaybackService : MediaSessionService() {
                                 prefs().edit { putString(AppConstants.LAST_PLAYBACK_ENGINE, "media3") }
                                 clearActiveLiveChannel()
                                 stopIdleTimer()
+                                if (!isSameVideo) {
+                                    savePosition()
+                                    lastSavedPosition = null
+                                }
+                                clearCurrentLiveStream()
                                 videoId = newId
                                 currentVideoIdString = newIdString
                                 currentVideoUuid = customCommand.customExtras.getString(VIDEO_UUID)
                                 currentVideoRecordId = customCommand.customExtras.getString(VIDEO_RECORD_ID)
+                                val liveRecording = customCommand.customExtras.getBoolean(LIVE_RECORDING)
+                                rewindChannelLogin = customCommand.customExtras.getString(CHANNEL_LOGIN).takeIf { liveRecording }
+                                rewindStartedAt = customCommand.customExtras.getString(STREAM_STARTED_AT)
                                 offlineVideoId = null
                                 // A new item gets its own full retry budget.
                                 if (backgroundPrepareRetryCount > 0) backgroundPrepareRetryCount = 0
-                                player.setMediaSource(
-                                    HlsMediaSource.Factory(
-                                        DefaultDataSource.Factory(
-                                            this@PlaybackService,
-                                            buildHttpDataSourceFactory()
-                                        )
-                                    ).apply {
-                                        setPlaylistParserFactory(CustomHlsPlaylistParserFactory())
-                                    }.createMediaSource(
-                                        MediaItem.Builder().apply {
-                                            setMediaId(uri.orEmpty())
-                                            setUri(uri?.toUri())
-                                            setMediaMetadata(
-                                                MediaMetadata.Builder().apply {
-                                                    setTitle(title)
-                                                    setArtist(channelName)
-                                                    setArtworkUri(channelLogo?.toUri())
-                                                }.build()
-                                            )
-                                        }.build()
-                                    )
-                                )
+                                player.setMediaSource(recordingMediaSource(uri, MediaMetadata.Builder()
+                                    .setTitle(title).setArtist(channelName).setArtworkUri(channelLogo?.toUri()).build()))
                                 session.player.volume = prefs().getInt(AppConstants.PLAYER_VOLUME, 100) / 100f
                                 session.player.setPlaybackSpeed(prefs().getFloat(AppConstants.PLAYER_SPEED, 1f))
                                 session.player.prepare()
                                 session.player.playWhenReady = true
                                 session.player.seekTo(position)
+                                pendingVideoRestorePositionMs = position.takeIf { it > 0L }
+                                pendingVideoRestoreIsLive = customCommand.customExtras.getBoolean(LIVE_RECORDING)
+                                clampVideoRestore(session.player)
                                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                             }
                             START_CLIP -> {
@@ -865,8 +1102,11 @@ class PlaybackService : MediaSessionService() {
                                 val channelName = customCommand.customExtras.getString(CHANNEL_NAME)
                                 val channelLogo = customCommand.customExtras.getString(CHANNEL_LOGO)
                                 watchOwner.clearMetadata()
+                                savePosition()
+                                clearCurrentLiveStream()
                                 clearCurrentVideo()
                                 offlineVideoId = null
+                                lastSavedPosition = null
                                 prefs().edit { putString(AppConstants.LAST_PLAYBACK_ENGINE, "media3") }
                                 clearActiveLiveChannel()
                                 stopIdleTimer()
@@ -925,6 +1165,11 @@ class PlaybackService : MediaSessionService() {
                                 prefs().edit { putString(AppConstants.LAST_PLAYBACK_ENGINE, "media3") }
                                 clearActiveLiveChannel()
                                 stopIdleTimer()
+                                if (offlineVideoId != newId) {
+                                    savePosition()
+                                    lastSavedPosition = null
+                                }
+                                clearCurrentLiveStream()
                                 clearCurrentVideo()
                                 offlineVideoId = newId
                                 // A new item gets its own full retry budget.
@@ -967,6 +1212,15 @@ class PlaybackService : MediaSessionService() {
                                 }
                                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                             }
+                            UPDATE_STREAM_METADATA -> {
+                                applyStreamMetadataUpdate(
+                                    expectedChannelLogin = customCommand.customExtras.getString(CHANNEL_LOGIN),
+                                    livestreamId = customCommand.customExtras.getString(LIVESTREAM_ID),
+                                    startedAtMs = customCommand.customExtras.getLong(STREAM_STARTED_AT_MS, 0L),
+                                    player = session.player,
+                                )
+                                Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                            }
                             TOGGLE_DYNAMICS_PROCESSING -> {
                                 if (dynamicsProcessing?.enabled == true) {
                                     dynamicsProcessing?.enabled = false
@@ -989,6 +1243,7 @@ class PlaybackService : MediaSessionService() {
                                 watchOwner.clearMetadata()
                                 clearActiveLiveChannel()
                                 savePosition()
+                                clearAllTrackedPositions()
                                 stopIdleTimer()
                                 session.player.clearMediaItems()
                                 session.player.stop()
@@ -1111,44 +1366,49 @@ class PlaybackService : MediaSessionService() {
         dynamicsProcessing = createVoiceCompressorDynamicsProcessing(audioSessionId, TAG)
     }
 
-    private fun savePosition() {
-        mediaSession?.player?.let { player ->
-            if (!player.currentTracks.isEmpty && prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
-                val position = player.currentPosition
-                val vid = currentVideoIdString
-                val saved = vid?.let { VideoPosition(it, position, currentVideoUuid) }
-                val otherIds = listOfNotNull(currentVideoRecordId)
-                val offId = offlineVideoId
-                positionWriter.enqueue {
-                    if (saved != null) {
-                        playerRepository.saveVideoPosition(saved, otherIds)
-                    } else if (offId != null) {
-                        offlineRepository.updateVideoPosition(offId, position)
-                    }
-                }
-            }
-        }
+    private fun savePosition() = persistPosition(force = true)
+
+    private fun updateSavedPosition() = persistPosition(force = false)
+
+    private fun shouldSkipPeriodicSave(force: Boolean, position: Long): Boolean {
+        val savedPosition = lastSavedPosition
+        return !force && savedPosition != null && position - savedPosition in 0..2000
     }
 
-    private fun updateSavedPosition() {
-        mediaSession?.player?.let { player ->
-            if (!player.currentTracks.isEmpty && prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) {
-                val currentPosition = player.currentPosition
-                val savedPosition = lastSavedPosition
-                if (savedPosition == null || currentPosition - savedPosition !in 0..2000) {
-                    lastSavedPosition = currentPosition
-                    val saved = currentVideoIdString?.let { VideoPosition(it, currentPosition, currentVideoUuid) }
-                    val otherIds = listOfNotNull(currentVideoRecordId)
-                    val offId = offlineVideoId
-                    positionWriter.enqueue {
-                        if (saved != null) {
-                            playerRepository.saveVideoPosition(saved, otherIds)
-                        } else if (offId != null) {
-                            offlineRepository.updateVideoPosition(offId, currentPosition)
-                        }
-                    }
+    private fun persistPosition(force: Boolean) {
+        if (!prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) return
+        val player = mediaSession?.player
+        val vid = currentVideoIdString
+        val offId = offlineVideoId
+        if (vid != null || offId != null) {
+            if (player == null || player.currentTracks.isEmpty) return
+            val currentPosition = player.currentPosition
+            if (shouldSkipPeriodicSave(force, currentPosition)) return
+            if (!::positionWriter.isInitialized) return
+            lastSavedPosition = currentPosition
+            val saved = vid?.let { VideoPosition(it, currentPosition, currentVideoUuid) }
+            val otherIds = listOfNotNull(currentVideoRecordId)
+            positionWriter.enqueue {
+                if (saved != null && ::playerRepository.isInitialized) {
+                    playerRepository.saveVideoPosition(saved, otherIds)
+                } else if (offId != null && ::offlineRepository.isInitialized) {
+                    offlineRepository.updateVideoPosition(offId, currentPosition)
                 }
             }
+            return
+        }
+        val liveId = currentLivestreamId ?: return
+        if (!isCurrentItemLiveStream || !hasPlayedCurrentStream) return
+        val livePosition = player?.takeIf { it.isPlaying }?.let(::captureLiveWatchedPosition)
+            ?: lastLiveWatchedPositionMs
+            ?: lastLivePlaybackSample?.positionFrom(currentStreamStartedAtMs)?.also { lastLiveWatchedPositionMs = it }
+            ?: return
+        if (shouldSkipPeriodicSave(force, livePosition)) return
+        if (!::playerRepository.isInitialized || !::positionWriter.isInitialized) return
+        lastSavedPosition = livePosition
+        val saved = VideoPosition(liveId, livePosition)
+        positionWriter.enqueue {
+            playerRepository.saveVideoPosition(saved)
         }
     }
 
@@ -1163,6 +1423,7 @@ class PlaybackService : MediaSessionService() {
             watchOwner.clearMetadata()
             clearActiveLiveChannel()
             savePosition()
+            clearAllTrackedPositions()
             stopIdleTimer()
             mediaSession?.player?.run {
                 clearMediaItems()
@@ -1180,6 +1441,7 @@ class PlaybackService : MediaSessionService() {
         }
         super.onTaskRemoved(rootIntent)
         savePosition()
+        clearAllTrackedPositions()
         clearActiveLiveChannel()
         pauseAllPlayersAndStopSelf()
     }
@@ -1197,6 +1459,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        recoveryScope.cancel()
+        savePosition()
+        clearAllTrackedPositions()
         isRunning = false
         UsagePing.notePlaybackEnded(KickLivePlayback.ENGINE_EXO_ONLY)
         UsagePing.noteWatchStopped(this)
@@ -1317,6 +1582,7 @@ class PlaybackService : MediaSessionService() {
         const val GET_MEDIA_PLAYLIST = "getMediaPlaylist"
         const val GET_MULTIVARIANT_PLAYLIST = "getMultivariantPlaylist"
         const val UPDATE_CHANNEL_LOGO = "updateChannelLogo"
+        const val UPDATE_STREAM_METADATA = "updateStreamMetadata"
         const val SET_PIP_DISMISSED_BACKGROUND_AUDIO = "setPipDismissedBackgroundAudio"
         const val NOTIFICATION_SEEK_BACK = "notificationSeekBack"
         const val NOTIFICATION_SEEK_FORWARD = "notificationSeekForward"
@@ -1349,6 +1615,7 @@ class PlaybackService : MediaSessionService() {
         const val VIDEO_UUID = "videoUuid"
         const val VIDEO_RECORD_ID = "videoRecordId"
         const val FORCE_VIDEO_SEEK = "forceVideoSeek"
+        const val LIVE_RECORDING = "liveRecording"
         const val CLIP_ID = "clipId"
         const val PLAYBACK_POSITION = "playbackPosition"
         const val TITLE = "title"
@@ -1357,6 +1624,8 @@ class PlaybackService : MediaSessionService() {
         const val CHANNEL_ID = "channelId"
         const val CHANNEL_LOGIN = "channelLogin"
         const val LIVESTREAM_ID = "livestreamId"
+        const val STREAM_STARTED_AT_MS = "streamStartedAtMs"
+        const val STREAM_STARTED_AT = "streamStartedAt"
         const val IS_KICK_STREAM = "isKickStream"
         const val DURATION = "duration"
         const val NAMES = "names"

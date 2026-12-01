@@ -437,6 +437,7 @@ data class KickChatIdentityState(
     val badges: List<KickChatIdentityBadge>,
     val channelId: String = "",
     val userId: String = "",
+    val hasExplicitColor: Boolean = true,
 ) {
     companion object {
         const val MAX_BADGES_PER_CATEGORY = 4
