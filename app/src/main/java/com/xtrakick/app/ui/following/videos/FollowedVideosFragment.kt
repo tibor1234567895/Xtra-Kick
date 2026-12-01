@@ -4,6 +4,8 @@ import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.widget.FrameLayout
+import androidx.coordinatorlayout.widget.CoordinatorLayout
 import androidx.fragment.app.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -21,6 +23,8 @@ import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -32,6 +36,8 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
     private val binding get() = _binding!!
     private lateinit var videosAdapter: VideosAdapter
     private var failureSnackbar: Snackbar? = null
+    private var activeFailureMessage: Int? = null
+    private var pendingAttachListener: View.OnAttachStateChangeListener? = null
 
     override var enableNetworkCheck = false
 
@@ -55,7 +61,7 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
         initializeAdapter(binding, videosAdapter)
         binding.swipeRefresh.setOnRefreshListener { refreshContent() }
         viewLifecycleOwner.lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 launch { viewModel.videos.collectLatest { videosAdapter.submitData(it) } }
                 launch { viewModel.bookmarks.collectLatest { videosAdapter.setBookmarksList(it) } }
                 launch {
@@ -63,15 +69,19 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
                         videosAdapter.setVideoPositions(if (requireContext().prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) it else emptyList())
                     }
                 }
-                launch {
-                    viewModel.partialFailure.collectLatest { partial ->
-                        if (partial) showFailure(R.string.followed_videos_partial_failure) else failureSnackbar?.dismiss()
+            }
+        }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                try {
+                    combine(viewModel.partialFailure, videosAdapter.loadStateFlow) { partial, state ->
+                        resolveFollowedVideosFailureMessage(partial, state.refresh)
+                    }.distinctUntilChanged().collectLatest { message ->
+                        activeFailureMessage = message
+                        syncFailureSnackbar()
                     }
-                }
-                launch {
-                    videosAdapter.loadStateFlow.collectLatest { state ->
-                        if (state.refresh is LoadState.Error) showFailure(R.string.videos_load_failed)
-                    }
+                } finally {
+                    dismissFailureSnackbar()
                 }
             }
         }
@@ -83,18 +93,64 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
 
     override fun onHiddenChanged(hidden: Boolean) {
         super.onHiddenChanged(hidden)
-        if (!hidden && _binding != null) viewModel.refreshIfFollowsChanged()
+        if (hidden) {
+            dismissFailureSnackbar()
+        } else if (_binding != null) {
+            viewModel.refreshIfFollowsChanged()
+            syncFailureSnackbar()
+        }
     }
 
-    private fun showFailure(message: Int) {
-        failureSnackbar?.dismiss()
-        failureSnackbar = Snackbar.make(binding.root, message, Snackbar.LENGTH_INDEFINITE)
+    private fun syncFailureSnackbar() {
+        val message = activeFailureMessage
+        val root = _binding?.root
+        if (message == null || root == null) {
+            dismissFailureSnackbar()
+            return
+        }
+        if (!isResumed || isHidden) {
+            dismissFailureSnackbar()
+            return
+        }
+        if (!root.isAttachedToWindow) {
+            dismissFailureSnackbar()
+            val listener = object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    clearPendingAttachListener()
+                    syncFailureSnackbar()
+                }
+
+                override fun onViewDetachedFromWindow(v: View) = Unit
+            }
+            pendingAttachListener = listener
+            root.addOnAttachStateChangeListener(listener)
+            return
+        }
+        if (!hasSuitableSnackbarParent(root)) {
+            dismissFailureSnackbar()
+            return
+        }
+        dismissFailureSnackbar()
+        failureSnackbar = Snackbar.make(root, message, Snackbar.LENGTH_INDEFINITE)
             .setAction(R.string.retry) { refreshContent() }.also { it.show() }
+    }
+
+    private fun clearPendingAttachListener() {
+        val listener = pendingAttachListener ?: return
+        _binding?.root?.removeOnAttachStateChangeListener(listener)
+        pendingAttachListener = null
+    }
+
+    private fun dismissFailureSnackbar() {
+        clearPendingAttachListener()
+        failureSnackbar?.dismiss()
+        failureSnackbar = null
     }
 
     override fun refreshContent() {
         if (_binding == null) return
-        failureSnackbar?.dismiss()
+        activeFailureMessage = null
+        dismissFailureSnackbar()
         requestScrollToTopOnNextRefresh()
         viewLifecycleOwner.lifecycleScope.launch {
             followSync.applyPendingNow()
@@ -106,9 +162,24 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
     override fun onNetworkRestored() { videosAdapter.retry() }
 
     override fun onDestroyView() {
-        failureSnackbar?.dismiss()
-        failureSnackbar = null
+        dismissFailureSnackbar()
+        activeFailureMessage = null
         super.onDestroyView()
         _binding = null
     }
+}
+
+internal fun resolveFollowedVideosFailureMessage(partialFailure: Boolean, refreshState: LoadState): Int? = when {
+    refreshState is LoadState.Error -> R.string.videos_load_failed
+    partialFailure -> R.string.followed_videos_partial_failure
+    else -> null
+}
+
+internal fun hasSuitableSnackbarParent(view: View): Boolean {
+    var current: View? = view
+    while (current != null) {
+        if (current is CoordinatorLayout || current is FrameLayout) return true
+        current = current.parent as? View
+    }
+    return false
 }
