@@ -76,6 +76,7 @@
     <string name="unfollow_channel">Unfollow %s?</string>
     <string name="now_following">You\'re now following %s</string>
     <string name="unfollowed">Unfollowed %s</string>
+    <string name="kick_follow_update_failed">Could not update your follow on Kick. Try again.</string>
     <string name="yes">Yes</string>
     <string name="no">No</string>
     <string name="search">Search</string>
@@ -1064,9 +1065,7 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="open_browser_login_recommended">Open in browser (Not recommended)</string>
     <string name="loading_kick_login">Loading Kick login…</string>
     <string name="continue_with_kick">Continue with Kick</string>
-    <string name="continue_with_google">Continue with Google</string>
     <string name="sign_in_title">Sign in to Xtra-Kick</string>
-    <string name="google_sign_in_failed">Google sign-in failed. Try again or use Kick login.</string>
     <string name="logout_clear_follows_title">Clear local follows?</string>
     <string name="logout_clear_follows_message">Channels you follow locally in the app can be removed when you log out.</string>
     <string name="logout_follows_clear">Clear</string>
@@ -1386,4 +1385,5 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="clip_sort_recent_limit">Date and duration sort up to %d recent clips in the selected period.</string>
     <string name="cd_scroll_to_top">Scroll to top</string>
     <string name="followed_videos_partial_failure">Some channels could not be refreshed. Showing available videos.</string>
+    <string name="kick_follow_update_failed_channel">Could not update follow for %1$s.</string>
 </resources>

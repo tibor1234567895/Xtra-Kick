@@ -1050,9 +1050,7 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="open_browser_login_recommended">Abrir no navegador (não recomendado)</string>
     <string name="loading_kick_login">Carregando login do Kick…</string>
     <string name="continue_with_kick">Continuar com o Kick</string>
-    <string name="continue_with_google">Continuar com o Google</string>
     <string name="sign_in_title">Entrar no Xtra-Kick</string>
-    <string name="google_sign_in_failed">Não foi possível entrar com o Google. Tente novamente ou use o login do Kick.</string>
     <string name="logout_clear_follows_title">Limpar canais seguidos localmente?</string>
     <string name="logout_clear_follows_message">Os canais que você segue localmente no app podem ser removidos ao sair da conta.</string>
     <string name="logout_follows_clear">Limpar</string>
@@ -1367,4 +1365,6 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="clip_sort_recent_limit">A ordenação por data ou duração inclui até %d clipes recentes do período selecionado.</string>
     <string name="cd_scroll_to_top">Voltar ao topo</string>
     <string name="followed_videos_partial_failure">Não foi possível atualizar alguns canais. Exibindo os vídeos disponíveis.</string>
+    <string name="kick_follow_update_failed">Não foi possível atualizar o seguimento na Kick. Tente novamente.</string>
+    <string name="kick_follow_update_failed_channel">Não foi possível atualizar o acompanhamento de %1$s.</string>
 </resources>

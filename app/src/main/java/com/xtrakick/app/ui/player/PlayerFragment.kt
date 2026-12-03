@@ -3,7 +3,9 @@ package com.xtrakick.app.ui.player
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.view.animation.Animation
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.RotateAnimation
 import android.annotation.SuppressLint
 import android.app.KeyguardManager
 import android.app.PendingIntent
@@ -2219,7 +2221,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                     } else if (!isKickLoggedIn) {
                                         executeSaveFollow(false)
                                     } else if (isRemembered) {
-                                        executeSaveFollow(setting == 0)
+                                        executeSaveFollow(prefs.getString(AppConstants.UI_FOLLOW_BUTTON, "0") == "0")
                                     } else {
                                         showFollowChoiceBottomSheet()
                                     }
@@ -2240,6 +2242,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                         follow.tag = it
                                         follow.contentDescription = getString(if (it) R.string.unfollow else R.string.follow)
                                         updateChatOnlyInfo()
+                                        if (viewModel.followSyncing.value) return@collectLatest
                                         if (it) {
                                             follow.setImageResource(R.drawable.baseline_favorite_black_24)
                                             if (wasFollowing == false) {
@@ -2265,6 +2268,23 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                         }
                         viewLifecycleOwner.lifecycleScope.launch {
                             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                                viewModel.followSyncing.collectLatest { syncing ->
+                                    if (syncing) {
+                                        startFollowSpin(follow)
+                                        follow.setImageResource(R.drawable.ic_follow_sync_24)
+                                    } else {
+                                        follow.clearAnimation()
+                                        follow.setImageResource(
+                                            if (viewModel.isFollowing.value == true) R.drawable.baseline_favorite_black_24
+                                            else R.drawable.baseline_favorite_border_black_24
+                                        )
+                                    }
+                                    updateChatOnlyInfo()
+                                }
+                            }
+                        }
+                        viewLifecycleOwner.lifecycleScope.launch {
+                            repeatOnLifecycle(Lifecycle.State.STARTED) {
                                 viewModel.followsChanged.collectLatest {
                                     refreshFollowStatus()
                                 }
@@ -2283,19 +2303,11 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                             repeatOnLifecycle(Lifecycle.State.STARTED) {
                                 viewModel.follow.collectLatest { pair ->
                                     if (pair != null) {
-                                        val following = pair.first
                                         val errorMessage = pair.second
-                                        if (!errorMessage.isNullOrBlank()) {
+                                        if (errorMessage != null) {
                                             Toast.makeText(requireContext(), errorMessage, Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            if (following) {
-                                                Toast.makeText(requireContext(), getString(R.string.now_following, displayName), Toast.LENGTH_SHORT).show()
-                                                if (!NotificationPermissionHelper.hasPermission(requireContext())) {
-                                                    (activity as? MainActivity)?.requestNotificationPermissionWithPrimer()
-                                                }
-                                            } else {
-                                                Toast.makeText(requireContext(), getString(R.string.unfollowed, displayName), Toast.LENGTH_SHORT).show()
-                                            }
+                                        } else if (pair.first && !NotificationPermissionHelper.hasPermission(requireContext())) {
+                                            (activity as? MainActivity)?.requestNotificationPermissionWithPrimer()
                                         }
                                         viewModel.follow.value = null
                                     }
@@ -2593,9 +2605,23 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             binding.chatOnlyUptime.start()
         } else binding.chatOnlyUptime.stop()
         binding.chatOnlyFollow.isVisible = controls.follow.isVisible
-        binding.chatOnlyFollow.setImageResource(
-            if (viewModel.isFollowing.value == true) R.drawable.baseline_favorite_black_24 else R.drawable.baseline_favorite_border_black_24
-        )
+        if (viewModel.followSyncing.value) {
+            binding.chatOnlyFollow.setImageResource(R.drawable.ic_follow_sync_24)
+            startFollowSpin(binding.chatOnlyFollow)
+        } else {
+            binding.chatOnlyFollow.clearAnimation()
+            binding.chatOnlyFollow.setImageResource(
+                if (viewModel.isFollowing.value == true) R.drawable.baseline_favorite_black_24 else R.drawable.baseline_favorite_border_black_24
+            )
+        }
+    }
+
+    private fun startFollowSpin(view: View) {
+        view.clearAnimation()
+        val spin = RotateAnimation(0f, 720f, RotateAnimation.RELATIVE_TO_SELF, 0.5f, RotateAnimation.RELATIVE_TO_SELF, 0.5f)
+        spin.duration = 1000L
+        spin.repeatCount = Animation.INFINITE
+        view.startAnimation(spin)
     }
 
     fun setResizeMode() {

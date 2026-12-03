@@ -189,7 +189,7 @@ class FollowedVideosRepositoryTest {
             "livestream":{"id":140853209},
             "source":"https://stream.kick.com/vod/master.m3u8","duration":35443000
         }"""
-        val video = kick.getVideoById(uuid)!!
+        val video = kick.getVideoById(uuid, channelId = "668")!!
         assertEquals("140853209", video.id)
         assertEquals("136551024", video.videoRecordId)
         for (oldId in listOf("140853209", "136551024")) {

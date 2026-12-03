@@ -14,6 +14,7 @@ import com.xtrakick.app.model.ui.Video
 import com.xtrakick.app.repository.BookmarksRepository
 import com.xtrakick.app.repository.KickPublicApiRepository
 import com.xtrakick.app.repository.KickRepository
+import com.xtrakick.app.repository.KickFollowActions
 import com.xtrakick.app.repository.LocalFollowChannelRepository
 import com.xtrakick.app.repository.NotificationUsersRepository
 import com.xtrakick.app.repository.OfflineRepository
@@ -50,6 +51,7 @@ class PlayerViewModel @Inject constructor(
     private val bookmarksRepository: BookmarksRepository,
     private val offlineRepository: OfflineRepository,
     private val positionWriter: PlaybackPositionWriter,
+    private val followActions: KickFollowActions,
 ) : ViewModel() {
 
     val integrity = MutableStateFlow<String?>(null)
@@ -157,7 +159,13 @@ class PlayerViewModel @Inject constructor(
     private val _isFollowing = MutableStateFlow<Boolean?>(null)
     val isFollowing: StateFlow<Boolean?> = _isFollowing
     val followsChanged = localFollowsChannel.followsChanged
-    val follow = MutableStateFlow<Pair<Boolean, String?>?>(null)
+    val follow = MutableStateFlow<Pair<Boolean, Int?>?>(null)
+    private var followAction: Job? = null
+    private var followStateJob: Job? = null
+    private var followStateLogin: String? = null
+    private val _followSyncing = MutableStateFlow(false)
+    val followSyncing: StateFlow<Boolean> = _followSyncing
+    private var followSyncingJob: Job? = null
     private var loadStreamJob: Job? = null
 
     fun loadStreamResult(
@@ -591,6 +599,18 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun isFollowingChannel(userId: String?, channelId: String?, channelLogin: String?, setting: Int, networkLibrary: String?, kickWebHeaders: Map<String, String>, kickPublicApiHeaders: Map<String, String>, force: Boolean = false) {
+        followActions.prepare()
+        if (!channelLogin.isNullOrBlank() && channelLogin != followStateLogin) {
+            followStateLogin = channelLogin
+            followStateJob?.cancel()
+            followStateJob = viewModelScope.launch {
+                localFollowsChannel.observeFollowing(channelLogin).collect { _isFollowing.value = it }
+            }
+            followSyncingJob?.cancel()
+            followSyncingJob = viewModelScope.launch {
+                localFollowsChannel.observeKickFollowPending(channelLogin).collect { _followSyncing.value = it }
+            }
+        }
         if (force || _isFollowing.value == null) {
             viewModelScope.launch {
                 try {
@@ -599,17 +619,11 @@ class PlayerViewModel @Inject constructor(
                     }
                     val login = channelLogin ?: (channelId?.takeIf { it.any { c -> c.isLetter() } })
                     if (_isFollowing.value != true && !login.isNullOrBlank() && kickRepository.hasKickAccountFollowCapability()) {
-                        kickRepository.getKickAccountFollowState(login)?.let { kickFollows ->
-                            if (kickFollows) {
-                                _isFollowing.value = true
-                                localFollowsChannel.upsertLocalFollow(
-                                    userId = channelId,
-                                    userLogin = login,
-                                    userName = stream.value?.channelName,
-                                    channelLogo = stream.value?.channelLogo ?: stream.value?.user?.profileImageUrl,
-                                    sourceMask = AppConstants.FOLLOW_SOURCE_MASK_KICK
-                                )
-                            }
+                        val item = LocalFollowChannel(channelId, login, stream.value?.channelName,
+                            stream.value?.channelLogo ?: stream.value?.user?.profileImageUrl)
+                        followActions.refreshFollowState(item)
+                        if (channelLogin == followStateLogin) {
+                            _isFollowing.value = localFollowsChannel.getFollow(channelId, login) != null
                         }
                     }
                 } catch (e: Exception) {
@@ -620,78 +634,52 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun saveFollowChannel(userId: String?, channelId: String?, channelLogin: String?, channelName: String?, setting: Int, notificationsEnabled: Boolean, startedAt: String?, networkLibrary: String?, kickWebHeaders: Map<String, String>, enableIntegrity: Boolean, kickFollow: Boolean = true, channelLogo: String? = null) {
-        viewModelScope.launch {
+        if (followAction?.isActive == true) return
+        followAction = viewModelScope.launch {
             try {
                 val candidateKeys = listOfNotNull(channelId, channelLogin, userId).map { it.trim() }.filter { it.isNotBlank() }
                 val followId = (channelId ?: channelLogin)?.trim()?.takeIf { it.isNotBlank() } ?: candidateKeys.firstOrNull()
                 if (followId != null) {
                     val mask = if (kickFollow) {
-                        AppConstants.FOLLOW_SOURCE_MASK_KICK or AppConstants.FOLLOW_SOURCE_MASK_LOCAL
+                        AppConstants.FOLLOW_SOURCE_MASK_KICK
                     } else {
                         AppConstants.FOLLOW_SOURCE_MASK_LOCAL
                     }
                     val logo = stream.value?.channelLogo
                         ?: stream.value?.user?.profileImageUrl
                         ?: channelLogo
-                        ?: channelLogin?.let { slug ->
-                            try {
-                                val resp = kickRepository.getChannel(slug)
-                                resp.user?.profilePic ?: resp.user?.profilePicV2
-                            } catch (_: Exception) {
-                                null
-                            }
-                        }
-                    localFollowsChannel.saveFollow(LocalFollowChannel(followId, channelLogin, channelName, logo, mask))
-                    _isFollowing.value = true
+                    followActions.follow(LocalFollowChannel(followId, channelLogin, channelName, logo, mask), kickFollow)
+                    _isFollowing.value = localFollowsChannel.getFollow(followId, channelLogin) != null
                     follow.value = Pair(true, null)
-                    mirrorFollowOnKick(channelLogin, true, kickFollow)
                     // Following never touches notifications — the bell button is the only
                     // thing that arms them.
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-
+                DiagnosticLogger.w("PlayerViewModel", "saveFollowChannel failed: ${e.message}")
+                follow.value = Pair(false, R.string.kick_follow_update_failed)
             }
         }
     }
 
-    /** Best-effort mirror of the follow onto the logged-in Kick account. */
-    private fun mirrorFollowOnKick(channelLogin: String?, follow: Boolean, enabled: Boolean) {
-        val slug = channelLogin?.trim()?.takeIf { it.isNotBlank() } ?: return
-        DiagnosticLogger.i("PlayerViewModel", "mirrorFollowOnKick slug=$slug follow=$follow enabled=$enabled hasCapability=${kickRepository.hasKickAccountFollowCapability()}")
-        if (!enabled || !kickRepository.hasKickAccountFollowCapability()) return
-        viewModelScope.launch {
-            val verb = if (follow) "follow" else "unfollow"
-            DiagnosticLogger.i("PlayerViewModel", "Starting Kick account $verb for $slug...")
-            runCatching { kickRepository.setKickAccountFollow(slug, follow) }
-                .onSuccess { applied ->
-                    if (applied) {
-                        DiagnosticLogger.i("PlayerViewModel", "Kick account $verb succeeded for $slug")
-                    } else {
-                        DiagnosticLogger.w("PlayerViewModel", "Kick account $verb returned a negative status for $slug")
-                    }
-                }
-                .onFailure {
-                    DiagnosticLogger.w("PlayerViewModel", "Kick account $verb failed for $slug: ${it.message}")
-                }
-        }
-    }
-
     fun deleteFollowChannel(userId: String?, channelId: String?, channelLogin: String?, setting: Int, networkLibrary: String?, kickWebHeaders: Map<String, String>, enableIntegrity: Boolean, kickFollow: Boolean = true) {
-        viewModelScope.launch {
+        if (followAction?.isActive == true) return
+        followAction = viewModelScope.launch {
             try {
                 val candidateKeys = listOfNotNull(channelId, channelLogin, userId).map { it.trim() }.filter { it.isNotBlank() }
                 val followId = (channelId ?: channelLogin)?.trim()?.takeIf { it.isNotBlank() }
                 if (followId != null) {
-                    val existing = localFollowsChannel.getFollow(channelId, channelLogin)
-                    val wasKickFollow = existing?.isKickFollow == true || (kickFollow && kickRepository.hasKickAccountFollowCapability())
-                    existing?.let { localFollowsChannel.deleteFollow(it) }
-                    _isFollowing.value = false
+                    val queued = followActions.unfollow(LocalFollowChannel(followId, channelLogin, stream.value?.channelName), kickFollow)
+                    _isFollowing.value = localFollowsChannel.getFollow(followId, channelLogin) != null
                     follow.value = Pair(false, null)
-                    mirrorFollowOnKick(channelLogin, false, wasKickFollow)
-                    notificationUsersRepository.disableNotificationsForChannel(candidateKeys)
+                    if (!queued) notificationUsersRepository.disableNotificationsForChannel(candidateKeys)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 DiagnosticLogger.w("PlayerViewModel", "deleteFollowChannel failed: ${e.message}")
+                follow.value = Pair(false, R.string.kick_follow_update_failed)
             }
         }
     }

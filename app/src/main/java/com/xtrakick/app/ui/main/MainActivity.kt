@@ -103,6 +103,7 @@ import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.savePendingUpdateDownload
 import com.xtrakick.app.util.tokenPrefs
 import com.google.android.material.color.MaterialColors
+import com.xtrakick.app.repository.KickFollowActions
 import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.repository.LocalFollowChannelRepository
 import com.xtrakick.app.repository.ShownNotificationsRepository
@@ -193,6 +194,8 @@ class MainActivity : BaseStateActivity() {
     @Inject
     lateinit var kickRepository: KickRepository
     @Inject
+    lateinit var kickFollowActions: KickFollowActions
+    @Inject
     lateinit var shownNotificationsRepository: ShownNotificationsRepository
 
     private lateinit var prefs: SharedPreferences
@@ -271,8 +274,22 @@ class MainActivity : BaseStateActivity() {
             }
         }
         lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                kickFollowActions.failures.collect { failures ->
+                    if (failures.isEmpty()) return@collect
+                    val activeAccountId = kickFollowActions.accountId()
+                    failures.filter { it.accountId == activeAccountId }.forEach { action ->
+                        Toast.makeText(this@MainActivity, getString(R.string.kick_follow_update_failed_channel, action.name ?: action.login), Toast.LENGTH_LONG).show()
+                        kickFollowActions.dismissFailure(action)
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 AuthStateHelper.authStateChanged.collectLatest { loggedIn ->
+                    kickFollowActions.discardOtherAccounts()
+                    kickFollowActions.resumePending()
                     kickFollowSync.requestSync()
                     if (loggedIn) {
                         viewModel.syncFcmSubscriptions()

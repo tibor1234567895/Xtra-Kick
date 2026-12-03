@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.xtrakick.app.util.enqueueLiveNotificationsPollingWork
 import com.xtrakick.app.R
+import com.xtrakick.app.repository.FollowedLiveStreamsRepository
 import com.xtrakick.app.repository.KickPublicApiRepository
 import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.repository.LocalFollowChannelRepository
@@ -399,7 +400,7 @@ class NotificationChannelsViewModel @Inject constructor(
 
             // Pre-parse the broadcaster id cache once before iterating unclaimed rows
             val broadcasterIdToSlug: Map<String, String> = runCatching {
-                val raw = context.prefs().getString("kick_broadcaster_id_cache_v1", null)
+                val raw = context.prefs().getString(FollowedLiveStreamsRepository.BROADCASTER_ID_CACHE_KEY, null)
                 if (!raw.isNullOrBlank()) {
                     val root = JSONObject(raw)
                     val map = mutableMapOf<String, String>()

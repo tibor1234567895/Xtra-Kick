@@ -1048,9 +1048,7 @@
     <string name="open_browser_login_recommended">Im Browser öffnen (Nicht empfohlen)</string>
     <string name="loading_kick_login">Kick-Anmeldung wird geladen…</string>
     <string name="continue_with_kick">Mit Kick fortfahren</string>
-    <string name="continue_with_google">Mit Google fortfahren</string>
     <string name="sign_in_title">Bei Xtra-Kick anmelden</string>
-    <string name="google_sign_in_failed">Google-Anmeldung fehlgeschlagen. Versuche es erneut oder melde dich mit Kick an.</string>
     <string name="logout_clear_follows_title">Lokale Follows löschen?</string>
     <string name="logout_clear_follows_message">Kanäle, denen du lokal in der App folgst, können beim Abmelden entfernt werden.</string>
     <string name="logout_follows_clear">Löschen</string>
@@ -1365,4 +1363,6 @@
     <string name="clip_sort_recent_limit">Nach Datum oder Dauer lassen sich bis zu %d der neuesten Clips im gewählten Zeitraum sortieren.</string>
     <string name="cd_scroll_to_top">Nach oben scrollen</string>
     <string name="followed_videos_partial_failure">Einige Kanäle konnten nicht aktualisiert werden. Verfügbare Videos werden angezeigt.</string>
+    <string name="kick_follow_update_failed">Dein Folgestatus auf Kick konnte nicht geändert werden. Versuche es erneut.</string>
+    <string name="kick_follow_update_failed_channel">Der Folgen-Status für %1$s konnte nicht aktualisiert werden.</string>
 </resources>

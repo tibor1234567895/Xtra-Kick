@@ -105,6 +105,7 @@ class Media3FragmentTest {
         BookmarksRepository(database.bookmarks(), database.videos()),
         OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()),
         positionWriter,
+        com.xtrakick.app.repository.KickFollowActions(appContext, follows, kick, positionScope, notifications),
     )
     private val fragment = Media3Fragment().apply {
         val prefs = appContext.prefs()

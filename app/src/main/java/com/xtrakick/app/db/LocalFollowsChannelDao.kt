@@ -6,9 +6,13 @@ import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Update
 import com.xtrakick.app.model.ui.LocalFollowChannel
+import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface LocalFollowsChannelDao {
+
+    @Query("SELECT EXISTS(SELECT 1 FROM local_follows WHERE LOWER(userLogin) = :login)")
+    fun observeFollowing(login: String): Flow<Boolean>
 
     @Query("SELECT * FROM local_follows")
     fun getAll(): List<LocalFollowChannel>

@@ -350,6 +350,11 @@ class DatabaseModule {
                         addColumnIfMissing(db, "recent_emotes", "pin_order", "INTEGER DEFAULT NULL")
                     }
                 },
+                object : Migration(41, 42) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `pending_kick_follows` (`accountId` TEXT NOT NULL, `login` TEXT NOT NULL, `channelId` TEXT NOT NULL, `name` TEXT, `logo` TEXT, `following` INTEGER NOT NULL, `previousSourceMask` INTEGER NOT NULL, `revision` TEXT NOT NULL, `attempts` INTEGER NOT NULL, `failed` INTEGER NOT NULL, PRIMARY KEY(`accountId`, `login`))")
+                    }
+                },
             )
             // Migrations only cover 9->38, and schemas/ still holds snapshots for 1, 2 and 8.
             // A database at any of those versions would throw on first open. No installed base

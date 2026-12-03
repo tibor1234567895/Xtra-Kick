@@ -7,10 +7,15 @@ import android.graphics.Color
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.LayoutInflater
+import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.Animation
+import android.view.animation.RotateAnimation
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.widget.AppCompatImageView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
@@ -133,6 +138,21 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
             requireContext().prefs().getBoolean(AppConstants.ENABLE_INTEGRITY, false),
             kickFollow = kickFollow,
         )
+    }
+
+    private fun followSyncActionView(): View {
+        val size = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 40f, resources.displayMetrics).toInt()
+        val container = FrameLayout(requireContext())
+        container.layoutParams = ViewGroup.LayoutParams(size, size)
+        val icon = AppCompatImageView(requireContext())
+        icon.setImageResource(R.drawable.ic_follow_sync_24)
+        icon.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        container.addView(icon)
+        val spin = RotateAnimation(0f, 720f, RotateAnimation.RELATIVE_TO_SELF, 0.5f, RotateAnimation.RELATIVE_TO_SELF, 0.5f)
+        spin.duration = 1000L
+        spin.repeatCount = Animation.INFINITE
+        icon.startAnimation(spin)
+        return container
     }
 
     private fun showFollowChoiceBottomSheet() {
@@ -301,7 +321,7 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                                 } else if (!isKickLoggedIn) {
                                     executeSaveFollow(false)
                                 } else if (isRemembered) {
-                                    executeSaveFollow(setting == 0)
+                                    executeSaveFollow(requireContext().prefs().getString(AppConstants.UI_FOLLOW_BUTTON, "0") == "0")
                                 } else {
                                     showFollowChoiceBottomSheet()
                                 }
@@ -419,36 +439,18 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                 }
                 viewLifecycleOwner.lifecycleScope.launch {
                     repeatOnLifecycle(Lifecycle.State.STARTED) {
+                        viewModel.followSyncing.collectLatest { syncing ->
+                            followButton?.setActionView(if (syncing) followSyncActionView() else null)
+                        }
+                    }
+                }
+                viewLifecycleOwner.lifecycleScope.launch {
+                    repeatOnLifecycle(Lifecycle.State.STARTED) {
                         viewModel.follow.collectLatest { pair ->
-                            if (pair != null) {
-                                val following = pair.first
-                                val errorMessage = pair.second
-                                if (!errorMessage.isNullOrBlank()) {
-                                    Toast.makeText(requireContext(), errorMessage, Toast.LENGTH_SHORT).show()
-                                } else {
-                                    val effectiveTargetName = if (!args.channelLogin.isNullOrBlank() && !args.channelName.isNullOrBlank() && !args.channelLogin.equals(args.channelName, true)) {
-                                        when (requireContext().prefs().getString(AppConstants.UI_NAME_DISPLAY, "1")) {
-                                            "0" -> "${args.channelName}(${args.channelLogin})"
-                                            "1" -> args.channelName
-                                            else -> args.channelLogin
-                                        }
-                                    } else {
-                                        args.channelName ?: args.channelLogin ?: ""
-                                    }
-                                    if (following) {
-                                        Toast.makeText(requireContext(),
-                                            getString(R.string.now_following, effectiveTargetName),
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    } else {
-                                        Toast.makeText(requireContext(),
-                                            getString(R.string.unfollowed, effectiveTargetName),
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    }
-                                }
-                                viewModel.follow.value = null
+                            pair?.second?.let {
+                                Toast.makeText(requireContext(), it, Toast.LENGTH_SHORT).show()
                             }
+                            viewModel.follow.value = null
                         }
                     }
                 }

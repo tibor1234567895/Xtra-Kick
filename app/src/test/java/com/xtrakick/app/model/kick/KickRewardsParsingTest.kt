@@ -442,6 +442,33 @@ class KickRewardsParsingTest {
     }
 
     @Test
+    fun parsesCampaignLivestreamsWithChannelProfilePic() {
+        val root = json.parseToJsonElement(
+            """
+            {
+              "data": [
+                {
+                  "id": "01a239ce-b5d0-700b-9a26-a88bea3ee5f7",
+                  "channel": {
+                    "id": "989544",
+                    "profile_pic": "https://files.kick.com/images/user/1033129/profile_image/avatar.webp",
+                    "slug": "dasgasd3m",
+                    "username": "Dasgasd3m"
+                  }
+                }
+              ]
+            }
+            """.trimIndent(),
+        )
+        val liveChannels = KickRewardsParsing.parseCampaignLivestreams(root)
+        assertEquals(1, liveChannels.size)
+        assertEquals("dasgasd3m", liveChannels[0].slug)
+        assertEquals("Dasgasd3m", liveChannels[0].username)
+        assertEquals("https://files.kick.com/images/user/1033129/profile_image/avatar.webp", liveChannels[0].profilePicture)
+        assertEquals(true, liveChannels[0].isLive)
+    }
+
+    @Test
     fun parsesCollectiblesInventoryWithOddsAndRarity() {
         val root = json.parseToJsonElement(
             """

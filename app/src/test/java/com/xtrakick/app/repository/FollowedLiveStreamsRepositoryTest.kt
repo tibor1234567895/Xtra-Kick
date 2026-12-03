@@ -70,9 +70,15 @@ class FollowedLiveStreamsRepositoryTest {
                 publicEntered?.countDown()
                 publicGate?.await(5, TimeUnit.SECONDS)
                 status = publicStatus
-                """{"data":[${(1..27).joinToString { """{"broadcaster_user_id":${1000 + it},"slug":"follow$it","viewer_count":$it}""" }}]}"""
+                val ids = request.url.queryParameterValues("broadcaster_user_id").toSet()
+                """{"data":[${(1..27).filter { "${1000 + it}" in ids }.joinToString { """{"broadcaster_user_id":${1000 + it},"slug":"follow$it","viewer_count":$it}""" }}]}"""
             }
-            path == "/public/v1/users/livestreams" || path == "/public/v1/channels" -> {
+            path == "/public/v1/channels" -> {
+                status = publicStatus
+                val slugs = request.url.queryParameterValues("slug").toSet()
+                """{"data":[${(1..27).filter { "follow$it" in slugs }.joinToString { """{"broadcaster_user_id":${1000 + it},"slug":"follow$it"}""" }}]}"""
+            }
+            path == "/public/v1/users/livestreams" -> {
                 status = publicStatus
                 """{"data":[]}"""
             }
@@ -120,6 +126,35 @@ class FollowedLiveStreamsRepositoryTest {
             {"id":2002,"channel":{"id":2,"slug":"follow2","user_id":1002}}
         ]"""
         assertEquals(listOf("follow1"), repository().loadLiveFollowed(true, true).items.map { it.channelLogin })
+    }
+
+    @Test
+    fun newlySavedKickFollowIsCheckedWhenOfficialLiveListOmitsIt() = runBlocking {
+        for (state in listOf("google", "combined")) {
+            login(state)
+            follows.saveFollow(LocalFollowChannel("1", "follow1", sourceMask = 2))
+            officialLiveResponse = "[]"
+            val result = repository().loadLiveFollowed(true, true)
+            assertEquals(state, listOf("follow1"), result.items.map { it.channelLogin })
+            assertTrue(state, requests.any { it.url.encodedPath == "/api/v2/channels/follow1" })
+        }
+    }
+
+    @Test
+    fun channelIdIsResolvedToBroadcasterIdBeforePublicLiveLookup() = runBlocking {
+        login("oauth")
+        follows.saveFollow(LocalFollowChannel("1", "follow1", sourceMask = 2))
+        context.prefs().edit().putString("kick_broadcaster_id_cache_v1", """{"follow1":"1"}""").commit()
+        publicStatus = 200
+        val loader = repository()
+        assertEquals(listOf("follow1"), loader.loadLiveFollowed(true, true).items.map { it.channelLogin })
+        assertEquals(listOf("1001"), requests.single { it.url.encodedPath == "/public/v1/livestreams" }
+            .url.queryParameterValues("broadcaster_user_id"))
+        assertEquals("follow1", requests.single { it.url.encodedPath == "/public/v1/channels" }.url.queryParameter("slug"))
+        requests.clear()
+        assertEquals(1, loader.loadLiveFollowed(true, true).items.size)
+        assertFalse(requests.any { it.url.encodedPath == "/public/v1/channels" })
+        assertEquals("1001", requests.single { it.url.encodedPath == "/public/v1/livestreams" }.url.queryParameter("broadcaster_user_id"))
     }
 
     @Test
@@ -351,7 +386,7 @@ class FollowedLiveStreamsRepositoryTest {
         assertEquals(1, initial.items.size)
 
         // Clear broadcaster ID cache and switch to oauth with 503 on public channels lookup.
-        context.prefs().edit().remove("kick_broadcaster_id_cache_v1").commit()
+        context.prefs().edit().remove("kick_broadcaster_id_cache_v2").commit()
         context.tokenPrefs().edit()
             .putString(AppConstants.KICK_ACCESS_TOKEN, "fixture-token")
             .putLong(AppConstants.KICK_ACCESS_TOKEN_EXPIRES_AT, Long.MAX_VALUE)

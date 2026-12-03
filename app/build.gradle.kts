@@ -290,9 +290,6 @@ dependencies {
     implementation("com.google.guava:guava:33.8.0-android") // exoplayer
     implementation("com.google.android.gms:play-services-cronet:18.1.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.11.0")
-    implementation("androidx.credentials:credentials:1.3.0")
-    implementation("com.google.android.libraries.identity.googleid:googleid:1.2.1")
-    implementation("androidx.credentials:credentials-play-services-auth:1.3.0")
     implementation(libs.material)
     implementation(libs.markwon.core)
     implementation(libs.markwon.linkify)

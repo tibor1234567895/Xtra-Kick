@@ -291,7 +291,12 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
     private fun renderState(state: MessageClickedUiState) {
         state.user?.let(::updateUserLayout)
         binding.followButton.text = if (state.isFollowing) getString(R.string.following) else getString(R.string.follow)
-        binding.followButton.isEnabled = state.canFollow && !state.isFollowActionInProgress
+        binding.followButton.isEnabled = state.canFollow && !state.isFollowActionInProgress && !state.isFollowSyncing
+        if (state.isFollowSyncing) {
+            binding.followButton.setIconResource(R.drawable.ic_follow_sync_24)
+        } else if (binding.followButton.icon != null) {
+            binding.followButton.icon = null
+        }
         binding.muteButton.text = if (state.isMuted) getString(R.string.muted) else getString(R.string.mute)
         binding.muteButton.isEnabled = !state.isMuteActionInProgress
 

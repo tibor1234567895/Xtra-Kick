@@ -704,7 +704,7 @@ class ChatLoadingTest {
             path == "/api/v2/channels/quiet/livestream" -> """{"data":{"id":17,"viewer_count":21}}"""
             path == "/api/v1/chat/42/history" -> when (historyMode) {
                 "error" -> { status = 503; "{}" }
-                "malformed" -> if (request.url.host == "web.kick.com") "{}" else """{"data":{"messages":[$message]}}"""
+                "malformed" -> "{}"
                 else -> """{"data":{"messages":[]}}"""
             }
             path == "/api/v2/channels/42/messages" -> """{"messages":[$message]}"""
@@ -1418,7 +1418,8 @@ class ChatLoadingTest {
         val model = PlayerViewModel(publicApi, kick, follows, shown, notifications,
             player, BookmarksRepository(database.bookmarks(), database.videos()),
             OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()),
-            PlaybackPositionWriter(CoroutineScope(SupervisorJob() + Dispatchers.IO)))
+            PlaybackPositionWriter(CoroutineScope(SupervisorJob() + Dispatchers.IO)),
+            com.xtrakick.app.repository.KickFollowActions(context, follows, kick, CoroutineScope(SupervisorJob() + Dispatchers.IO), notifications))
         store.put("player", model)
         model.loadStream(
             channelId = channelId,
@@ -1478,6 +1479,7 @@ class ChatLoadingTest {
             player, BookmarksRepository(database.bookmarks(), database.videos()),
             OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()),
             PlaybackPositionWriter(CoroutineScope(SupervisorJob() + Dispatchers.IO)),
+            com.xtrakick.app.repository.KickFollowActions(context, follows, kick, CoroutineScope(SupervisorJob() + Dispatchers.IO), notifications),
         )
         store.put("player-stale-cache", model)
         model.loadStream(
@@ -1554,7 +1556,7 @@ class ChatLoadingTest {
         historyMode = "error"
         finish(viewModel.loadRecentMessages("OkHttp", "quiet", "43"))
         assertEquals(listOf("hello"), viewModel.chatMessages.mapNotNull { it.message })
-        assertEquals(2, requests.count { it.url.encodedPath == "/api/v1/chat/42/history" })
+        assertEquals(1, requests.count { it.url.encodedPath == "/api/v1/chat/42/history" })
         assertEquals(1, requests.count { it.url.encodedPath == "/api/v2/channels/42/messages" })
         assertFalse(requests.any { it.url.encodedPath in listOf("/api/v1/chat/43/history", "/api/v1/chat/9/history",
             "/api/v2/channels/43/messages", "/api/v2/channels/9/messages") })
@@ -1564,8 +1566,8 @@ class ChatLoadingTest {
         historyMode = "malformed"
         finish(viewModel.loadRecentMessages("OkHttp", "quiet", "43"))
         assertEquals(listOf("hello"), viewModel.chatMessages.mapNotNull { it.message })
-        assertEquals(2, requests.count { it.url.encodedPath == "/api/v1/chat/42/history" })
-        assertFalse(requests.any { it.url.encodedPath.endsWith("/messages") })
+        assertEquals(1, requests.count { it.url.encodedPath == "/api/v1/chat/42/history" })
+        assertEquals(1, requests.count { it.url.encodedPath == "/api/v2/channels/42/messages" })
     }
 
     @Test fun viewerPollingWaitsForStaleWebSocketCountsAndStopsForVideos() = runBlocking {

@@ -1055,9 +1055,7 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="open_browser_login_recommended">Abrir en el navegador (no recomendado)</string>
     <string name="loading_kick_login">Cargando inicio de sesión de Kick…</string>
     <string name="continue_with_kick">Continuar con Kick</string>
-    <string name="continue_with_google">Continuar con Google</string>
     <string name="sign_in_title">Inicia sesión en Xtra-Kick</string>
-    <string name="google_sign_in_failed">Falló el inicio de sesión con Google. Inténtalo de nuevo o usa el inicio de sesión de Kick.</string>
     <string name="logout_clear_follows_title">¿Limpiar seguidos locales?</string>
     <string name="logout_clear_follows_message">Los canales que sigues localmente en la app se pueden eliminar al cerrar sesión.</string>
     <string name="logout_follows_clear">Limpiar</string>
@@ -1372,4 +1370,6 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="clip_sort_recent_limit">Por fecha o duración se ordenan hasta %d clips recientes del periodo seleccionado.</string>
     <string name="cd_scroll_to_top">Volver arriba</string>
     <string name="followed_videos_partial_failure">No se pudieron actualizar algunos canales. Se muestran los vídeos disponibles.</string>
+    <string name="kick_follow_update_failed">No se pudo actualizar el seguimiento en Kick. Inténtalo de nuevo.</string>
+    <string name="kick_follow_update_failed_channel">No se pudo actualizar el seguimiento de %1$s.</string>
 </resources>

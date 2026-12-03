@@ -127,6 +127,10 @@ class KickVideoThumbnailResolutionTest {
                 {"data":{"id":$livePlaybackId,"created_at":"2026-11-25 22:19:55",
                          "playback_url":"https://stream.kick.com/$livePlaybackId/master.m3u8"}}
             """.trimIndent()
+            request.url.encodedPath == "/api/v2/channels/xqc/info" -> 200 to """
+                {"id":668,"slug":"xqc","livestream":{
+                  "id":140060512,"vod_id":"01a20f53-0dd8-717a-9448-de51354741b0"}}
+            """.trimIndent()
             request.url.encodedPath == "/api/v2/channels/xqc/videos" && modernPlaybackOnly -> 200 to
                 v2Page1Body.replace(Regex(""""source": "[^"]+""""), """"source": """"")
             request.url.encodedPath == "/api/v2/channels/xqc/videos" -> 200 to
@@ -147,39 +151,50 @@ class KickVideoThumbnailResolutionTest {
                      "video_session":{"creator_id":"668"}}
                 """.trimIndent() else """{"data":{"type":"Forbidden"}}"""
             }
+            request.url.encodedPath == "/api/v1/stream/01a20000-0000-7000-8000-000000000001/playback" -> 200 to """
+                {"playback_url":{"vod":"https://stream.kick.com/older/master.m3u8?token=old"},
+                 "video_session":{"creator_id":"668"}}
+            """.trimIndent()
+            request.url.host == "web.kick.com" &&
+                request.url.encodedPath == "/api/v1/channels/668/videos/01a20000-0000-7000-8000-000000000001" -> 200 to """
+                {
+                  "data": {
+                    "id": "01a20000-0000-7000-8000-000000000001",
+                    "is_live": false,
+                    "start_time": "2026-10-01T12:00:00Z",
+                    "duration": 3600,
+                    "title": "Older Broadcast",
+                    "channel": { "id": 668, "slug": "xqc", "username": "xQc" }
+                  }
+                }
+            """.trimIndent()
             modernPlaybackOnly -> 404 to "{}"
-            request.url.host == "web.kick.com" && request.url.encodedPath == "/api/v1/videos/6060da49-216a-4828-ac41-62d307ce8825" -> 200 to """
+            request.url.host == "web.kick.com" &&
+                request.url.encodedPath == "/api/v1/channels/668/videos/6060da49-216a-4828-ac41-62d307ce8825" -> 200 to """
                 {
                   "data": {
                     "videos": [{
                       "id": 140853209,
                       "uuid": "6060da49-216a-4828-ac41-62d307ce8825",
+                      "livestream": {
+                        "id": 140270814,
+                        "session_title": "Mega Day Stream",
+                        "duration": 41017000
+                      },
                       "title": "Mega Day Stream",
                       "recording_url": "https://stream.kick.com/vod/master.m3u8"
                     }]
                   }
                 }
             """.trimIndent()
-            request.url.host == "kick.com" && request.url.encodedPath == "/api/v1/video/6060da49-216a-4828-ac41-62d307ce8825" -> 200 to """
-                {
-                  "livestream": {
-                    "id": 140270814,
-                    "session_title": "Mega Day Stream",
-                    "duration": 41017000
-                  }
-                }
+            request.url.host == "web.kick.com" &&
+                request.url.encodedPath == "/api/v1/channels/668/videos/$legacyLinkUuid" -> 200 to """
+                {"id":140853210,"uuid":"$legacyLinkUuid","recording_url":"https://stream.kick.com/vod/master.m3u8"}
             """.trimIndent()
-            request.url.host == "web.kick.com" && request.url.encodedPath == "/api/v1/videos/$legacyLinkUuid" -> 200 to """
-                {"uuid":"$legacyLinkUuid","recording_url":"https://stream.kick.com/vod/master.m3u8"}
-            """.trimIndent()
-            request.url.host == "kick.com" && request.url.encodedPath == "/api/v1/video/$legacyLinkUuid" -> 200 to """
-                {"id":140853210,"source":"https://stream.kick.com/vod/master.m3u8"}
-            """.trimIndent()
-            request.url.host == "web.kick.com" && request.url.encodedPath == "/api/v1/videos/$arrayBroadcastUuid" -> 200 to """
-                {"id":140853211,"uuid":"$arrayBroadcastUuid","source":"https://stream.kick.com/vod/master.m3u8"}
-            """.trimIndent()
-            request.url.host == "kick.com" && request.url.encodedPath == "/api/v1/video/$arrayBroadcastUuid" -> 200 to """
+            request.url.host == "web.kick.com" &&
+                request.url.encodedPath == "/api/v1/channels/668/videos/$arrayBroadcastUuid" -> 200 to """
                 {"data":{"videos":[
+                    {"id":140853211,"uuid":"$arrayBroadcastUuid","source":"https://stream.kick.com/vod/master.m3u8"},
                     {"livestream_id":999,"uuid":"$legacyLinkUuid","source":"https://stream.kick.com/other/master.m3u8"},
                     {"livestream_id":140270815,"video_id":140853211,"title":"Broadcast metadata"}
                 ]}}
@@ -379,7 +394,7 @@ class KickVideoThumbnailResolutionTest {
         assertEquals("140270814", liveStream.id)
         assertEquals(liveStream.id, publishedVod.id)
 
-        val deepLinkedVod = repository.getVideoById("6060da49-216a-4828-ac41-62d307ce8825")
+        val deepLinkedVod = repository.getVideoById("6060da49-216a-4828-ac41-62d307ce8825", channelId = "668")
         assertEquals("140270814", deepLinkedVod?.id)
         assertEquals("https://stream.kick.com/vod/master.m3u8", deepLinkedVod?.url)
         assertEquals("6060da49-216a-4828-ac41-62d307ce8825", deepLinkedVod?.uuid)
@@ -388,7 +403,7 @@ class KickVideoThumbnailResolutionTest {
 
     @Test
     fun uuidLinkRetainsNumericHistoryLookupWhenNoEndpointSuppliesABroadcastId() = runBlocking {
-        val video = repository.getVideoById(legacyLinkUuid)
+        val video = repository.getVideoById(legacyLinkUuid, channelId = "668")
 
         assertEquals("140853210", video?.id)
         assertEquals(legacyLinkUuid, video?.uuid)
@@ -439,7 +454,7 @@ class KickVideoThumbnailResolutionTest {
 
     @Test
     fun metadataOnlyArrayCompletesTheRequestedPlayableVodAndAllHistoryAliases() = runBlocking {
-        val video = checkNotNull(repository.getVideoById(arrayBroadcastUuid))
+        val video = checkNotNull(repository.getVideoById(arrayBroadcastUuid, channelId = "668"))
         assertEquals("140270815", video.id)
         assertEquals("140853211", video.videoRecordId)
         assertEquals(arrayBroadcastUuid, video.uuid)
@@ -458,5 +473,57 @@ class KickVideoThumbnailResolutionTest {
                 database.close()
             }
         }
+    }
+
+    @Test
+    fun bareDeepLinkOlderThanFirstPageResolvesViaPlaybackCreatorIdAndSingleWebVideo() = runBlocking {
+        modernPlaybackOnly = true
+        val olderVodId = "01a20000-0000-7000-8000-000000000001"
+        val video = checkNotNull(repository.getVideoById(olderVodId))
+        assertEquals(olderVodId, video.id)
+        assertEquals("https://stream.kick.com/older/master.m3u8?token=old", video.url)
+        assertEquals("Older Broadcast", video.title)
+        assertEquals("3600", video.duration)
+        assertEquals("xqc", video.channelLogin)
+        assertEquals("668", video.channelId)
+    }
+
+    @Test
+    fun vodIngestionIdValidatesUuidV7AndHandlesLegacyLiveAndFailureCases() = runBlocking {
+        val v7Years = listOf(
+            "019214cb-42f8-75cd-b00f-f083ea893dfd",
+            "01a214cb-42f8-75cd-b00f-f083ea893dfd",
+            "01b214cb-42f8-75cd-b00f-f083ea893dfd",
+        )
+        for (id in v7Years) {
+            assertEquals(id, repository.getVodIngestionId(id, null, "xqc"))
+            assertEquals(id, repository.getVodIngestionId(null, id, "xqc"))
+        }
+        assertNull(repository.getVodIngestionId("6060da49-216a-4828-ac41-62d307ce8825", null, null))
+        assertNull(repository.getVodIngestionId(null, "   ", "xqc"))
+        assertFalse(requests.any { it.url.encodedPath.contains("/video") || it.url.encodedPath.contains("/channels/xqc") })
+
+        modernPlaybackOnly = true
+        val direct = "01a214cb-42f8-75cd-b00f-f083ea893dfd"
+        assertEquals(direct, repository.getVodIngestionId(null, "140270814", "xqc"))
+        assertEquals(direct, repository.getVodIngestionId("6060da49-216a-4828-ac41-62d307ce8825", null, "xqc"))
+        assertFalse(requests.any { it.url.encodedPath.startsWith("/api/v1/video/") })
+    }
+
+    @Test
+    fun failedWebVideosReturnsNullForNonLiveIngestionId() = runBlocking {
+        modernPlaybackOnly = true
+        failWebVideos = true
+        assertNull(repository.getVodIngestionId(null, "140270814", "xqc"))
+    }
+
+    @Test
+    fun liveVodIngestionIdFallsBackToLivestreamInfoWhenWebVideosIsUnavailable() = runBlocking {
+        modernPlaybackOnly = true
+        failWebVideos = true
+        assertEquals(
+            "01a20f53-0dd8-717a-9448-de51354741b0",
+            repository.getVodIngestionId(null, "140060512", "xqc"),
+        )
     }
 }

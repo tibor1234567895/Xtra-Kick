@@ -92,7 +92,7 @@ class KickRewardsRepository @Inject constructor(
         runCatching {
             // Livestreams of a campaign are public; failures degrade to the static channel list.
             getAndParse(
-                "$BASE_URL/drops/campaigns/${urlEncode(campaignId)}/livestreams",
+                "$BASE_URL/drops/campaigns/${urlEncode(campaignId)}/livestreams?lang_code=all",
                 requireAuth = false,
             ) { root ->
                 KickRewardsParsing.parseCampaignLivestreams(root)

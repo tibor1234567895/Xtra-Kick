@@ -169,6 +169,7 @@ class KickRepository @Inject constructor(
     private val json: Json,
     private val authRepository: AuthRepository,
     private val kickOfficialApiClient: KickOfficialApiClient,
+    private val kickFollowWebView: KickFollowWebView = KickFollowWebView(context),
 ) {
     data class KickEmoteGroup(
         val id: String,
@@ -1992,11 +1993,11 @@ class KickRepository @Inject constructor(
         val cleanToken = mobileToken.removePrefix("Bearer ").trim()
         return Request.Builder()
             .url(url)
-            .header("User-Agent", "KickMobile/40.31.0 (com.kick.mobile; platform: android; build:40310)")
+            .header("User-Agent", KICK_MOBILE_USER_AGENT)
             .header("Accept", "application/json")
             .header("Authorization", "Bearer $cleanToken")
             .header("x-app-platform", "Android")
-            .header("x-app-version", "40.31.0")
+            .header("x-app-version", KICK_MOBILE_APP_VERSION)
             .header("x-kick-app", "mobile")
             .header("x-req-trace", "1e3c5f7a9b2d4c8f918a723eafbd10d2")
     }
@@ -2542,6 +2543,9 @@ class KickRepository @Inject constructor(
      * bearer is the Google mobile token when present, otherwise the website session
      * token, which mobile.kick.com accepts as a credential like kick.com does.
      */
+    private fun toWebClipUrl(url: String): String =
+        url.replaceFirst("https://mobile.kick.com/", "https://web.kick.com/")
+
     private suspend fun executeKickClipRequest(url: String, body: String): String = withContext(Dispatchers.IO) {
         val mobileToken = if (AuthStateHelper.isKickGoogleSession(context)) {
             context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null)
@@ -2552,21 +2556,40 @@ class KickRepository @Inject constructor(
         val sessionToken = getKickCookieHeader()?.let { AuthStateHelper.extractKickSessionToken(it) }
         val token = mobileToken ?: sessionToken
             ?: throw IOException("Kick login is required.")
+        var triedWebFallback = false
+        if (sessionToken != null && webClipFallbackToken == sessionToken) {
+            triedWebFallback = true
+            try {
+                return@withContext executeKickWebSessionRequest(toWebClipUrl(url), body = body, post = true)
+            } catch (e: KickWebResponseException) {
+                if (e.statusCode != 401 && e.statusCode != 403) throw e
+                webClipFallbackToken = null
+                if (mobileToken == null) throw e
+            }
+        }
         val request = createKickMobileRequestBuilder(url, token)
             .header("Content-Type", "application/json")
             .post(body.toRequestBody("application/json".toMediaTypeOrNull()))
             .build()
-        okHttpClient.newCall(request).execute().use { response ->
+        val result = okHttpClient.newCall(request).useCancellable { response ->
             val responseBody = response.body.string()
-            if (!response.isSuccessful) {
-                DiagnosticLogger.w("KickRepository", "Clip request to $url failed (${response.code})")
-                if (BuildConfig.DEBUG) {
-                    DiagnosticLogger.w("KickRepository", "Clip request failure body: $responseBody")
-                }
-                throw KickWebResponseException(response.code, responseBody, "Kick request failed (${response.code}) for $url")
+            if (response.isSuccessful) {
+                return@useCancellable responseBody
             }
-            responseBody
+            val canRetryOnWeb = sessionToken != null && !triedWebFallback
+            if (canRetryOnWeb && response.code == 429 && responseBody.isBlank()) {
+                return@useCancellable null
+            }
+            DiagnosticLogger.w("KickRepository", "Clip request to $url failed (${response.code})")
+            if (BuildConfig.DEBUG) {
+                DiagnosticLogger.w("KickRepository", "Clip request failure body: $responseBody")
+            }
+            throw KickWebResponseException(response.code, responseBody, "Kick request failed (${response.code}) for $url")
         }
+        if (result != null) return@withContext result
+        DiagnosticLogger.i("KickRepository", "Kick mobile clip rejected by protection; retrying on web.kick.com")
+        executeKickWebSessionRequest(toWebClipUrl(url), body = body, post = true)
+            .also { webClipFallbackToken = sessionToken }
     }
 
     /**
@@ -2641,51 +2664,54 @@ class KickRepository @Inject constructor(
         LiveVodInfo(url, matched.startedAt ?: matched.uploadDate, matched.id, matched.isLive, durationMs)
     }
 
+    private fun String?.takeIngestionVodId(): String? =
+        this?.trim()?.takeIf { UUID_V7_REGEX.matches(it) }
+
     /**
-     * Resolves Kick's backend media ingestion `vod_id` (UUID starting with `01a...`)
+     * Resolves Kick's backend media ingestion `vod_id` (UUIDv7)
      * required by `POST /api/v1/clips`.
-     * Kick's clipping worker indexes this ingest `vod_id`, NOT the database UUID.
+     * Kick's clipping worker indexes this ingest `vod_id`, NOT the legacy numeric/v4 UUID.
      */
     suspend fun getVodIngestionId(
         videoUuid: String?,
         videoId: String?,
         channelLogin: String?,
     ): String? = withContext(Dispatchers.IO) {
-        // Direct stream ingestion ID check
-        if (videoUuid != null && videoUuid.startsWith("01a", ignoreCase = true) && videoUuid.length >= 32) {
-            return@withContext videoUuid
-        }
-        var uuid = videoUuid?.takeIf { it.contains("-") || it.length >= 32 }
-        if (uuid == null && !channelLogin.isNullOrBlank() && !videoId.isNullOrBlank()) {
-            uuid = runCatching {
-                getChannelVideos(channelLogin, limit = 50)
-                    .firstOrNull { it.id == videoId || it.uuid == videoId || it.slug == videoId }
-                    ?.uuid
-            }.getOrNull()
-        }
+        videoUuid.takeIngestionVodId()?.let { return@withContext it }
+        videoId.takeIngestionVodId()?.let { return@withContext it }
+        val targetUuid = videoUuid?.trim()?.takeIf { it.isNotBlank() }
+        val targetId = videoId?.trim()?.takeIf { it.isNotBlank() }
+        val needles = listOfNotNull(targetId, targetUuid)
+        val login = channelLogin?.trim()?.takeIf { it.isNotBlank() }
+        if (needles.isEmpty() || login == null) return@withContext null
 
-        val targetIdentifier = uuid ?: videoId ?: return@withContext null
-        val candidates = buildList {
-            add("https://kick.com/api/v1/video/${urlEncode(targetIdentifier)}")
-            add("https://web.kick.com/api/v1/video/${urlEncode(targetIdentifier)}")
-        }
-        for (url in candidates) {
-            val raw = runCatching {
-                if (hasUsableKickWebsiteSession()) {
-                    executeKickWebSessionRequest(url)
-                } else {
-                    getRaw(url, isKickWeb = true)
-                }
-            }.getOrNull() ?: continue
-            val root = runCatching { JSONObject(raw) }.getOrNull() ?: continue
-            val livestream = root.optJSONObject("livestream")
-            val ingestVodId = livestream?.optString("vod_id")?.takeIf { it.isNotBlank() && it != "null" }
-            if (!ingestVodId.isNullOrBlank()) {
-                DiagnosticLogger.i("KickRepository", "Resolved VOD ingestion id: $ingestVodId for $targetIdentifier")
-                return@withContext ingestVodId
+        val listed = runCatching { getChannelVideos(login, limit = 50) }
+            .onFailure { if (it is CancellationException) throw it }
+            .getOrDefault(emptyList())
+            .firstOrNull { video ->
+                video.id in needles || video.uuid in needles || video.vodId in needles ||
+                    video.videoRecordId in needles || video.slug in needles
             }
+        listed?.vodId.takeIngestionVodId()?.let { return@withContext it }
+        val channelId = listed?.channelId?.trim()?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
+            ?: runCatching { getChannel(login, prefetchBadgeCatalog = false).id?.toString() }
+                .onFailure { if (it is CancellationException) throw it }
+                .getOrNull()
+            ?: return@withContext null
+        val webVideos = getWebChannelVideos(channelId)
+        val matched = webVideos.firstOrNull { it.id in needles }
+            ?: listed?.let { webVideos.matchWebVideo(it.startedAt ?: it.uploadDate, it.title, it.duration) }
+        val resolved = matched?.id?.takeIf { it.isNotBlank() }
+            ?: if (listed?.isLive == true) {
+                runCatching { getLivestreamVodId(login) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+            } else {
+                null
+            }
+        resolved?.takeIf { it.isNotBlank() }?.also { ingestVodId ->
+            DiagnosticLogger.i("KickRepository", "Resolved VOD ingestion id: $ingestVodId for ${targetId ?: targetUuid}")
         }
-        null
     }
 
     /**
@@ -2727,32 +2753,6 @@ class KickRepository @Inject constructor(
     }
 
     /**
-     * Exchanges a Google idToken (Credential Manager) for Kick's own mobile bearer via
-     * the official app's `POST /api/v1/google-mobile-login`. The returned token is the
-     * official-app token type — not an OAuth token: it authenticates against
-     * kick.com / mobile.kick.com internal endpoints, not api.kick.com.
-     */
-    suspend fun exchangeGoogleMobileLogin(idToken: String): String = withContext(Dispatchers.IO) {
-        val payload = JSONObject().apply { put("token", idToken) }.toString()
-        val request = Request.Builder()
-            .url("https://kick.com/api/v1/google-mobile-login")
-            .header("User-Agent", "KickMobile/40.31.0 (com.kick.mobile; platform: android; build:40310)")
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/json")
-            .post(payload.toRequestBody("application/json".toMediaTypeOrNull()))
-            .build()
-        okHttpClient.newCall(request).execute().use { response ->
-            val body = response.body.string()
-            if (!response.isSuccessful) {
-                throw IOException("Google mobile login failed (${response.code})")
-            }
-            val root = runCatching { JSONObject(body) }.getOrNull()
-            root?.optString("token")?.takeIf { it.isNotBlank() && it != "null" }
-                ?: throw IOException("Google mobile login response was missing a token")
-        }
-    }
-
-    /**
      * Validates a Kick mobile bearer and returns the raw user object from
      * `GET /api/v1/user` (the official app's startup validation endpoint).
      * Null when the token is rejected.
@@ -2760,7 +2760,7 @@ class KickRepository @Inject constructor(
     suspend fun getKickMobileUser(bearerToken: String): JSONObject? = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url("https://kick.com/api/v1/user")
-            .header("User-Agent", "KickMobile/40.31.0 (com.kick.mobile; platform: android; build:40310)")
+            .header("User-Agent", KICK_MOBILE_USER_AGENT)
             .header("Accept", "application/json")
             .header("Authorization", "Bearer $bearerToken")
             .build()
@@ -2781,22 +2781,48 @@ class KickRepository @Inject constructor(
         }
     }
 
-    /**
-     * Follows/unfollows a channel on the logged-in Kick account via
-     * `POST|DELETE /api/v2/channels/{slug}/follow` — the website's own endpoint,
-     * verified working with the Google mobile-login bearer (2026-10-02).
-     * Throws on failure so callers can distinguish account-side success.
-     */
+    @Volatile private var browserFollowToken: String? = null
+    @Volatile private var webClipFallbackToken: String? = null
+
+    internal fun kickFollowCredentialKey(): String? {
+        val cookies = getKickCookieHeader()
+        val bearer = cookies?.let(AuthStateHelper::extractKickSessionToken)
+            ?: cookies?.let(::extractKickWebAuthToken)
+            ?: AuthStateHelper.getKickBearerToken(context)
+            ?: return null
+        val authCookies = cookies?.split(';')?.map(String::trim)?.filter {
+            it.substringBefore('=').lowercase(Locale.ROOT) in KICK_FOLLOW_AUTH_COOKIE_NAMES
+        }?.sorted()?.joinToString(";").orEmpty()
+        return "$bearer\n$authCookies"
+    }
+
+    fun prepareKickAccountFollow() {
+        val token = getKickCookieHeader()?.let(AuthStateHelper::extractKickSessionToken) ?: return
+        kickFollowWebView.warmUp(token, kickWebUserAgent)
+    }
+
     suspend fun setKickAccountFollow(channelSlug: String, follow: Boolean): Boolean = withContext(Dispatchers.IO) {
         val slug = channelSlug.trim().takeIf { it.isNotBlank() }
             ?: throw IllegalArgumentException("channel slug is required")
         val method = if (follow) "POST" else "DELETE"
         DiagnosticLogger.i(tag, "Executing Kick account follow request: $method for $slug")
+        val websiteToken = getKickCookieHeader()?.let(AuthStateHelper::extractKickSessionToken)
         val raw = try {
-            executeKickWebSessionRequest(
-                "https://kick.com/api/v2/channels/${urlEncode(slug)}/follow",
-                method = method,
-            )
+            try {
+                if (websiteToken != null && browserFollowToken == websiteToken) {
+                    kickFollowWebView.execute(slug, follow, websiteToken, kickWebUserAgent)
+                } else {
+                    executeKickWebSessionRequest(
+                        "https://kick.com/api/v2/channels/${urlEncode(slug)}/follow",
+                        method = method,
+                    )
+                }
+            } catch (e: KickWebResponseException) {
+                if (websiteToken == null || browserFollowToken == websiteToken) throw e
+                if (e.statusCode != 429 || !e.responseBody.isNullOrBlank()) throw e
+                DiagnosticLogger.i(tag, "Kick follow rejected by browser protection; trying website request")
+                kickFollowWebView.execute(slug, follow, websiteToken, kickWebUserAgent).also { browserFollowToken = websiteToken }
+            }
         } catch (e: KickWebResponseException) {
             if (e.statusCode == 422) {
                 val body = e.responseBody.orEmpty()
@@ -2845,8 +2871,10 @@ class KickRepository @Inject constructor(
                 else -> null
             }
         }
-        val applied = listOf("status", "success", "is_following", "followed")
+        val applied = listOf("status", "success")
             .firstNotNullOfOrNull { asFlag(root.opt(it)) }
+            ?: listOf("is_following", "followed")
+                .firstNotNullOfOrNull { asFlag(root.opt(it)) }?.let { it == follow }
             ?: true
         DiagnosticLogger.i(tag, "Kick account $method for $slug parsed status: $applied (raw: $raw)")
         applied
@@ -3174,39 +3202,15 @@ class KickRepository @Inject constructor(
         val slug = channelSlug?.trim()?.takeIf { it.isNotBlank() }
         val id = channelId?.trim()?.takeIf { it.isNotBlank() }
         val candidateSlug = slug ?: id ?: return null
-        val encoded = urlEncode(candidateSlug)
 
-        // 1. Check cached/canonical chatroom endpoint first
-        val chatroomRaw = runCatching { getChannelChatroomRaw(candidateSlug) }.getOrNull()
-        if (chatroomRaw != null) {
-            val update = runCatching {
-                parsePinnedGiftUpdate(
-                    eventName = "initial_state",
-                    messageJson = chatroomRaw
-                )
-            }.getOrNull()
-            if (update?.pinnedGift != null || update?.cleared == true) {
-                return update
-            }
-        }
-
-        // 2. Canonical pinned-message endpoint
-        val pinnedRaw = runCatching {
-            getRaw("https://kick.com/api/internal/v1/channels/$encoded/chatroom/pinned-message", isKickWeb = true)
+        val chatroomRaw = runCatching { getChannelChatroomRaw(candidateSlug) }.getOrNull() ?: return null
+        val update = runCatching {
+            parsePinnedGiftUpdate(
+                eventName = "initial_state",
+                messageJson = chatroomRaw,
+            )
         }.getOrNull()
-        if (pinnedRaw != null) {
-            val update = runCatching {
-                parsePinnedGiftUpdate(
-                    eventName = "pinned_message",
-                    messageJson = pinnedRaw
-                )
-            }.getOrNull()
-            if (update?.pinnedGift != null || update?.cleared == true) {
-                return update
-            }
-        }
-
-        return null
+        return update?.takeIf { it.pinnedGift != null || it.cleared }
     }
 
     // v2 chatroom raw response, reused across the room-state and chatroom-candidate
@@ -3481,6 +3485,39 @@ class KickRepository @Inject constructor(
         }
     }
 
+    private fun parseWebVideoMetadata(obj: JsonObject): WebVideoMetadata? {
+        val thumb = extractImageUrl(obj.objOrNull("thumbnail"))
+            ?.takeUnless(KickApiHelper::isStaticKickChannelThumbnailUrl)
+        val startTimeMillis = normalizeDate(obj.primitiveOrNull("start_time") ?: obj.primitiveOrNull("created_at"))
+            ?.let(KickApiHelper::parseIso8601DateUTC) ?: return null
+        val channel = obj.objOrNull("channel")
+        return WebVideoMetadata(
+            id = obj.primitiveOrNull("id") ?: return null,
+            startTimeMillis = startTimeMillis,
+            title = (obj.primitiveOrNull("title") ?: obj.primitiveOrNull("session_title"))?.trim(),
+            durationSeconds = obj.firstLongOrNull("duration_seconds", "length_seconds", "duration")
+                ?.takeIf { it >= 0L },
+            thumbnailUrl = thumb,
+            isLive = obj.isLiveFlag(),
+            channelLogin = channel?.primitiveOrNull("slug"),
+            channelName = channel?.primitiveOrNull("username"),
+        )
+    }
+
+    private suspend fun getWebChannelVideo(numericChannelId: String, videoId: String): WebVideoMetadata? {
+        val url = "https://web.kick.com/api/v1/channels/${urlEncode(numericChannelId)}/videos/${urlEncode(videoId)}"
+        val raw = try {
+            getRaw(url, isKickWeb = true)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            return null
+        }
+        val root = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        val obj = (root as? JsonObject)?.objOrNull("data") ?: root as? JsonObject ?: return null
+        return parseWebVideoMetadata(obj)
+    }
+
     private suspend fun getWebChannelVideos(numericChannelId: String): List<WebVideoMetadata> {
         val now = System.currentTimeMillis()
         webChannelVideosCache[numericChannelId]?.let { (cachedAt, cached) ->
@@ -3499,23 +3536,7 @@ class KickRepository @Inject constructor(
         val root = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject ?: return emptyList()
         val data = root.arrayOrNull("data") ?: return emptyList()
         val entries = data.mapNotNull { element ->
-            val obj = element as? JsonObject ?: return@mapNotNull null
-            val thumb = extractImageUrl(obj.objOrNull("thumbnail"))
-                ?.takeUnless(KickApiHelper::isStaticKickChannelThumbnailUrl)
-            val startTimeMillis = normalizeDate(obj.primitiveOrNull("start_time") ?: obj.primitiveOrNull("created_at"))
-                ?.let(KickApiHelper::parseIso8601DateUTC) ?: return@mapNotNull null
-            val channel = obj.objOrNull("channel")
-            WebVideoMetadata(
-                id = obj.primitiveOrNull("id") ?: return@mapNotNull null,
-                startTimeMillis = startTimeMillis,
-                title = (obj.primitiveOrNull("title") ?: obj.primitiveOrNull("session_title"))?.trim(),
-                durationSeconds = obj.firstLongOrNull("duration_seconds", "length_seconds", "duration")
-                    ?.takeIf { it >= 0L },
-                thumbnailUrl = thumb,
-                isLive = obj.isLiveFlag(),
-                channelLogin = channel?.primitiveOrNull("slug"),
-                channelName = channel?.primitiveOrNull("username"),
-            )
+            (element as? JsonObject)?.let(::parseWebVideoMetadata)
         }
         return entries.also {
             webChannelVideosCache[numericChannelId] = System.currentTimeMillis() to it
@@ -4164,79 +4185,37 @@ class KickRepository @Inject constructor(
         } else {
             "start_time=${urlEncode(startTime)}"
         }
-        // The official app moved chat history to kick.com (40.31.0); web.kick.com is
-        // still live and stays primary for the website-session contract, with kick.com
-        // as a fallback in case the legacy host is retired.
-        val historyUrls = listOf(
-            "https://web.kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history?$query",
-            "https://kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history?$query",
-        )
-        var lastError: Throwable? = null
-        for (url in historyUrls) {
-            val raw = try {
-                getRaw(url, isKickWeb = true)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                lastError = error
-                continue
-            }
-            val root = try {
-                json.parseToJsonElement(raw)
-            } catch (error: Exception) {
-                lastError = error
-                continue
-            }
-            return parseKickMessagesData(root, raw).also { parsed ->
-                if (parsed.messages.isEmpty() && isKickRecentChatDebugEnabled()) {
-                    Log.w(
-                        "KickRecentChat",
-                        "empty history source=$channelOrChatroomId start=$startTime cursor=${cursor ?: "-"} body=${raw.take(600).replace('\n', ' ')}"
-                    )
-                }
+        val url = "https://web.kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history?$query"
+        val raw = getRaw(url, isKickWeb = true)
+        val root = json.parseToJsonElement(raw)
+        return parseKickMessagesData(root, raw).also { parsed ->
+            if (parsed.messages.isEmpty() && isKickRecentChatDebugEnabled()) {
+                Log.w(
+                    "KickRecentChat",
+                    "empty history source=$channelOrChatroomId start=$startTime cursor=${cursor ?: "-"} body=${raw.take(600).replace('\n', ' ')}"
+                )
             }
         }
-        throw lastError ?: IOException("Kick chat history fetch failed")
     }
 
     suspend fun getLiveChatHistory(channelOrChatroomId: String): KickMessagesData {
-        val historyUrls = listOf(
-            "https://web.kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history",
-            "https://kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history",
-        )
-        var lastError: Throwable? = null
-        for (url in historyUrls) {
-            val raw = try {
-                getRaw(url, isKickWeb = true)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                lastError = error
-                continue
-            }
-            val root = try {
-                json.parseToJsonElement(raw)
-            } catch (error: Exception) {
-                lastError = error
-                continue
-            }
-            val data = (root as? JsonObject)?.get("data")
-            if (root !is JsonArray && (root as? JsonObject)?.get("messages") !is JsonArray &&
-                data !is JsonArray && (data as? JsonObject)?.get("messages") !is JsonArray
-            ) {
-                lastError = IOException("Kick chat history response has no message list")
-                continue
-            }
-            return parseKickMessagesData(root, raw).also { parsed ->
-                if (parsed.messages.isEmpty() && isKickRecentChatDebugEnabled()) {
-                    Log.d(
-                        "KickRecentChat",
-                        "empty live history source=$channelOrChatroomId body=${raw.take(600).replace('\n', ' ')}"
-                    )
-                }
+        val url = "https://web.kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history"
+        val raw = getRaw(url, isKickWeb = true)
+        val root = json.parseToJsonElement(raw)
+        val data = (root as? JsonObject)?.get("data")
+        if (root !is JsonArray && (root as? JsonObject)?.get("messages") !is JsonArray &&
+            data !is JsonArray && (data as? JsonObject)?.get("messages") !is JsonArray
+        ) {
+            throw IOException("Kick chat history response has no message list")
+        }
+        return parseKickMessagesData(root, raw).also { parsed ->
+            if (parsed.messages.isEmpty() && isKickRecentChatDebugEnabled()) {
+                Log.d(
+                    "KickRecentChat",
+                    "empty live history source=$channelOrChatroomId body=${raw.take(600).replace('\n', ' ')}"
+                )
             }
         }
-        throw lastError ?: IOException("Kick live chat history fetch failed")
     }
 
     internal suspend fun resolveNumericChannelId(channelId: String?, channelLogin: String?): String? {
@@ -4447,7 +4426,6 @@ class KickRepository @Inject constructor(
         val candidates = listOf(
             "https://web.kick.com/api/v1/clips/$encoded",
             "https://kick.com/api/v2/clips/$encoded",
-            "https://kick.com/api/v1/clips/$encoded",
         )
         for (url in candidates) {
             val root = runCatching { json.parseToJsonElement(getRaw(url, isKickWeb = true)) }.getOrNull() ?: continue
@@ -4669,15 +4647,9 @@ class KickRepository @Inject constructor(
             null
         }
         if (currentVideo != null) return@withContext currentVideo
-        val candidates = buildList {
-            resolvedChannelId?.let { add("https://web.kick.com/api/v1/channels/${urlEncode(it)}/videos/$encoded") }
-            add("https://web.kick.com/api/v1/videos/$encoded")
-            add("https://web.kick.com/api/v1/video/$encoded")
-            add("https://kick.com/api/v1/video/$encoded")
-            add("https://kick.com/api/v2/video/$encoded")
-            add("https://kick.com/api/v1/videos/$encoded")
-            add("https://kick.com/api/v2/videos/$encoded")
-        }
+        val candidates = listOfNotNull(
+            resolvedChannelId?.let { "https://web.kick.com/api/v1/channels/${urlEncode(it)}/videos/$encoded" },
+        )
         var fallbackVideo: Video? = null
         var broadcastVideo: Video? = null
         for (url in candidates) {
@@ -4805,7 +4777,7 @@ class KickRepository @Inject constructor(
         val videos = getWebChannelVideos(actualChannelId)
         val metadata = videos.firstOrNull { it.id == id } ?: listed?.let {
             videos.matchWebVideo(it.startedAt ?: it.uploadDate, it.title, it.duration)
-        } ?: return null
+        } ?: getWebChannelVideo(actualChannelId, id) ?: return null
         val playback = directPlayback ?: requestVodPlayback(metadata.id) ?: return null
         val canonical = listed ?: legacyVideos.singleOrNull {
             (it.startedAt ?: it.uploadDate)?.let(KickApiHelper::parseIso8601DateUTC) == metadata.startTimeMillis
@@ -4914,11 +4886,9 @@ class KickRepository @Inject constructor(
         // subscriber-only replays; they only run when the channel listing could not
         // supply a usable thumbnail or start time.
         if (thumbnailUrl.isNullOrBlank() || startMillis == null) {
-            val endpoints = buildList {
-                resolvedChannelId?.let { add("https://web.kick.com/api/v1/channels/${urlEncode(it)}/videos/${urlEncode(videoId)}") }
-                add("https://web.kick.com/api/v1/videos/${urlEncode(videoId)}")
-                add("https://web.kick.com/api/v1/video/${urlEncode(videoId)}")
-            }
+            val endpoints = listOfNotNull(
+                resolvedChannelId?.let { "https://web.kick.com/api/v1/channels/${urlEncode(it)}/videos/${urlEncode(videoId)}" },
+            )
             for (endpoint in endpoints) {
                 val data = runCatching {
                     val root = json.parseToJsonElement(getRaw(endpoint, isKickWeb = true))
@@ -6343,6 +6313,12 @@ class KickRepository @Inject constructor(
         }
 
         private const val PLAYBACK_URL_CACHE_TTL_MS = 120_000L
+        private const val KICK_MOBILE_APP_VERSION = "40.35.8"
+        private const val KICK_MOBILE_USER_AGENT =
+            "KickMobile/$KICK_MOBILE_APP_VERSION (com.kick.mobile; platform: android; build:60007008)"
+        private val UUID_V7_REGEX =
+            Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
+        private val KICK_FOLLOW_AUTH_COOKIE_NAMES = setOf("session_token", "auth-token", "kick_session")
 
         /** Fixed client token the official app sends as X-CLIENT-TOKEN on the viewer socket token fetch. */
         private val KICK_VIEWER_CLIENT_TOKEN = BuildConfig.KICK_VIEWER_CLIENT_TOKEN

@@ -270,7 +270,11 @@ object KickRewardsParsing {
             val slug = chObj.scalar("slug") ?: return@mapNotNull null
             val userObj = chObj["user"] as? JsonObject
             val username = userObj?.scalar("username") ?: chObj.scalar("username") ?: slug
-            val profilePic = userObj?.scalar("profile_picture") ?: chObj.scalar("profile_picture") ?: chObj.scalar("avatar_url")
+            val profilePic = userObj?.scalar("profile_picture")
+                ?: userObj?.scalar("profile_pic")
+                ?: chObj.scalar("profile_picture")
+                ?: chObj.scalar("profile_pic")
+                ?: chObj.scalar("avatar_url")
             KickDropParticipatingChannel(
                 slug = slug,
                 username = username,

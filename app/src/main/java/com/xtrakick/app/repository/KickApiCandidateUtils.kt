@@ -181,9 +181,6 @@ object KickApiCandidateUtils {
         val candidates = linkedSetOf<String>()
         historyId?.let { id ->
             candidates += "https://web.kick.com/api/v1/chat/${urlEncode(id)}/history"
-            // Official app 40.31.0 serves history from kick.com; probe it after the
-            // web host so it only matters if web.kick.com stops answering.
-            candidates += "https://kick.com/api/v1/chat/${urlEncode(id)}/history"
         }
         normalizedSlug?.let { slug ->
             val encoded = urlEncode(slug)
@@ -191,7 +188,6 @@ object KickApiCandidateUtils {
             candidates += "https://kick.com/api/v2/channels/$encoded/chatroom"
             candidates += "https://kick.com/api/v1/$encoded/chatroom"
             candidates += "https://kick.com/api/v2/channels/$encoded/info"
-            candidates += "https://kick.com/api/internal/v1/channels/$encoded/chatroom/pinned-message"
         }
         if (normalizedSlug == null) {
             normalizedChannelId?.let { id ->
@@ -199,7 +195,6 @@ object KickApiCandidateUtils {
                 candidates += "https://kick.com/api/v2/channels/$encoded"
                 candidates += "https://kick.com/api/v2/channels/$encoded/chatroom"
                 candidates += "https://kick.com/api/v1/channels/$encoded"
-                candidates += "https://kick.com/api/internal/v1/channels/$encoded/chatroom/pinned-message"
             }
         }
         return candidates.toList()
@@ -274,8 +269,8 @@ object KickApiCandidateUtils {
     /**
      * Badge catalog probe URLs for a channel.
      *
-     * Omits dead GET `api/v1|v2/chatrooms/{id}` and numeric `channels/{id}/chatroom` when slug present.
-     * Prefers slug chatroom/badges/info paths.
+     * Omits dead GET `api/v1|v2/chatrooms/{id}`, `/badges`, and numeric `channels/{id}/chatroom` when slug present.
+     * Prefers slug info/chatroom paths.
      */
     fun buildBadgeCatalogCandidates(
         channelSlug: String?,
@@ -288,20 +283,16 @@ object KickApiCandidateUtils {
             val encoded = urlEncode(slug)
             candidates += "https://kick.com/api/v2/channels/$encoded/info"
             candidates += "https://kick.com/api/v2/channels/$encoded/chatroom"
-            candidates += "https://kick.com/api/v2/channels/$encoded/chatroom/badges"
-            candidates += "https://kick.com/api/v2/channels/$encoded/badges"
             candidates += "https://kick.com/api/v1/$encoded/chatroom"
             candidates += "https://kick.com/api/v1/channels/$encoded"
         }
         normalizedChannelId?.let { id ->
             val encoded = urlEncode(id)
             candidates += "https://kick.com/api/v2/channels/$encoded/info"
-            candidates += "https://kick.com/api/v2/channels/$encoded/badges"
             // Numeric .../chatroom 404s in log when id is user/channel id, not slug.
             // Only probe chatroom under numeric id when no slug is available as a last resort.
             if (normalizedSlug == null) {
                 candidates += "https://kick.com/api/v2/channels/$encoded/chatroom"
-                candidates += "https://kick.com/api/v2/channels/$encoded/chatroom/badges"
             }
         }
         return candidates.toList()

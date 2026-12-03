@@ -25,15 +25,7 @@ import androidx.core.content.edit
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updateLayoutParams
-import androidx.credentials.CredentialManager
-import androidx.credentials.CustomCredential
-import androidx.credentials.GetCredentialRequest
-import androidx.credentials.exceptions.GetCredentialCancellationException
-import androidx.credentials.exceptions.GetCredentialException
-import androidx.credentials.exceptions.NoCredentialException
 import androidx.lifecycle.lifecycleScope
-import com.google.android.libraries.identity.googleid.GetGoogleIdOption
-import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.xtrakick.app.BuildConfig
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.ActivityLoginBinding
@@ -56,7 +48,6 @@ import com.xtrakick.app.util.tokenPrefs
 import com.xtrakick.app.service.FcmDeliveryWorker
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
-import org.json.JSONObject
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -135,15 +126,14 @@ class LoginActivity : BaseStateActivity() {
         binding.havingTrouble.setOnClickListener { startKickLoginExternal() }
         binding.openUrl.setOnClickListener { startKickLoginExternal() }
         binding.next.setOnClickListener { retryPendingKickCallback() }
-        binding.googleLoginButton.setOnClickListener { startGoogleLogin() }
         binding.kickLoginButton.setOnClickListener { startKickLogin() }
 
         if (!tryHandleKickCallback(intent.data)) {
-            showLoginOptions()
+            startKickLogin()
         }
     }
 
-    /** Entry chooser: Google (native, no browser) or Kick (in-app WebView), external browser as fallback. */
+    /** Fallback options shown if the login WebView renderer crashes. */
     private fun showLoginOptions() {
         callbackHandled = false
         pendingKickCallback = null
@@ -157,14 +147,12 @@ class LoginActivity : BaseStateActivity() {
         binding.copyCode.visibility = View.GONE
         binding.openUrl.visibility = View.GONE
         binding.next.visibility = View.GONE
-        binding.googleLoginButton.visibility = if (BuildConfig.GOOGLE_WEB_CLIENT_ID.isNotBlank()) View.VISIBLE else View.GONE
         binding.kickLoginButton.visibility = View.VISIBLE
         binding.havingTrouble.visibility = View.VISIBLE
         binding.havingTrouble.text = getString(R.string.open_browser_login_recommended)
     }
 
     private fun hideLoginOptions() {
-        binding.googleLoginButton.visibility = View.GONE
         binding.kickLoginButton.visibility = View.GONE
         binding.havingTrouble.visibility = View.GONE
     }
@@ -229,7 +217,7 @@ class LoginActivity : BaseStateActivity() {
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                return webView === loginWebView && request?.url?.let(::tryHandleKickCallback) == true
+                return webView === loginWebView && request?.isForMainFrame == true && tryHandleKickCallback(request.url)
             }
 
             @Suppress("OVERRIDE_DEPRECATION")
@@ -408,6 +396,7 @@ class LoginActivity : BaseStateActivity() {
         }
         hideLoginOptions()
         binding.loadingContainer.visibility = View.VISIBLE
+        binding.progressBar.visibility = View.VISIBLE
         binding.loadingTitle.text = getString(R.string.loading_kick_login)
         binding.loadingSubtitle.visibility = View.GONE
         binding.webProgressBar.visibility = View.VISIBLE
@@ -505,7 +494,11 @@ class LoginActivity : BaseStateActivity() {
 
                 val previousUserId = tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
                 AuthStateHelper.clearLegacyWebAuth(this@LoginActivity)
-                val websiteSessionCaptured = AuthStateHelper.captureKickWebsiteSession()
+                var websiteSessionCaptured = AuthStateHelper.captureKickWebsiteSession()
+                if (websiteSessionCaptured && kickRepository.getKickWebUserId() != userId) {
+                    AuthStateHelper.clearWebViewSession()
+                    websiteSessionCaptured = false
+                }
                 Log.i(TAG, "Kick website session after OAuth callback present=$websiteSessionCaptured")
                 tokenPrefs().edit {
                     if (previousUserId != userId) remove(AppConstants.KICK_CHAT_COLOR)
@@ -622,132 +615,6 @@ class LoginActivity : BaseStateActivity() {
             ).show()
             setResult(RESULT_OK)
             finish()
-        }
-    }
-
-    /**
-     * Native Google sign-in: Credential Manager yields a Google idToken, which is
-     * exchanged for Kick's own mobile bearer — the same login the official Kick app
-     * performs. No browser involved. Falls back to the Kick WebView login when
-     * Google Play Services or the account picker is unavailable.
-     */
-    private fun startGoogleLogin() {
-        if (BuildConfig.GOOGLE_WEB_CLIENT_ID.isBlank()) {
-            Toast.makeText(this@LoginActivity, R.string.google_sign_in_failed, Toast.LENGTH_SHORT).show()
-            showLoginOptions()
-            return
-        }
-        hideLoginOptions()
-        binding.loadingContainer.visibility = View.VISIBLE
-        binding.progressBar.visibility = View.VISIBLE
-        binding.loadingTitle.text = getString(R.string.logging_in)
-        binding.loadingSubtitle.visibility = View.GONE
-        lifecycleScope.launch {
-            val idToken = try {
-                val credentialManager = CredentialManager.create(this@LoginActivity)
-                val googleIdOption = GetGoogleIdOption.Builder()
-                    .setServerClientId(BuildConfig.GOOGLE_WEB_CLIENT_ID)
-                    .setFilterByAuthorizedAccounts(false)
-                    .setAutoSelectEnabled(false)
-                    .build()
-                val result = credentialManager.getCredential(
-                    this@LoginActivity,
-                    GetCredentialRequest.Builder()
-                        .addCredentialOption(googleIdOption)
-                        .build(),
-                )
-                val credential = result.credential
-                if (credential !is CustomCredential ||
-                    credential.type != GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-                ) {
-                    throw IllegalStateException("unexpected credential type: ${credential.type}")
-                }
-                GoogleIdTokenCredential.createFrom(credential.data).idToken
-            } catch (e: NoCredentialException) {
-                Log.w(TAG, "No Google account available on this device", e)
-                Toast.makeText(this@LoginActivity, R.string.google_sign_in_failed, Toast.LENGTH_LONG).show()
-                showLoginOptions()
-                return@launch
-            } catch (e: GetCredentialException) {
-                Log.w(TAG, "Google credential picker failed", e)
-                if (e !is GetCredentialCancellationException) {
-                    Toast.makeText(this@LoginActivity, R.string.google_sign_in_failed, Toast.LENGTH_LONG).show()
-                }
-                showLoginOptions()
-                return@launch
-            } catch (e: Exception) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                // Most commonly NoClassDefFoundError on devices without Play Services,
-                // or an unexpected credential payload from the framework.
-                Log.w(TAG, "Google sign-in failed before token exchange", e)
-                Toast.makeText(this@LoginActivity, R.string.google_sign_in_failed, Toast.LENGTH_LONG).show()
-                showLoginOptions()
-                return@launch
-            }
-            if (idToken.isBlank()) {
-                Toast.makeText(this@LoginActivity, R.string.google_sign_in_failed, Toast.LENGTH_LONG).show()
-                showLoginOptions()
-                return@launch
-            }
-            try {
-                val mobileToken = kickRepository.exchangeGoogleMobileLogin(idToken)
-                val user = runCatching { kickRepository.getKickMobileUser(mobileToken) }.getOrNull()
-                var userId = user?.optString("id")?.takeIf { it.isNotBlank() && it != "null" }
-                var loginName = user?.optString("username")?.takeIf { it.isNotBlank() && it != "null" } ?: userId
-
-                if (userId.isNullOrBlank() && loginName.isNullOrBlank()) {
-                    val jwtClaims = runCatching {
-                        val parts = mobileToken.split(".")
-                        if (parts.size >= 2) {
-                            val decoded = android.util.Base64.decode(parts[1], android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
-                            JSONObject(String(decoded, Charsets.UTF_8))
-                        } else null
-                    }.getOrNull()
-                    userId = jwtClaims?.optString("sub")?.takeIf { it.isNotBlank() && it != "null" }
-                    loginName = jwtClaims?.optString("username")?.takeIf { it.isNotBlank() && it != "null" }
-                        ?: jwtClaims?.optString("name")?.takeIf { it.isNotBlank() && it != "null" }
-                        ?: userId
-                }
-
-                if (userId.isNullOrBlank() && loginName.isNullOrBlank()) {
-                    Log.w(TAG, "Google login failed: unable to resolve user identity from token")
-                    Toast.makeText(this@LoginActivity, R.string.google_sign_in_failed, Toast.LENGTH_LONG).show()
-                    showLoginOptions()
-                    return@launch
-                }
-
-                val previousUserId = tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
-                val previousLogin = tokenPrefs().getString(AppConstants.KICK_USER_LOGIN, null)
-                AuthStateHelper.clearLegacyWebAuth(this@LoginActivity)
-                // The mobile bearer is cookie-independent; drop any previous account's
-                // website session so web requests can't mix accounts.
-                AuthStateHelper.clearWebViewSession()
-                tokenPrefs().edit {
-                    if (previousUserId != userId || (userId.isNullOrBlank() && !previousLogin.equals(loginName, ignoreCase = true))) {
-                        remove(AppConstants.KICK_CHAT_COLOR)
-                    }
-                    putString(AppConstants.KICK_ACCESS_TOKEN, mobileToken)
-                    remove(AppConstants.KICK_REFRESH_TOKEN)
-                    putLong(AppConstants.KICK_ACCESS_TOKEN_EXPIRES_AT, 0L)
-                    putString(AppConstants.KICK_TOKEN_TYPE, "Bearer")
-                    putString(AppConstants.KICK_LOGIN_METHOD, AppConstants.KICK_LOGIN_METHOD_GOOGLE)
-                    putString(AppConstants.KICK_USER_ID, userId)
-                    putString(AppConstants.KICK_USER_LOGIN, loginName)
-                    putString(AppConstants.USER_ID, userId)
-                    putString(AppConstants.USERNAME, loginName)
-                }
-                val networkLibrary = prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp")
-                followImporter.schedulePostLoginImport(networkLibrary)
-                AuthStateHelper.notifyAuthStateChanged(true)
-                setResult(RESULT_OK)
-                finish()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Google idToken exchange with Kick failed", e)
-                Toast.makeText(this@LoginActivity, R.string.connection_error, Toast.LENGTH_LONG).show()
-                showLoginOptions()
-            }
         }
     }
 

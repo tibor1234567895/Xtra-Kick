@@ -4,6 +4,7 @@ import com.xtrakick.app.db.LocalFollowsChannelDao
 import com.xtrakick.app.db.AppDatabase
 import androidx.room.withTransaction
 import com.xtrakick.app.model.ui.LocalFollowChannel
+import com.xtrakick.app.model.PendingKickFollow
 import com.xtrakick.app.util.AppConstants
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -14,6 +15,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
+import java.util.UUID
 
 @Singleton
 class LocalFollowChannelRepository @Inject constructor(
@@ -26,9 +28,124 @@ class LocalFollowChannelRepository @Inject constructor(
     private val revision = AtomicLong()
     val changeVersion: Long get() = revision.get()
 
+    val pendingKickFollows get() = database.pendingKickFollows()
+
+    fun observeFollowing(login: String) = localFollowsChannelDao.observeFollowing(login.lowercase(Locale.ROOT))
+
+    fun observeKickFollowPending(login: String) = pendingKickFollows.observePending(login.lowercase(Locale.ROOT))
+
+    suspend fun stageKickFollow(accountId: String, item: LocalFollowChannel, following: Boolean): PendingKickFollow = withContext(Dispatchers.IO) {
+        val action = database.withTransaction {
+            val login = requireNotNull(item.userLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank))
+            val existing = findExistingFollow(item.userId, login)
+            val pending = pendingKickFollows.get(accountId, login)?.takeUnless { it.failed }
+            val action = PendingKickFollow(accountId, login, item.userId ?: login,
+                item.userName ?: existing?.userName, item.channelLogo ?: existing?.channelLogo, following,
+                pending?.previousSourceMask ?: existing?.sourceMask ?: 0, UUID.randomUUID().toString())
+            pendingKickFollows.put(action)
+            if (following) {
+                upsertLocalFollowInternal(action.channelId, login, action.name, action.logo, AppConstants.FOLLOW_SOURCE_MASK_KICK)
+            } else {
+                existing?.let { localFollowsChannelDao.delete(it) }
+            }
+            action
+        }
+        notifyFollowsChanged()
+        action
+    }
+
+    suspend fun finishKickFollow(action: PendingKickFollow) = withContext(Dispatchers.IO) {
+        val confirmed = database.withTransaction {
+            val current = pendingKickFollows.get(action.accountId, action.login) ?: return@withTransaction false
+            if (current.revision == action.revision) {
+                pendingKickFollows.remove(action.accountId, action.login, action.revision)
+            } else {
+                val confirmedMask = if (action.following) {
+                    current.previousSourceMask or AppConstants.FOLLOW_SOURCE_MASK_KICK
+                } else {
+                    0
+                }
+                val updated = current.copy(previousSourceMask = confirmedMask)
+                pendingKickFollows.put(updated)
+                if (updated.failed) {
+                    restoreKickFollow(updated)
+                }
+            }
+            // Invalidate snapshots before removal of the pending guard becomes visible.
+            revision.incrementAndGet()
+            true
+        }
+        if (confirmed) _followsChanged.tryEmit(Unit)
+    }
+
+    suspend fun discardKickFollow(action: PendingKickFollow, activeAccountId: String?) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            if (pendingKickFollows.get(action.accountId, action.login)?.revision != action.revision) return@withTransaction
+            val anotherAccountHasIntent = activeAccountId?.let { pendingKickFollows.get(it, action.login) }?.failed == false
+            if (!anotherAccountHasIntent) {
+                val existing = findExistingFollow(action.channelId, action.login)
+                val localMask = (action.previousSourceMask or (existing?.sourceMask ?: 0)) and AppConstants.FOLLOW_SOURCE_MASK_LOCAL
+                when {
+                    localMask == 0 -> existing?.let { localFollowsChannelDao.delete(it) }
+                    existing != null -> {
+                        existing.sourceMask = localMask
+                        localFollowsChannelDao.update(existing)
+                    }
+                    else -> upsertLocalFollowInternal(action.channelId, action.login, action.name, action.logo, localMask)
+                }
+            }
+            pendingKickFollows.remove(action.accountId, action.login, action.revision)
+        }
+        notifyFollowsChanged()
+    }
+
+    suspend fun failKickFollow(action: PendingKickFollow, permanent: Boolean) = withContext(Dispatchers.IO) {
+        var changed = false
+        database.withTransaction {
+            val current = pendingKickFollows.get(action.accountId, action.login) ?: return@withTransaction
+            if (current.revision != action.revision) return@withTransaction
+            pendingKickFollows.put(current.copy(attempts = current.attempts + 1, failed = permanent))
+            if (permanent) {
+                restoreKickFollow(current)
+                changed = true
+            }
+        }
+        if (changed) notifyFollowsChanged()
+    }
+
+    private fun restoreKickFollow(action: PendingKickFollow) {
+        val existing = findExistingFollow(action.channelId, action.login)
+        val mask = action.previousSourceMask or ((existing?.sourceMask ?: 0) and AppConstants.FOLLOW_SOURCE_MASK_LOCAL)
+        if (mask == 0) {
+            existing?.let { localFollowsChannelDao.delete(it) }
+        } else if (existing != null) {
+            existing.sourceMask = mask
+            localFollowsChannelDao.update(existing)
+        } else {
+            upsertLocalFollowInternal(action.channelId, action.login, action.name, action.logo, mask)
+        }
+    }
+
     fun notifyFollowsChanged() {
         revision.incrementAndGet()
         _followsChanged.tryEmit(Unit)
+    }
+
+    internal suspend fun cacheKickFollow(item: LocalFollowChannel, canApply: () -> Boolean): Boolean = withContext(Dispatchers.IO) {
+        val login = item.userLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank)
+            ?: return@withContext false
+        try {
+            val saved = database.withTransaction {
+                if (!canApply() || pendingKickFollows.hasPending(login)) return@withTransaction false
+                upsertLocalFollowInternal(item.userId, login, item.userName, item.channelLogo, AppConstants.FOLLOW_SOURCE_MASK_KICK)
+                if (!canApply()) throw FollowSyncChanged()
+                true
+            }
+            if (saved) notifyFollowsChanged()
+            saved
+        } catch (_: FollowSyncChanged) {
+            false
+        }
     }
 
     suspend fun reconcileKickFollows(items: List<LocalFollowChannel>, canApply: () -> Boolean): Boolean = withContext(Dispatchers.IO) {
@@ -37,13 +154,16 @@ class LocalFollowChannelRepository @Inject constructor(
             val applied = database.withTransaction {
                 if (!canApply()) return@withTransaction false
                 val existing = dedupeFollows(localFollowsChannelDao.getAll())
+                val pendingLogins = pendingKickFollows.pending().mapTo(HashSet()) { it.login }
                 val byLogin = existing.mapNotNull { item ->
                     item.userLogin?.trim()?.lowercase(Locale.ROOT)?.let { it to item }
                 }.toMap()
                 val incoming = items.associateBy { it.userLogin?.trim()?.lowercase(Locale.ROOT) }
                 require(null !in incoming && "" !in incoming) { "Missing synced Kick login" }
                 items.forEach { item ->
-                    val saved = byLogin[item.userLogin?.trim()?.lowercase(Locale.ROOT)]
+                    val login = item.userLogin?.trim()?.lowercase(Locale.ROOT)
+                    if (login in pendingLogins) return@forEach
+                    val saved = byLogin[login]
                     if (saved == null) {
                         item.sourceMask = AppConstants.FOLLOW_SOURCE_MASK_KICK
                         localFollowsChannelDao.insert(item)
@@ -62,7 +182,9 @@ class LocalFollowChannelRepository @Inject constructor(
                     }
                 }
                 existing.forEach { item ->
-                    if (item.isKickFollow && item.userLogin?.trim()?.lowercase(Locale.ROOT) !in incoming) {
+                    val login = item.userLogin?.trim()?.lowercase(Locale.ROOT)
+                    if (login in pendingLogins) return@forEach
+                    if (item.isKickFollow && login !in incoming) {
                         if ((item.sourceMask and AppConstants.FOLLOW_SOURCE_MASK_LOCAL) != 0) {
                             item.sourceMask = item.sourceMask and AppConstants.FOLLOW_SOURCE_MASK_KICK.inv()
                             localFollowsChannelDao.update(item)

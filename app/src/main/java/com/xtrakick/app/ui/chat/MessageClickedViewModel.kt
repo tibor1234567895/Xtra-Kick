@@ -1,19 +1,25 @@
 package com.xtrakick.app.ui.chat
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.xtrakick.app.R
 import com.xtrakick.app.model.ui.LocalFollowChannel
 import com.xtrakick.app.model.ui.MutedChatUser
 import com.xtrakick.app.model.ui.User
 import com.xtrakick.app.repository.KickAccountMutedUsersStore
 import com.xtrakick.app.repository.KickPublicApiRepository
 import com.xtrakick.app.repository.KickRepository
+import com.xtrakick.app.repository.KickFollowActions
 import com.xtrakick.app.repository.LocalFollowChannelRepository
 import com.xtrakick.app.repository.MutedChatUsersRepository
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.KickApiHelper
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -29,6 +35,7 @@ data class MessageClickedUiState(
     val canFollow: Boolean = false,
     val isKickTarget: Boolean = false,
     val isFollowActionInProgress: Boolean = false,
+    val isFollowSyncing: Boolean = false,
     val isMuted: Boolean = false,
     val isMuteActionInProgress: Boolean = false,
 )
@@ -40,6 +47,8 @@ class MessageClickedViewModel @Inject constructor(
     private val kickAccountMutedUsersStore: KickAccountMutedUsersStore,
     private val localFollowChannelRepository: LocalFollowChannelRepository,
     private val mutedChatUsersRepository: MutedChatUsersRepository,
+    @param:ApplicationContext private val applicationContext: Context,
+    private val followActions: KickFollowActions,
 ) : ViewModel() {
 
     val integrity = MutableStateFlow<String?>(null)
@@ -59,6 +68,8 @@ class MessageClickedViewModel @Inject constructor(
     private var currentEnableIntegrity = false
     private var currentIsKick = false
     private var isLoadingUser = false
+    private var followStateJob: Job? = null
+    private var followSyncingJob: Job? = null
 
     fun getCachedUser(login: String?): User? = login?.let { slug ->
         kickRepository.getCachedChannel(slug)?.let { kickRepository.toUser(it) }
@@ -87,6 +98,21 @@ class MessageClickedViewModel @Inject constructor(
         currentKickPublicApiHeaders = kickPublicApiHeaders
         currentEnableIntegrity = enableIntegrity
         currentIsKick = isKick
+        if (isKick && !channelLogin.isNullOrBlank()) {
+            followActions.prepare()
+            followStateJob?.cancel()
+            followStateJob = viewModelScope.launch {
+                localFollowChannelRepository.observeFollowing(channelLogin).collect {
+                    uiState.value = uiState.value.copy(isFollowing = it)
+                }
+            }
+            followSyncingJob?.cancel()
+            followSyncingJob = viewModelScope.launch {
+                localFollowChannelRepository.observeKickFollowPending(channelLogin).collect {
+                    uiState.value = uiState.value.copy(isFollowSyncing = it)
+                }
+            }
+        }
 
         viewModelScope.launch {
             isLoadingUser = true
@@ -210,56 +236,41 @@ class MessageClickedViewModel @Inject constructor(
         return null
     }
 
-    /** Saves the follow with the chosen source, mirroring the channel-page pattern:
-     * Kick follow = local record with the Kick mask + best-effort account mirror;
-     * local-only = local record without touching the Kick account. */
     fun follow(kickFollow: Boolean, displayName: String?) {
-        if (!currentIsKick) return
+        if (!currentIsKick || uiState.value.isFollowActionInProgress) return
         val userId = currentChannelId
         val channelLogin = currentChannelLogin
         if (userId.isNullOrBlank() && channelLogin.isNullOrBlank()) return
         viewModelScope.launch {
             uiState.value = uiState.value.copy(isFollowActionInProgress = true)
             try {
-                val name = displayName ?: currentChannelName ?: channelLogin ?: "channel"
-                localFollowChannelRepository.saveFollow(
+                followActions.follow(
                     LocalFollowChannel(
                         userId = userId ?: channelLogin.orEmpty(),
                         userLogin = channelLogin,
                         userName = currentChannelName ?: displayName,
                         channelLogo = currentChannelLogo,
                         sourceMask = if (kickFollow) {
-                            AppConstants.FOLLOW_SOURCE_MASK_KICK or AppConstants.FOLLOW_SOURCE_MASK_LOCAL
+                            AppConstants.FOLLOW_SOURCE_MASK_KICK
                         } else {
                             AppConstants.FOLLOW_SOURCE_MASK_LOCAL
                         },
-                    )
+                    ), kickFollow,
                 )
-                val slug = channelLogin?.trim()?.takeIf { it.isNotBlank() }
-                val kickApplied = if (kickFollow && slug != null && kickRepository.hasKickAccountFollowCapability()) {
-                    runCatching { kickRepository.setKickAccountFollow(slug, true) }
-                        .onFailure { DiagnosticLogger.w(TAG, "Kick account follow failed for $slug: ${it.message}") }
-                        .getOrNull() == true
-                } else {
-                    null
-                }
-                _events.emit(
-                    when (kickApplied) {
-                        true -> "You're now following $name on Kick"
-                        false -> "You're now following $name (Kick account sync failed)"
-                        else -> "You're now following $name (local only)"
-                    }
-                )
-                uiState.value = uiState.value.copy(isFollowing = true)
+                uiState.value = uiState.value.copy(isFollowing = localFollowChannelRepository.getFollow(userId, channelLogin) != null)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _events.emit(e.message ?: "Unable to update follow state.")
+                DiagnosticLogger.w(TAG, "Follow failed: ${e.message}")
+                _events.emit(applicationContext.getString(R.string.kick_follow_update_failed))
+            } finally {
+                uiState.value = uiState.value.copy(isFollowActionInProgress = false)
             }
-            uiState.value = uiState.value.copy(isFollowActionInProgress = false)
         }
     }
 
     fun unfollow(displayName: String?) {
-        if (!currentIsKick) return
+        if (!currentIsKick || uiState.value.isFollowActionInProgress) return
         val userId = currentChannelId
         val channelLogin = currentChannelLogin
         if (userId.isNullOrBlank() && channelLogin.isNullOrBlank()) return
@@ -267,21 +278,16 @@ class MessageClickedViewModel @Inject constructor(
             uiState.value = uiState.value.copy(isFollowActionInProgress = true)
             try {
                 val name = displayName ?: currentChannelName ?: channelLogin ?: "channel"
-                // Only mirror the unfollow onto the Kick account when the record
-                // was a Kick follow — local-only follows never touch the account.
-                val wasKickFollow = localFollowChannelRepository.getFollow(userId, channelLogin)?.isKickFollow == true
-                localFollowChannelRepository.removeLocalFollow(userId, channelLogin)
-                val slug = channelLogin?.trim()?.takeIf { it.isNotBlank() }
-                if (wasKickFollow && slug != null && kickRepository.hasKickAccountFollowCapability()) {
-                    runCatching { kickRepository.setKickAccountFollow(slug, false) }
-                        .onFailure { DiagnosticLogger.w(TAG, "Kick account unfollow failed for $slug: ${it.message}") }
-                }
-                _events.emit("Unfollowed $name")
-                uiState.value = uiState.value.copy(isFollowing = false)
+                followActions.unfollow(LocalFollowChannel(userId, channelLogin, currentChannelName ?: name, currentChannelLogo), kickDefault = false)
+                uiState.value = uiState.value.copy(isFollowing = localFollowChannelRepository.getFollow(userId, channelLogin) != null)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _events.emit(e.message ?: "Unable to update follow state.")
+                DiagnosticLogger.w(TAG, "Unfollow failed: ${e.message}")
+                _events.emit(applicationContext.getString(R.string.kick_follow_update_failed))
+            } finally {
+                uiState.value = uiState.value.copy(isFollowActionInProgress = false)
             }
-            uiState.value = uiState.value.copy(isFollowActionInProgress = false)
         }
     }
 

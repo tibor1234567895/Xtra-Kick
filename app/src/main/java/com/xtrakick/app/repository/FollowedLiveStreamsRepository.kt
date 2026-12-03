@@ -49,7 +49,7 @@ class FollowedLiveStreamsRepository @Inject constructor(
     companion object {
         private const val TAG = "FollowedLiveRepo"
         const val CACHE_KEY = "followed_streams_cache_v1"
-        private const val BROADCASTER_ID_CACHE_KEY = "kick_broadcaster_id_cache_v1"
+        internal const val BROADCASTER_ID_CACHE_KEY = "kick_broadcaster_id_cache_v2"
         const val CACHE_TTL_MS = 45_000L
         // /public/v1/livestreams caps broadcaster_user_id params at 50 per request (400 above).
         private const val LIVESTREAM_BATCH_SIZE = 50
@@ -181,8 +181,6 @@ class FollowedLiveStreamsRepository @Inject constructor(
         }
 
         val savedLogins = follows.mapNotNull { it.userLogin?.trim()?.lowercase(Locale.ROOT) }.toHashSet()
-        val previouslyLiveLogins = freshCache(24L * 60L * 60L * 1000L)
-            .orEmpty().mapNotNull { it.channelLogin?.trim()?.lowercase(Locale.ROOT) }.toHashSet()
 
         val resolved = LinkedHashMap<String, Stream>()
 
@@ -219,7 +217,6 @@ class FollowedLiveStreamsRepository @Inject constructor(
         var attemptedNetwork = false
         var anyNetworkSucceeded = false
 
-        var officialLiveSucceeded = false
         if (kickRepository.hasKickAccountFollowCapability()) {
             attemptedNetwork = true
             try {
@@ -234,7 +231,6 @@ class FollowedLiveStreamsRepository @Inject constructor(
                 if (officialLive.isNotEmpty()) {
                     onPartial(resolved.values.toList().sortedByViewersDesc())
                 }
-                officialLiveSucceeded = true
                 anyNetworkSucceeded = true
             } catch (error: CancellationException) {
                 throw error
@@ -251,9 +247,6 @@ class FollowedLiveStreamsRepository @Inject constructor(
         }
         val unresolvedFollows = follows.filter { follow ->
             val login = follow.userLogin?.trim()?.lowercase(Locale.ROOT)
-            // A previously live saved channel may have been unfollowed elsewhere. Check its
-            // live status independently until the staged follow snapshot can be applied.
-            if (officialLiveSucceeded && !follow.isLocalOnlyFollow && login !in previouslyLiveLogins) return@filter false
             val id = follow.userId?.trim()
             (login == null || login !in alreadyResolvedLogins) && (id == null || id !in alreadyResolvedIds)
         }
@@ -388,22 +381,13 @@ class FollowedLiveStreamsRepository @Inject constructor(
             return null
         }
         val broadcasterIdsByLogin = loadBroadcasterIdCache()
-        var cacheChanged = false
         val followsByBroadcasterId = follows
             .mapNotNull { follow ->
                 val login = follow.userLogin?.takeIf { it.isNotBlank() }?.lowercase(Locale.ROOT)
-                val followUserId = follow.userId?.trim()?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
-                val resolvedId = followUserId ?: login?.let { broadcasterIdsByLogin[it] }
-                if (login != null && resolvedId != null && broadcasterIdsByLogin[login] != resolvedId) {
-                    broadcasterIdsByLogin[login] = resolvedId
-                    cacheChanged = true
-                }
+                val resolvedId = login?.let { broadcasterIdsByLogin[it] }
                 resolvedId?.let { id -> id to follow }
             }
             .toMap()
-        if (cacheChanged) {
-            persistBroadcasterIdCache(broadcasterIdsByLogin)
-        }
         if (followsByBroadcasterId.isEmpty()) {
             debugInfo("Fast path skipped: no cached broadcaster ids")
             return null
@@ -468,14 +452,8 @@ class FollowedLiveStreamsRepository @Inject constructor(
 
         followByLogin.forEach { (login, follow) ->
             val cachedId = broadcasterIdCache[login]
-            val followUserId = follow.userId?.trim()?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
-            val resolvedId = followUserId ?: cachedId
-            if (resolvedId != null) {
-                followsByBroadcasterId[resolvedId] = follow
-                if (broadcasterIdCache[login] != resolvedId) {
-                    broadcasterIdCache[login] = resolvedId
-                    cacheChanged = true
-                }
+            if (cachedId != null) {
+                followsByBroadcasterId[cachedId] = follow
             }
         }
 

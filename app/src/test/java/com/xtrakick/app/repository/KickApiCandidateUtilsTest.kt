@@ -149,7 +149,7 @@ class KickApiCandidateUtilsTest {
     }
 
     @Test
-    fun `pinned gift candidates omit chatrooms path and numeric chatroom when slug present`() {
+    fun `pinned gift candidates omit chatrooms path, dead pinned-message, and kick history`() {
         val candidates = KickApiCandidateUtils.buildPinnedGiftCandidates(
             channelSlug = "4head",
             channelId = "2642629",
@@ -162,6 +162,8 @@ class KickApiCandidateUtilsTest {
         assertTrue(candidates.contains("https://kick.com/api/v2/channels/4head/chatroom"))
         assertFalse(candidates.any { it.contains("/chatrooms/") })
         assertFalse(candidates.any { it.contains("/channels/2642629/chatroom") })
+        assertFalse(candidates.any { it.contains("pinned-message") })
+        assertFalse(candidates.any { it.startsWith("https://kick.com/api/v1/chat/") })
     }
 
     @Test
@@ -218,19 +220,18 @@ class KickApiCandidateUtilsTest {
     }
 
     @Test
-    fun `badge catalog candidates drop dead chatrooms and numeric chatroom when slug present`() {
-        // Log: GET api/v1|v2/chatrooms/{n} 405/404; channels/{userId}/chatroom 404.
+    fun `badge catalog candidates drop dead chatrooms, badges, and numeric chatroom when slug present`() {
+        // Log: GET api/v1|v2/chatrooms/{n} 405/404; channels/{userId}/chatroom 404; /badges 404.
         val candidates = KickApiCandidateUtils.buildBadgeCatalogCandidates(
             channelSlug = "4head",
             channelId = "2642629",
         )
         assertTrue(candidates.contains("https://kick.com/api/v2/channels/4head/chatroom"))
-        assertTrue(candidates.contains("https://kick.com/api/v2/channels/4head/badges"))
-        assertTrue(candidates.contains("https://kick.com/api/v2/channels/4head/chatroom/badges"))
+        assertTrue(candidates.contains("https://kick.com/api/v2/channels/4head/info"))
+        assertTrue(candidates.contains("https://kick.com/api/v1/4head/chatroom"))
+        assertFalse(candidates.any { it.contains("/badges") })
         assertFalse(candidates.any { it.contains("/chatrooms/") })
         assertFalse(candidates.any { it.contains("/channels/2642629/chatroom") })
-        // Numeric channel document/badges without .../chatroom remain OK fallbacks.
-        assertTrue(candidates.contains("https://kick.com/api/v2/channels/2642629/badges"))
         assertTrue(candidates.contains("https://kick.com/api/v2/channels/2642629/info"))
     }
 

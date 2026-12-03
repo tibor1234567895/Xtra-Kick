@@ -42,6 +42,7 @@ import com.xtrakick.app.util.CrashReports
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.chat.StvCdnHealth
 import com.xtrakick.app.repository.NotificationUsersRepository
+import com.xtrakick.app.repository.KickFollowActions
 import dagger.Lazy
 import dagger.hilt.android.HiltAndroidApp
 import okhttp3.Call
@@ -156,6 +157,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         super.onCreate()
         INSTANCE = this
         DiagnosticLogger.init(this)
+        followActions.get().resumePending()
         val previousUncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
@@ -230,6 +232,9 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
 
     @Inject
     lateinit var notificationUsersRepository: Lazy<NotificationUsersRepository>
+
+    @Inject
+    lateinit var followActions: Lazy<KickFollowActions>
 
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()

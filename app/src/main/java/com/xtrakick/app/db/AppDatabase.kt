@@ -2,6 +2,7 @@ package com.xtrakick.app.db
 
 import androidx.room.Database
 import androidx.room.RoomDatabase
+import com.xtrakick.app.model.PendingKickFollow
 import com.xtrakick.app.model.NotificationUser
 import com.xtrakick.app.model.ShownNotification
 import com.xtrakick.app.model.VideoPosition
@@ -19,10 +20,12 @@ import com.xtrakick.app.model.ui.SortGame
 import com.xtrakick.app.model.ui.VodBookmarkIgnoredUser
 
 @Database(
-    entities = [OfflineVideo::class, RecentEmote::class, VideoPosition::class, VideoPositionAlias::class, LocalFollowChannel::class, LocalFollowGame::class, Bookmark::class, VodBookmarkIgnoredUser::class, SortChannel::class, SortGame::class, ShownNotification::class, NotificationUser::class, SavedFilter::class, RecentSearch::class, MutedChatUser::class],
-    version = 41
+    entities = [OfflineVideo::class, RecentEmote::class, VideoPosition::class, VideoPositionAlias::class, LocalFollowChannel::class, LocalFollowGame::class, Bookmark::class, VodBookmarkIgnoredUser::class, SortChannel::class, SortGame::class, ShownNotification::class, NotificationUser::class, SavedFilter::class, RecentSearch::class, MutedChatUser::class, PendingKickFollow::class],
+    version = 42
 )
 abstract class AppDatabase : RoomDatabase() {
+
+    abstract fun pendingKickFollows(): PendingKickFollowDao
 
     abstract fun videos(): VideosDao
     abstract fun recentEmotes(): RecentEmotesDao
