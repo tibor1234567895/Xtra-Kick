@@ -24,6 +24,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.util.Rational
+import android.view.KeyEvent
 import android.view.Menu
 import android.view.View
 import android.view.ViewGroup
@@ -240,6 +241,16 @@ class MainActivity : BaseStateActivity() {
     private var videoOpenJob: Job? = null
 
     //Lifecycle methods
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val player = supportFragmentManager.fragments
+            .filterIsInstance<PlayerFragment>()
+            .firstOrNull { it.view?.isShown == true }
+        if (player != null && player.handleTvKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

@@ -1078,6 +1078,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun setupGestures() {
+        val binding = _binding ?: return
         touchSlop = ViewConfiguration.get(requireContext()).scaledTouchSlop
         videoZoom = VideoZoomController(
             requireContext(),
@@ -1116,6 +1117,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             override fun onDown(e: MotionEvent): Boolean = true
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (_binding !== binding) return false
                 if (!isMaximized) {
                     maximize()
                 } else {
@@ -1125,6 +1127,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (_binding !== binding) return false
                 if (!isMaximized) {
                     maximize()
                     return true
@@ -1140,6 +1143,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
                 velocityX: Float,
                 velocityY: Float,
             ): Boolean {
+                if (_binding !== binding) return false
                 val zoom = videoZoom
                 if (e1 == null || !isMaximized || zoom?.gestureActive == true || zoom?.isZoomed() == true ||
                     chatDragActive
@@ -1165,6 +1169,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
 
         // Shell targets (gaps between tiles / letterbox): pinch zoom + chat drag + fling/tap.
         val shellTouchListener = View.OnTouchListener { v, event ->
+            if (_binding !== binding) return@OnTouchListener false
             if (!isMaximized) {
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     v.performClick()
@@ -1201,6 +1206,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         val binding = _binding ?: return
         val detector = GestureDetector(requireContext(), object : GestureDetector.SimpleOnGestureListener() {
             override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (_binding !== binding) return false
                 val current = currentLayoutPreset()
                 val target = if (current == MultiPovLayoutPreset.PRIMARY_TOP) MultiPovLayoutPreset.EQUAL else MultiPovLayoutPreset.PRIMARY_TOP
                 android.transition.TransitionManager.beginDelayedTransition(
@@ -1499,6 +1505,11 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
     }
 
     override fun onDestroyView() {
+        val now = SystemClock.uptimeMillis()
+        val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        gestureDetector?.onTouchEvent(cancel)
+        cancel.recycle()
+        gestureDetector = null
         restoreImmersiveLayout()
         showStatusBar()
         backgroundPauseRunnable?.let { view?.removeCallbacks(it) }
@@ -2262,10 +2273,12 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun wireTileInteractions(tileBinding: ItemMultipovTileBinding, slot: MultiPovSlot) {
+        val binding = _binding ?: return
         val tileGesture = GestureDetector(requireContext(), object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent): Boolean = true
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                if (_binding !== binding || tileBindings[slot.key] !== tileBinding) return false
                 if (suppressTileMenu) return true
                 // Two jobs, split by target so they can't collide:
                 // - tap another tile = silent sound swap, overlay stays off
@@ -2282,6 +2295,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             }
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (_binding !== binding || tileBindings[slot.key] !== tileBinding) return false
                 if (suppressTileMenu) return true
                 // Immersive toggle rebuilds the grid mid-gesture; the old detector
                 // never sees ACTION_UP, so its pending long-press would open the
@@ -2300,6 +2314,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             }
 
             override fun onLongPress(e: MotionEvent) {
+                if (_binding !== binding || tileBindings[slot.key] !== tileBinding) return
                 // Never open the tile menu during/after a zoom or pan gesture.
                 if (suppressTileMenu || videoZoom?.gestureActive == true || videoZoom?.panMoved == true) {
                     return
@@ -2308,9 +2323,11 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             }
         })
         tileBinding.root.setOnClickListener {
+            if (_binding !== binding || tileBindings[slot.key] !== tileBinding) return@setOnClickListener
             if (!isMaximized) maximize()
         }
         tileBinding.root.setOnTouchListener { v, event ->
+            if (_binding !== binding || tileBindings[slot.key] !== tileBinding) return@setOnTouchListener false
             if (!isMaximized) {
                 if (event.actionMasked == MotionEvent.ACTION_UP) {
                     v.performClick()

@@ -567,10 +567,7 @@
     <string name="channel_points_rewards_title">Pontos do canal</string>
     <string name="channel_points_open">Abrir recompensas com pontos do canal</string>
     <string name="channel_points_rewards_unavailable">Os detalhes das recompensas não estão disponíveis neste canal no momento.</string>
-    <string name="channel_points_rewards_balance">Saldo: %1$s</string>
     <string name="channel_points_prediction_fallback_title">Previsão</string>
-    <string name="channel_points_prediction_past_label">Previsão anterior</string>
-    <string name="channel_points_prediction_current_label">Previsão atual</string>
     <string name="channel_points_prediction_open">Aberta</string>
     <string name="channel_points_prediction_closed">Previsão encerrada</string>
     <string name="channel_points_prediction_closed_at">Encerrada %1$s</string>
@@ -869,13 +866,10 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="personal_stv_emote">Emote pessoal do 7TV</string>
     <string name="poll_title">Enquete atual: %s</string>
     <string name="remaining_time">Restam %s</string>
-    <string name="prediction_title">Previsão atual: %s</string>
     <string name="prediction_locked">Encerrada</string>
     <string name="prediction_refunded">Reembolsado</string>
     <string name="prediction_result_won">Você ganhou %1$s pontos</string>
     <string name="prediction_result_lost">Você perdeu %1$s pontos</string>
-    <string name="poll_choice">%1$d%% (%2$s): %3$s</string>
-    <string name="poll_choice_winner">Vencedor: %1$d%% (%2$s): %3$s</string>
     <string name="kick_poll_vote_submitted">Voto na enquete enviado</string>
     <string name="kick_prediction_vote_submitted">Voto na previsão enviado</string>
     <string name="kick_prediction_vote_submit">Votar</string>
@@ -885,8 +879,6 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="kick_prediction_vote_only_selected">Você só pode aumentar a aposta no resultado selecionado</string>
     <string name="kick_poll_tap_to_vote">Toque em uma opção para votar</string>
     <string name="kick_prediction_tap_to_bet">Toque em um resultado para apostar</string>
-    <string name="prediction_outcome_compact">%1$d%%: %2$s</string>
-    <string name="prediction_outcome_compact_winner">Vencedor: %1$d%%: %2$s</string>
     <string name="download_settings">Downloads</string>
     <string name="update_settings">Configurações de atualização</string>
     <string name="downloading_update_progress">Baixando atualização. %1$s / %2$s</string>

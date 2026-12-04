@@ -60,10 +60,12 @@
         android:theme="@style/DarkTheme"
         tools:ignore="UnusedAttribute">
         <!-- Transport uses JobScheduler on API 21+; its legacy alarm receiver
-             crashes on broadcasts without URI data. Our minimum SDK is 26. -->
+             crashes on broadcasts without URI data. Our minimum SDK is 26.
+             Unit-test manifests repeat this removal after the library node is gone. -->
         <receiver
             android:name="com.google.android.datatransport.runtime.scheduling.jobscheduling.AlarmManagerSchedulerBroadcastReceiver"
             tools:node="remove"
+            tools:ignore_warning="true"
             tools:ignore="MissingClass" />
 
         <activity
@@ -197,10 +199,12 @@
             android:authorities="${applicationId}.androidx-startup"
             android:exported="false"
             tools:node="merge">
+            <!-- The initializer is already absent when unit-test manifests merge again. -->
             <meta-data
                 android:name="androidx.work.WorkManagerInitializer"
                 android:value="androidx.startup"
-                tools:node="remove" />
+                tools:node="remove"
+                tools:ignore_warning="true" />
         </provider>
 
         <provider

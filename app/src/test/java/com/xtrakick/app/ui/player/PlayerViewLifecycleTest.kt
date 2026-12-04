@@ -1,0 +1,210 @@
+package com.xtrakick.app.ui.player
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.ContextThemeWrapper
+import android.view.GestureDetector
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.PixelCopy
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.View
+import android.view.ViewConfiguration
+import com.xtrakick.app.R
+import com.xtrakick.app.databinding.FragmentPlayerBinding
+import com.xtrakick.app.util.prefs
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowSurfaceView
+import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class)
+class PlayerViewLifecycleTest {
+    @Test
+    @Config(shadows = [DeferredPixelCopy::class, ValidSurface::class, CaptureSurfaceView::class])
+    fun oldFreezeFrameCannotReplaceANewerCaptureOrClearItsPendingState() {
+        for (recreate in listOf(false, true)) {
+            DeferredPixelCopy.copies.clear()
+            val fragment = IvsPlayerFragment()
+            val original = playerBinding()
+            original.playerSurface.layout(0, 0, 100, 100)
+            assertTrue(original.playerSurface.holder.surface.isValid)
+            assertEquals(100, original.playerSurface.width)
+            assertEquals(100, original.playerSurface.height)
+            ReflectionHelpers.setField(fragment, "_binding", original)
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "captureFreezeFrame")
+            assertEquals(1, DeferredPixelCopy.copies.size)
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "clearFreezeFrame")
+            if (recreate) {
+                val replacement = playerBinding()
+                replacement.playerSurface.layout(0, 0, 100, 100)
+                ReflectionHelpers.setField(fragment, "_binding", replacement)
+            }
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "captureFreezeFrame")
+            assertEquals(2, DeferredPixelCopy.copies.size)
+
+            DeferredPixelCopy.copies.first().second.onPixelCopyFinished(PixelCopy.SUCCESS)
+
+            assertTrue(ReflectionHelpers.getField(fragment, "isFreezeFrameCaptureInProgress"))
+            assertNull(ReflectionHelpers.getField<Bitmap?>(fragment, "freezeFrameBitmap"))
+            DeferredPixelCopy.copies.last().second.onPixelCopyFinished(PixelCopy.SUCCESS)
+            assertFalse(ReflectionHelpers.getField(fragment, "isFreezeFrameCaptureInProgress"))
+            assertSame(DeferredPixelCopy.copies.last().first, ReflectionHelpers.getField(fragment, "freezeFrameBitmap"))
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "clearFreezeFrame")
+        }
+    }
+
+    @Implements(Surface::class)
+    @Suppress("FunctionOnlyReturningConstant")
+    class ValidSurface {
+        @Implementation
+        fun isValid(): Boolean = true
+    }
+
+    @Implements(SurfaceView::class)
+    class CaptureSurfaceView : ShadowSurfaceView() {
+        private val holder = object : ShadowSurfaceView.FakeSurfaceHolder() {
+            override fun getSurface(): Surface = ReflectionHelpers.newInstance(Surface::class.java)
+        }
+
+        @Implementation
+        override fun getHolder(): SurfaceHolder = holder
+    }
+
+    @Implements(PixelCopy::class)
+    @Suppress("UtilityClassWithPublicConstructor")
+    class DeferredPixelCopy {
+        companion object {
+            val copies = mutableListOf<Pair<Bitmap, PixelCopy.OnPixelCopyFinishedListener>>()
+
+            @JvmStatic
+            @Implementation
+            @Suppress("UNUSED_PARAMETER")
+            fun request(source: SurfaceView, dest: Bitmap, listener: PixelCopy.OnPixelCopyFinishedListener, handler: Handler) {
+                copies += dest to listener
+            }
+        }
+    }
+
+    @Test
+    fun delayedControllerTapStillWorksForItsCurrentView() {
+        var updates = 0
+        val fragment = object : PlayerFragment() {
+            override fun onNetworkRestored() = Unit
+            override fun updateProgress() { updates++ }
+        }
+        val binding = playerBinding()
+        ReflectionHelpers.setField(fragment, "_binding", binding)
+        val detector = controllerTapDetector(fragment, binding)
+        sendTap(detector)
+        shadowOf(Looper.getMainLooper())
+            .idleFor((ViewConfiguration.getDoubleTapTimeout() + 250).toLong(), TimeUnit.MILLISECONDS)
+        assertEquals(View.VISIBLE, binding.playerControls.root.visibility)
+        assertTrue(updates > 0)
+        fragment.onDestroyView()
+    }
+
+    @Test
+    fun delayedControllerTapIsCancelledAtViewDestruction() {
+        val fragment = object : PlayerFragment() {
+            override fun onNetworkRestored() = Unit
+        }
+        val binding = playerBinding()
+        ReflectionHelpers.setField(fragment, "_binding", binding)
+        val detector = controllerTapDetector(fragment, binding)
+        ReflectionHelpers.setField(fragment, "controllerTapDetector", detector)
+        sendTap(detector)
+        val handler = ReflectionHelpers.getField<Handler>(detector, "mHandler")
+        val tapMessage = ReflectionHelpers.getStaticField<Int>(GestureDetector::class.java, "TAP")
+        assertTrue(handler.hasMessages(tapMessage))
+
+        fragment.onDestroyView()
+
+        assertFalse(handler.hasMessages(tapMessage))
+        assertNull(ReflectionHelpers.getField<Any?>(fragment, "controllerTapDetector"))
+        assertNull(ReflectionHelpers.getField<Any?>(fragment, "_binding"))
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+        assertEquals(View.GONE, binding.playerControls.root.visibility)
+    }
+
+    @Test
+    fun staleTapCannotShowControlsOnARecreatedView() {
+        val fragment = object : PlayerFragment() {
+            override fun onNetworkRestored() = Unit
+            override fun updateProgress() { error("Stale tap updated progress") }
+        }
+        val original = playerBinding()
+        ReflectionHelpers.setField(fragment, "_binding", original)
+        val detector = controllerTapDetector(fragment, original)
+        sendTap(detector)
+        val replacement = playerBinding()
+        ReflectionHelpers.setField(fragment, "_binding", replacement)
+
+        shadowOf(Looper.getMainLooper()).idleFor(1, TimeUnit.SECONDS)
+
+        assertEquals(View.GONE, original.playerControls.root.visibility)
+        assertEquals(View.GONE, replacement.playerControls.root.visibility)
+        val listener = ReflectionHelpers.getField<GestureDetector.OnDoubleTapListener>(detector, "mDoubleTapListener")
+        val event = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 0f, 0f, 0)
+        try {
+            assertFalse(listener.onDoubleTap(event))
+            assertFalse(listener.onSingleTapConfirmed(event))
+        } finally {
+            event.recycle()
+        }
+        fragment.onDestroyView()
+    }
+
+    private fun playerBinding(): FragmentPlayerBinding {
+        val context = ContextThemeWrapper(RuntimeEnvironment.getApplication(), R.style.BaseDarkTheme)
+        return FragmentPlayerBinding.inflate(LayoutInflater.from(context)).also {
+            it.playerControls.root.visibility = View.GONE
+        }
+    }
+
+    private fun controllerTapDetector(fragment: PlayerFragment, binding: FragmentPlayerBinding): GestureDetector {
+        ReflectionHelpers.setField(fragment, "prefs", binding.root.context.prefs())
+        return ReflectionHelpers.callInstanceMethod(fragment, "createControllerTapDetector",
+            ReflectionHelpers.ClassParameter.from(FragmentPlayerBinding::class.java, binding),
+            ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType!!, true))
+    }
+
+    private fun sendTap(detector: GestureDetector) {
+        val now = SystemClock.uptimeMillis()
+        for ((action, time) in listOf(MotionEvent.ACTION_DOWN to now, MotionEvent.ACTION_UP to now + 20)) {
+            val event = MotionEvent.obtain(now, time, action, 100f, 100f, 0)
+            detector.onTouchEvent(event)
+            event.recycle()
+        }
+    }
+
+    @Test
+    fun controllerCallbacksAfterViewDestructionAreIgnored() {
+        val fragment = IvsPlayerFragment()
+        for (method in listOf("showController", "hideController")) {
+            for (force in listOf(false, true)) {
+                ReflectionHelpers.callInstanceMethod<Unit>(fragment, method,
+                    ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType!!, force))
+            }
+        }
+        assertNull(ReflectionHelpers.getField<Any?>(fragment, "controllerAnimation"))
+    }
+}

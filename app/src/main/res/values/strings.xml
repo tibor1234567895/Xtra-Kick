@@ -574,10 +574,7 @@
     <string name="channel_points_rewards_title">Channel points</string>
     <string name="channel_points_open">Open channel points rewards</string>
     <string name="channel_points_rewards_unavailable">Reward details are not available for this channel right now.</string>
-    <string name="channel_points_rewards_balance">Balance: %1$s</string>
     <string name="channel_points_prediction_fallback_title">Prediction</string>
-    <string name="channel_points_prediction_past_label">Past prediction</string>
-    <string name="channel_points_prediction_current_label">Current prediction</string>
     <string name="channel_points_prediction_open">Open</string>
     <string name="channel_points_prediction_closed">Prediction closed</string>
     <string name="channel_points_prediction_closed_at">Closed %1$s</string>
@@ -884,13 +881,10 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="personal_stv_emote">Personal 7TV emote</string>
     <string name="poll_title">Current poll: %s</string>
     <string name="remaining_time">Remaining %s</string>
-    <string name="prediction_title">Current prediction: %s</string>
     <string name="prediction_locked">Locked</string>
     <string name="prediction_refunded">Refunded</string>
     <string name="prediction_result_won">You won %1$s points</string>
     <string name="prediction_result_lost">You lost %1$s points</string>
-    <string name="poll_choice">%1$d%% (%2$s): %3$s</string>
-    <string name="poll_choice_winner">Winner: %1$d%% (%2$s): %3$s</string>
     <string name="kick_poll_vote_submitted">Poll vote submitted</string>
     <string name="kick_prediction_vote_submitted">Prediction vote submitted</string>
     <string name="kick_prediction_vote_submit">Vote</string>
@@ -900,8 +894,6 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="kick_prediction_vote_only_selected">You can only add to your selected outcome</string>
     <string name="kick_poll_tap_to_vote">Tap an option to vote</string>
     <string name="kick_prediction_tap_to_bet">Tap an outcome to bet</string>
-    <string name="prediction_outcome_compact">%1$d%%: %2$s</string>
-    <string name="prediction_outcome_compact_winner">Winner: %1$d%%: %2$s</string>
     <string name="download_settings">Downloads</string>
     <string name="update_settings">Update settings</string>
     <string name="downloading_update_progress">Downloading update. %1$s / %2$s</string>

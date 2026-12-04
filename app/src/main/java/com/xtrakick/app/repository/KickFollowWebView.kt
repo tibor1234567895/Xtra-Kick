@@ -90,10 +90,16 @@ open class KickFollowWebView @Inject constructor(
     private fun getSession(token: String, userAgent: String): Session {
         session?.takeIf { it.token == token && !it.ready.isCancelled }?.let { return it }
         session?.let(::close)
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+        val current: Session
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            current = Session(token, WebView(context))
+            WebViewCompat.addWebMessageListener(current.view, current.bridge, setOf("https://kick.com")) { _, message, _, isMainFrame, _ ->
+                if (!isMainFrame || session !== current) return@addWebMessageListener
+                receive(current, message.data)
+            }
+        } else {
             throw IOException("WebView does not support website follow requests")
         }
-        val current = Session(token, WebView(context))
         session = current
         current.view.settings.apply {
             javaScriptEnabled = true
@@ -104,15 +110,11 @@ open class KickFollowWebView @Inject constructor(
             mediaPlaybackRequiresUserGesture = true
             userAgentString = userAgent
         }
-        WebViewCompat.addWebMessageListener(current.view, current.bridge, setOf("https://kick.com")) { _, message, _, isMainFrame, _ ->
-            if (!isMainFrame || session !== current) return@addWebMessageListener
-            receive(current, message.data)
-        }
-        val earlyReady = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
         val readiness = readinessScript(current.bridge)
-        if (earlyReady) {
+        val earlyReady = if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             WebViewCompat.addDocumentStartJavaScript(current.view, readiness, setOf("https://kick.com"))
-        }
+            true
+        } else false
         current.view.webViewClient = object : WebViewClient() {
             private var started = false
 
@@ -185,7 +187,9 @@ open class KickFollowWebView @Inject constructor(
         current.ready.cancel()
         current.response?.cancel()
         current.view.stopLoading()
-        WebViewCompat.removeWebMessageListener(current.view, current.bridge)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.removeWebMessageListener(current.view, current.bridge)
+        }
         current.view.destroy()
     }
 

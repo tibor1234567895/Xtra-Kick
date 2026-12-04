@@ -1,6 +1,7 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
 
     <style name="BaseDarkTheme" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="toolbarStyle">@style/AppToolbar</item>
         <item name="colorPrimary">@color/primaryBlue</item>
         <item name="chatStatus">@color/chatStatusDark</item>
         <item name="quickEmotesBand">@color/quickEmotesBandDark</item>
@@ -32,6 +33,7 @@
     </style>
 
     <style name="BaseLightTheme" parent="Theme.Material3.Light.NoActionBar">
+        <item name="toolbarStyle">@style/AppToolbar</item>
         <item name="colorPrimary">@color/accent</item>
         <item name="chatStatus">@color/chatStatusLight</item>
         <item name="quickEmotesBand">@color/quickEmotesBandLight</item>
@@ -65,6 +67,7 @@
     </style>
 
     <style name="BaseAmoledTheme" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="toolbarStyle">@style/AppToolbar</item>
         <item name="colorPrimary">@android:color/white</item>
         <item name="colorSurface">@color/surfaceAmoled</item>
         <item name="android:colorBackground">@color/surfaceAmoled</item>
@@ -103,6 +106,7 @@
     </style>
 
     <style name="BaseBlueTheme" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="toolbarStyle">@style/AppToolbar</item>
         <item name="colorPrimary">@color/primaryBlue</item>
         <item name="colorSurface">@color/surfaceBlue</item>
         <item name="android:colorBackground">@color/surfaceBlue</item>
@@ -185,7 +189,15 @@
         <item name="checkboxStyle">@style/CompactCheckBox</item>
     </style>
 
-    <style name="CompactToolbar" parent="Widget.Material3.Toolbar">
+    <style name="AppToolbar" parent="Widget.Material3.Toolbar">
+        <item name="collapseIcon">@drawable/abc_ic_ab_back_material</item>
+    </style>
+
+    <style name="AppCompatToolbar" parent="Widget.AppCompat.Toolbar">
+        <item name="collapseIcon">@drawable/abc_ic_ab_back_material</item>
+    </style>
+
+    <style name="CompactToolbar" parent="AppToolbar">
         <item name="maxButtonHeight">42dp</item>
     </style>
 
@@ -1242,6 +1254,7 @@
     </style>
 
     <style name="BaseAppCompatDarkTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="toolbarStyle">@style/AppCompatToolbar</item>
         <item name="colorAccent">@color/accent</item>
         <item name="colorPrimary">@color/accent</item>
         <item name="colorSurface">@color/surfaceDark</item>
@@ -1314,6 +1327,7 @@
     </style>
 
     <style name="BaseAppCompatLightTheme" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="toolbarStyle">@style/AppCompatToolbar</item>
         <item name="colorAccent">@color/accent</item>
         <item name="colorPrimary">@color/accent</item>
         <item name="colorSurface">@android:color/white</item>
@@ -1388,6 +1402,7 @@
     </style>
 
     <style name="BaseAppCompatAmoledTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="toolbarStyle">@style/AppCompatToolbar</item>
         <item name="colorAccent">@android:color/white</item>
         <item name="colorPrimary">@android:color/white</item>
         <item name="colorSurface">@android:color/black</item>
@@ -1460,6 +1475,7 @@
     </style>
 
     <style name="BaseAppCompatBlueTheme" parent="Theme.AppCompat.NoActionBar">
+        <item name="toolbarStyle">@style/AppCompatToolbar</item>
         <item name="colorAccent">@color/accent</item>
         <item name="colorPrimary">@color/accent</item>
         <item name="colorSurface">@color/surfaceBlue</item>

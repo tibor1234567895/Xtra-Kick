@@ -6,7 +6,6 @@ plugins {
     alias(libs.plugins.hilt)
     alias(libs.plugins.navigation.safeargs)
     alias(libs.plugins.google.services)
-    alias(libs.plugins.detekt)
 }
 
 import org.gradle.api.tasks.testing.Test
@@ -14,8 +13,14 @@ import org.gradle.api.tasks.testing.TestDescriptor
 import org.gradle.api.tasks.testing.TestListener
 import org.gradle.api.tasks.testing.TestResult
 
+val detektRuntime = configurations.create("detektRuntime") {
+    isCanBeConsumed = false
+    isCanBeResolved = true
+}
+
 kotlin {
     jvmToolchain(21)
+    compilerOptions.allWarningsAsErrors.set(true)
 }
 
 android {
@@ -228,6 +233,7 @@ android {
         }
     }
     lint {
+        warningsAsErrors = true
         checkReleaseBuilds = false
         error += setOf("NewApi", "InlinedApi")
         disable += listOf(
@@ -286,6 +292,7 @@ androidComponents {
 }
 
 dependencies {
+    add(detektRuntime.name, libs.detekt.cli)
     coreLibraryDesugaring(libs.desugar.jdk.libs)
     implementation("com.google.guava:guava:33.8.0-android") // exoplayer
     implementation("com.google.android.gms:play-services-cronet:18.1.1")
@@ -404,8 +411,27 @@ ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
-detekt {
-    buildUponDefaultConfig = true
-    config.setFrom(file("$rootDir/config/detekt/detekt.yml"))
-    baseline = file("$projectDir/detekt-baseline.xml")
+val detektTask = tasks.register<JavaExec>("detekt") {
+    group = "verification"
+    description = "Run Detekt with the shared rules and existing baseline."
+    classpath = detektRuntime
+    mainClass.set("io.gitlab.arturbosch.detekt.cli.Main")
+    javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(21)) })
+
+    val sources = listOf("src/main/java", "src/main/kotlin", "src/test/java", "src/test/kotlin")
+        .map { file(it) }.filter { it.isDirectory }
+    val rules = rootProject.file("config/detekt/detekt.yml")
+    val baseline = file("detekt-baseline.xml")
+    val reports = layout.buildDirectory.dir("reports/detekt").get().asFile
+    inputs.files(sources.map { fileTree(it) }).withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(rules, baseline).withPathSensitivity(PathSensitivity.RELATIVE)
+    outputs.dir(reports)
+    args("--input", sources.joinToString(","), "--config", rules, "--baseline", baseline, "--build-upon-default-config")
+    for (format in listOf("txt", "xml", "html", "md", "sarif")) {
+        args("--report", "$format:${reports.resolve("detekt.$format")}")
+    }
+}
+
+tasks.named("check") {
+    dependsOn(detektTask)
 }

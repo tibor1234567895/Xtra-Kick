@@ -38,10 +38,12 @@ import android.util.Log
 import android.util.Rational
 import android.util.TypedValue
 import android.view.Display
+import android.view.FocusFinder
 import android.view.PixelCopy
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.RoundedCorner
@@ -208,9 +210,17 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     protected var useController = true
     protected var controllerAutoHide = true
     private var controllerHideOnTouch = true
-    private val controllerHideAction = Runnable { if (view != null) hideController() }
+    private val controllerHideAction = Runnable {
+        if (view != null) {
+            hideController()
+            if (isTvDevice()) {
+                bindingOrNull?.dragView?.requestFocus()
+            }
+        }
+    }
     private var controllerIsAnimating = false
     private var controllerAnimation: ViewPropertyAnimator? = null
+    private var controllerTapDetector: GestureDetector? = null
     private var backgroundColor: Int? = null
     private var backgroundVisible = false
     private var wasInPictureInPictureMode = false
@@ -277,6 +287,20 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     private val backPressedCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
+            val hideControlsFirst = isMaximized &&
+                bindingOrNull?.playerControls?.root?.isVisible == true &&
+                isTvDevice()
+            if (hideControlsFirst) {
+                hideController()
+                bindingOrNull?.dragView?.requestFocus()
+                return
+            }
+            // TVs have no mini-player: back closes the player like YouTube or Netflix,
+            // instead of shrinking it over the browse screen.
+            if (isMaximized && isTvDevice()) {
+                (activity as? MainActivity)?.closePlayer()
+                return
+            }
             minimize()
         }
     }
@@ -819,6 +843,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 showVideoStatsOverlay(false)
             }
             changePlayerMode()
+            setupTvKeyHandling()
             val viewConfiguration = ViewConfiguration.get(requireContext())
             val touchSlop = viewConfiguration.scaledTouchSlop
             val touchSlopRange = -touchSlop.toFloat()..touchSlop.toFloat()
@@ -827,67 +852,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             val doubleTap = prefs.getBoolean(AppConstants.PLAYER_DOUBLETAP, true) && !prefs.getBoolean(AppConstants.CHAT_DISABLE, false)
             val chatFlingVelocity = 600f
 
-            val controllerTapDetector = GestureDetector(
-                requireContext(),
-                object : GestureDetector.SimpleOnGestureListener() {
-                    override fun onSingleTapUp(e: MotionEvent): Boolean {
-                        if (offlineOverlay.isVisible) {
-                            return false
-                        }
-                        return if (!doubleTap || isPortrait) {
-                            val visible = playerControls.root.isVisible
-                            if (visible) {
-                                if (controllerHideOnTouch) {
-                                    hideController()
-                                }
-                            } else {
-                                showController()
-                            }
-                            if (!visible) {
-                                updateProgress()
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    }
-
-                    override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                        if (offlineOverlay.isVisible) {
-                            return false
-                        }
-                        return if (doubleTap && !isPortrait) {
-                            val visible = playerControls.root.isVisible
-                            if (visible) {
-                                if (controllerHideOnTouch) {
-                                    hideController()
-                                }
-                            } else {
-                                showController()
-                            }
-                            if (!visible) {
-                                updateProgress()
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    }
-
-                    override fun onDoubleTap(e: MotionEvent): Boolean {
-                        return if (doubleTap && !isPortrait && isMaximized) {
-                            if (chatLayout.isVisible) {
-                                hideChat()
-                            } else {
-                                showChat()
-                            }
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                }
-            )
+            val controllerTapDetector = createControllerTapDetector(this, doubleTap)
+            this@PlayerFragment.controllerTapDetector = controllerTapDetector
 
             val zoomController = VideoZoomController(
                 requireContext(),
@@ -2807,7 +2773,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
      * Minimize only hides chat visually; user preference stays in [isChatOpen] / prefs.
      */
     private fun restoreLandscapeChatIfNeeded(animate: Boolean = false) {
-        if (!isAdded || _binding == null || isPortrait || prefs.getBoolean(AppConstants.CHAT_DISABLE, false)) {
+        if (!isAdded || _binding == null || isPortrait) {
             return
         }
         refreshChatOpenFromPrefs()
@@ -3342,6 +3308,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         hideController(force = true)
         binding.playerControls.root.visibility = View.GONE
         binding.playerControls.root.alpha = 0f
+        if (isTvDevice()) {
+            binding.offlineRetryButton.requestFocus()
+        }
     }
 
     open fun hideOfflineOverlay() {
@@ -3620,18 +3589,192 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         }
     }
 
+    private fun createControllerTapDetector(viewBinding: FragmentPlayerBinding, doubleTap: Boolean): GestureDetector =
+        GestureDetector(viewBinding.root.context, object : GestureDetector.SimpleOnGestureListener() {
+            private fun toggleController(): Boolean {
+                if (_binding !== viewBinding || viewBinding.offlineOverlay.isVisible) return false
+                if (viewBinding.playerControls.root.isVisible) {
+                    if (controllerHideOnTouch) hideController()
+                } else {
+                    showController()
+                    updateProgress()
+                }
+                return true
+            }
+
+            override fun onSingleTapUp(e: MotionEvent): Boolean =
+                (!doubleTap || isPortrait) && toggleController()
+
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean =
+                doubleTap && !isPortrait && toggleController()
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (_binding !== viewBinding) return false
+                if (!doubleTap || isPortrait || !isMaximized) return false
+                if (viewBinding.chatLayout.isVisible) hideChat() else showChat()
+                return true
+            }
+        })
+
     protected fun rescheduleHideController() {
-        if (_binding != null && controllerAutoHide && controllerHideOnTouch && !binding.playerControls.progressBar.isPressed) {
+        val binding = _binding ?: return
+        if (controllerAutoHide && controllerHideOnTouch && !binding.playerControls.progressBar.isPressed) {
             binding.playerControls.root.removeCallbacks(controllerHideAction)
             binding.playerControls.root.postDelayed(controllerHideAction, 3000)
         }
     }
 
+    /** Whether the current device is an Android TV / leanback device. */
+    private fun isTvDevice(): Boolean =
+        context?.packageManager?.hasSystemFeature(PackageManager.FEATURE_LEANBACK) == true
+
+    private fun setupTvKeyHandling() {
+        if (!isTvDevice()) {
+            return
+        }
+        val b = _binding ?: return
+        b.dragView.isFocusable = true
+        b.dragView.isFocusableInTouchMode = true
+        b.dragView.requestFocus()
+        fun attachFocusReschedule(view: View) {
+            if (view.isFocusable) {
+                view.setOnFocusChangeListener { _, hasFocus ->
+                    if (hasFocus) rescheduleHideController()
+                }
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) attachFocusReschedule(view.getChildAt(i))
+            }
+        }
+        attachFocusReschedule(b.playerControls.root)
+    }
+
+    /**
+     * Single D-pad entry point for the maximized player. Follows TV player
+     * conventions: center = play/pause, left/right = seek, up/down = control bar,
+     * with focus contained inside the player chrome instead of escaping into
+     * the screen behind the player.
+     */
+    fun handleTvKeyEvent(event: KeyEvent): Boolean {
+        if (!isTvDevice() || !isMaximized || event.action != KeyEvent.ACTION_DOWN) {
+            return false
+        }
+        val b = _binding ?: return false
+        if (b.offlineOverlay.isVisible || !b.playerLayout.isVisible) {
+            return false
+        }
+        val controlFocused = b.playerControls.root.findFocus()?.isShown == true
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER -> {
+                if (controlFocused) {
+                    return false
+                }
+                if (event.repeatCount > 0) {
+                    return true
+                }
+                showController(force = true)
+                playPause()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                if (event.repeatCount > 0) {
+                    return true
+                }
+                showController(force = true)
+                playPause()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (event.repeatCount > 0 || isPlaybackPlaying()) {
+                    return true
+                }
+                showController(force = true)
+                playPause()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (event.repeatCount > 0 || !isPlaybackPlaying()) {
+                    return true
+                }
+                showController(force = true)
+                playPause()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_LEFT -> tvHandleHorizontal(b, forward = false)
+            KeyEvent.KEYCODE_DPAD_RIGHT -> tvHandleHorizontal(b, forward = true)
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            KeyEvent.KEYCODE_MEDIA_REWIND,
+            KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD -> {
+                showController(force = true)
+                rewind()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_NEXT,
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+            KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD -> {
+                showController(force = true)
+                fastForward()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_MENU -> {
+                if (controlFocused) {
+                    tvMoveFocus(b, if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN) View.FOCUS_DOWN else View.FOCUS_UP)
+                } else {
+                    showController(force = true)
+                    focusFirstTvControl(b)
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun tvHandleHorizontal(b: FragmentPlayerBinding, forward: Boolean): Boolean {
+        if (b.playerControls.progressBar.hasFocus()) {
+            return false
+        }
+        val controlFocused = b.playerControls.root.findFocus()?.isShown == true
+        if (controlFocused) {
+            return tvMoveFocus(b, if (forward) View.FOCUS_RIGHT else View.FOCUS_LEFT)
+        }
+        showController(force = true)
+        if (forward) {
+            fastForward()
+        } else {
+            rewind()
+        }
+        return true
+    }
+
+    /** Moves focus, but only to another control inside the player chrome. */
+    private fun tvMoveFocus(b: FragmentPlayerBinding, direction: Int): Boolean {
+        val controls = b.playerControls.root
+        FocusFinder.getInstance().findNextFocus(controls, controls.findFocus(), direction)?.requestFocus()
+        return true
+    }
+
+    private fun focusFirstTvControl(b: FragmentPlayerBinding): Boolean =
+        listOf(
+            b.playerControls.playPause,
+            b.playerControls.quality,
+            b.playerControls.menu,
+            b.playerControls.fullscreen,
+            b.playerControls.rewindLive,
+            b.playerControls.rewind,
+            b.playerControls.fastForward,
+            b.playerControls.volume,
+        ).firstOrNull { it.isShown }?.requestFocus() == true
+
     protected fun showController(force: Boolean = false) {
-        if (_binding != null && binding.offlineOverlay.isVisible) {
+        val binding = _binding ?: return
+        if (binding.offlineOverlay.isVisible) {
             return
         }
         if (force) {
+            controllerAnimation?.setListener(null)
             controllerAnimation?.cancel()
             controllerIsAnimating = false
             binding.playerControls.root.removeCallbacks(controllerHideAction)
@@ -3643,6 +3786,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             return
         }
         if (!binding.playerControls.root.isVisible || controllerIsAnimating) {
+            controllerAnimation?.setListener(null)
             controllerAnimation?.cancel()
             binding.playerControls.root.removeCallbacks(controllerHideAction)
             syncZoomIndicatorWithController(show = true, animate = true)
@@ -3653,19 +3797,17 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 setListener(
                     object : AnimatorListenerAdapter() {
                         override fun onAnimationStart(animation: Animator) {
+                            if (_binding !== binding) return
                             controllerIsAnimating = true
-                            if (view != null) {
-                                binding.playerControls.root.visibility = View.VISIBLE
-                                updateProgress()
-                            }
+                            binding.playerControls.root.visibility = View.VISIBLE
+                            updateProgress()
                         }
 
                         override fun onAnimationEnd(animation: Animator) {
-                            controllerIsAnimating = false
                             setListener(null)
-                            if (view != null) {
-                                rescheduleHideController()
-                            }
+                            if (_binding !== binding) return
+                            controllerIsAnimating = false
+                            rescheduleHideController()
                         }
                     }
                 )
@@ -3677,7 +3819,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     private fun hideController(force: Boolean = false) {
+        val binding = _binding ?: return
+        binding.playerControls.root.removeCallbacks(controllerHideAction)
         if (force) {
+            controllerAnimation?.setListener(null)
             controllerAnimation?.cancel()
             controllerIsAnimating = false
             binding.playerControls.root.alpha = 0f
@@ -3686,8 +3831,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             return
         }
         if (binding.playerControls.root.isVisible || controllerIsAnimating) {
+            controllerAnimation?.setListener(null)
             controllerAnimation?.cancel()
-            binding.playerControls.root.removeCallbacks(controllerHideAction)
             syncZoomIndicatorWithController(show = false, animate = true)
             controllerAnimation = binding.playerControls.root.animate().apply {
                 alpha(0f)
@@ -3696,15 +3841,15 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 setListener(
                     object : AnimatorListenerAdapter() {
                         override fun onAnimationStart(animation: Animator) {
+                            if (_binding !== binding) return
                             controllerIsAnimating = true
                         }
 
                         override fun onAnimationEnd(animation: Animator) {
-                            controllerIsAnimating = false
                             setListener(null)
-                            if (view != null) {
-                                binding.playerControls.root.visibility = View.GONE
-                            }
+                            if (_binding !== binding) return
+                            controllerIsAnimating = false
+                            binding.playerControls.root.visibility = View.GONE
                         }
                     }
                 )
@@ -4419,7 +4564,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         unlockOrientationJob = null
 
         _binding?.videoStatsOverlay?.removeCallbacks(updateVideoStatsAction)
-        binding.playerControls.root.removeCallbacks(controllerHideAction)
+        _binding?.playerControls?.root?.removeCallbacks(controllerHideAction)
     }
 
     private fun isVideoZoomed() = videoZoom?.isZoomed() == true
@@ -4437,6 +4582,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     private var freezeFrameBitmap: Bitmap? = null
     private var isFreezeFrameActive = false
     private var isFreezeFrameCaptureInProgress = false
+    private var freezeFrameCaptureGeneration = 0L
 
     protected fun captureFreezeFrame() {
         val binding = _binding ?: return
@@ -4447,6 +4593,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             return
         }
         if (isFreezeFrameCaptureInProgress) return
+        val generation = ++freezeFrameCaptureGeneration
         isFreezeFrameActive = true
         isFreezeFrameCaptureInProgress = true
         try {
@@ -4455,13 +4602,12 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 surfaceView,
                 bitmap,
                 { copyResult ->
+                    if (_binding !== binding || generation != freezeFrameCaptureGeneration) return@request
                     isFreezeFrameCaptureInProgress = false
                     if (copyResult == PixelCopy.SUCCESS && isFreezeFrameActive) {
-                        _binding?.let { b ->
-                            freezeFrameBitmap = bitmap
-                            b.playerFreezeFrame.setImageBitmap(bitmap)
-                            b.playerFreezeFrame.isVisible = true
-                        }
+                        freezeFrameBitmap = bitmap
+                        binding.playerFreezeFrame.setImageBitmap(bitmap)
+                        binding.playerFreezeFrame.isVisible = true
                     }
                 },
                 Handler(Looper.getMainLooper())
@@ -4473,6 +4619,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     protected fun clearFreezeFrame() {
+        freezeFrameCaptureGeneration++
         isFreezeFrameActive = false
         isFreezeFrameCaptureInProgress = false
         lastPausedTimestampMs = 0L
@@ -4756,6 +4903,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     fun minimize() {
+        if (isTvDevice()) {
+            (activity as? MainActivity)?.closePlayer()
+            return
+        }
         if (viewModel.quality == CHAT_ONLY_QUALITY) {
             (activity as? MainActivity)?.closePlayer()
             return
@@ -4838,6 +4989,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             unlockOrientationJob?.cancel()
             unlockOrientationJob = null
             isMaximized = true
+            if (isTvDevice()) {
+                dragView.requestFocus()
+            }
             playerLayout.isMinimized = false
             restoreVideoResizeMode()
             applyRefreshRateCap()
@@ -5256,6 +5410,29 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onDestroyView() {
+        val now = SystemClock.uptimeMillis()
+        val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        controllerTapDetector?.onTouchEvent(cancel)
+        cancel.recycle()
+        controllerTapDetector = null
+        _binding?.playerControls?.root?.removeCallbacks(controllerHideAction)
+        controllerAnimation?.setListener(null)
+        controllerAnimation?.cancel()
+        controllerAnimation = null
+        controllerIsAnimating = false
+        moveAnimation?.setListener(null)
+        moveAnimation?.cancel()
+        moveAnimation = null
+        chatProgressAnimator?.removeAllListeners()
+        chatProgressAnimator?.removeAllUpdateListeners()
+        chatProgressAnimator?.cancel()
+        chatProgressAnimator = null
+        velocityTracker?.recycle()
+        velocityTracker = null
+        chatDragActive = false
+        chatDragCandidate = false
+        unlockOrientationJob?.cancel()
+        unlockOrientationJob = null
         @Suppress("DEPRECATION")
         activity?.window?.decorView?.setOnSystemUiVisibilityChangeListener(null)
         activity?.window?.let { refreshRateController?.onPlayerInactive(it) }
