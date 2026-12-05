@@ -11,6 +11,13 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import javax.net.ssl.X509TrustManager
 
+interface MultiPovWatchSession {
+    fun setMetadata(channelId: String?, livestreamId: String?, channelLogin: String?)
+    fun setPollRewards(enabled: Boolean)
+    fun onRewardsToggle(enabled: Boolean)
+    fun stopAndRelease()
+}
+
 /**
  * Single owner for viewer watch presence. Both player engines delegate here
  * so timings, messages and ID resolution stay identical.
@@ -22,15 +29,21 @@ class KickViewerWatchOwner(
     private val isRewardsEnabled: () -> Boolean,
     private val isPlaying: () -> Boolean,
     private val rewardsRepository: KickRewardsRepository? = null,
-) {
+    pollRewards: Boolean = true,
+) : MultiPovWatchSession {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var watch: KickViewerWatchWebSocket? = null
     private var job: Job? = null
+    private var stopJob: Job? = null
     private var channelId: String? = null
     private var livestreamId: String? = null
     private var channelLogin: String? = null
+    @Volatile
+    private var pollRewardsEnabled: Boolean = pollRewards
+    @Volatile
+    private var releasing = false
 
-    fun setMetadata(channelId: String?, livestreamId: String?, channelLogin: String?) {
+    override fun setMetadata(channelId: String?, livestreamId: String?, channelLogin: String?) {
         val nextChannelId = channelId?.takeIf { it.isNotBlank() }
         val nextLivestreamId = livestreamId?.takeIf { it.isNotBlank() }
         val nextChannelLogin = channelLogin?.takeIf { it.isNotBlank() }
@@ -69,7 +82,13 @@ class KickViewerWatchOwner(
             trustManager = trustManager,
             debugLogging = debugLogging,
             rewardsRepository = rewardsRepository,
+            pollRewards = pollRewardsEnabled,
         ).also { job = it.start(scope) }
+    }
+
+    override fun setPollRewards(enabled: Boolean) {
+        pollRewardsEnabled = enabled
+        watch?.setRewardsPollingEnabled(enabled)
     }
 
     fun stop() {
@@ -80,10 +99,14 @@ class KickViewerWatchOwner(
         }
         watch = null
         job = null
-        scope.launch { w.stop() }
+        val prevStop = stopJob
+        stopJob = scope.launch {
+            prevStop?.join()
+            w.stop()
+        }
     }
 
-    fun onRewardsToggle(enabled: Boolean) {
+    override fun onRewardsToggle(enabled: Boolean) {
         if (enabled) {
             if (isPlaying()) startIfNeeded()
         } else {
@@ -94,7 +117,30 @@ class KickViewerWatchOwner(
     fun release() {
         job?.cancel()
         job = null
+        stopJob = null
         watch = null
         scope.cancel()
+    }
+
+    override fun stopAndRelease() {
+        if (releasing) return
+        releasing = true
+        val w = watch
+        val pendingStop = stopJob
+        watch = null
+        job = null
+        stopJob = null
+        if (w == null && pendingStop?.isActive != true) {
+            scope.cancel()
+            return
+        }
+        scope.launch {
+            try {
+                pendingStop?.join()
+                w?.stop()
+            } finally {
+                scope.cancel()
+            }
+        }
     }
 }

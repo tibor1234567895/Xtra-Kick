@@ -8,15 +8,23 @@ import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.Condition
+import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.Direction
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
 import androidx.test.uiautomator.Until
 import java.util.regex.Pattern
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 
 internal class TestApp {
+    init {
+        Configurator.getInstance().apply {
+            waitForIdleTimeout = 1_500L
+            actionAcknowledgmentTimeout = 1_500L
+        }
+    }
+
     val instrumentation = InstrumentationRegistry.getInstrumentation()
     val context = instrumentation.context.createPackageContext(APP_PACKAGE, 0)
     val device = UiDevice.getInstance(instrumentation).apply { setCompressedLayoutHierarchy(false) }
@@ -51,8 +59,14 @@ internal class TestApp {
     fun requireOffline() {
         assertEquals("The runner must isolate guest networking", "true", argument("expectedOffline"))
         val connectivity = checkNotNull(instrumentation.context.getSystemService(ConnectivityManager::class.java))
-        val network = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
-        assertFalse("The emulator still has an active internet network", network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true)
+        val offline = device.wait(
+            Condition<UiDevice, Boolean> {
+                val network = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+                network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true
+            },
+            5_000L,
+        ) == true
+        assertTrue("The emulator still has an active internet network", offline)
     }
 
     fun launchHome(resetTask: Boolean = true) {

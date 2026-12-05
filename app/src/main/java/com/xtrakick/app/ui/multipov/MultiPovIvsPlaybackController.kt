@@ -42,6 +42,7 @@ class MultiPovIvsPlaybackController(
     private val prefs: SharedPreferences,
     private val onLoadState: (key: String, state: MultiPovLoadState) -> Unit,
     private val onHttpError: (key: String, responseCode: Int, url: String?) -> Unit = { _, _, _ -> },
+    private val onPlaybackStateChanged: () -> Unit = {},
 ) {
     private val players = linkedMapOf<String, Player>()
     private val playerListeners = linkedMapOf<String, Player.Listener>()
@@ -61,6 +62,7 @@ class MultiPovIvsPlaybackController(
     private val volumes = linkedMapOf<String, Float>()
     /** User-paused streams — not auto-resumed by ensurePlaying/resume helpers. */
     private val userPaused = mutableSetOf<String>()
+    private var sessionPaused = false
     /** Slots that hit an error — not auto-resumed until retry. */
     private val errored = mutableSetOf<String>()
     /** Play requested and not paused (IVS has no playWhenReady flag). */
@@ -233,7 +235,7 @@ class MultiPovIvsPlaybackController(
                     runCatching { existing.setVolume(if (focused) volumeFor(key) else 0f) }
                 }
                 applyQualityCap(existing, focused = focused, key = key)
-                if (key !in errored && key !in userPaused) {
+                if (!sessionPaused && key !in errored && key !in userPaused) {
                     runCatching { existing.play() }
                     playRequested.add(key)
                 }
@@ -261,78 +263,14 @@ class MultiPovIvsPlaybackController(
             players[key] = player
             currentUrls[key] = url
             errored.remove(key)
-            val listener = object : Player.Listener() {
-                override fun onCue(cue: com.amazonaws.ivs.player.Cue) = Unit
-
-                override fun onStateChanged(state: Player.State) {
-                    if (players[key] !== player) return
-                    when (state) {
-                        Player.State.BUFFERING -> onLoadState(key, MultiPovLoadState.Loading)
-                        Player.State.READY,
-                        Player.State.PLAYING,
-                        -> {
-                            // SDK resets output volume on (re)start — keep muted tiles muted.
-                            onLoadState(key, MultiPovLoadState.Ready)
-                            assertFocusVolume(key, player)
-                            if (key == focusedKey) {
-                                syncDynamicsProcessing()
-                            }
-                        }
-                        Player.State.ENDED -> onLoadState(key, MultiPovLoadState.Offline)
-                        else -> Unit
-                    }
-                }
-
-                override fun onDurationChanged(duration: Long) = Unit
-
-                override fun onRebuffering() {
-                    if (players[key] !== player) return
-                    onLoadState(key, MultiPovLoadState.Loading)
-                }
-
-                override fun onError(exception: PlayerException) {
-                    if (players[key] !== player) return
-                    // Don't fight an actively playing picture over a transient SDK error.
-                    if (runCatching { player.state == Player.State.PLAYING }.getOrDefault(false)) return
-                    errored.add(key)
-                    playRequested.remove(key)
-                    // Never show raw SDK payloads (JSON blobs, signed URLs) on the tile.
-                    onLoadState(key, MultiPovLoadState.Error(friendlyErrorMessage(exception.errorMessage)))
-                    // Route into the existing stale-URL re-resolve flow (2 tries, cooldown).
-                    onHttpError(key, 403, currentUrls[key] ?: url)
-                }
-
-                override fun onSeekCompleted(position: Long) = Unit
-
-                override fun onVideoSizeChanged(width: Int, height: Int) {
-                    if (players[key] !== player) return
-                    if (width > 0 && height > 0) {
-                        aspectFrames[key]?.setAspectRatio(width.toFloat() / height.toFloat())
-                    }
-                }
-
-                override fun onQualityChanged(quality: Quality) {
-                    if (players[key] !== player) return
-                    val nudgeTarget = pendingNudges[key]
-                    if (nudgeTarget != null && (quality == nudgeTarget || quality.bitrate >= nudgeTarget.bitrate)) {
-                        cancelQualityNudge(key)
-                        resumeAutoQuality(player, focused = key == focusedKey, nudgeTarget)
-                    }
-                    // Ladder arrived after load — thumbs caps can now apply.
-                    applyQualityCap(player, focused = key == focusedKey, key = key)
-                    assertFocusVolume(key, player)
-                    if (key == focusedKey) {
-                        syncDynamicsProcessing()
-                    }
-                }
-            }
+            val listener = createPlayerListener(key, player, url)
             player.addListener(listener)
             playerListeners[key] = listener
             // First apply seeds the signature (or waits for the ladder).
             applyQualityCap(player, focused = focused, key = key)
             surfaces[key]?.let { attachTextureSurface(key, it) }
             onLoadState(key, MultiPovLoadState.Loading)
-            if (key !in userPaused) {
+            if (!sessionPaused && key !in userPaused) {
                 runCatching { player.load(Uri.parse(url)) }
                 runCatching { player.play() }
                 playRequested.add(key)
@@ -343,6 +281,79 @@ class MultiPovIvsPlaybackController(
             onLoadState(key, MultiPovLoadState.Error(e.message ?: "Failed to start player"))
         }
     }
+
+    internal fun createPlayerListener(key: String, player: Player, fallbackUrl: String): Player.Listener =
+        object : Player.Listener() {
+            override fun onCue(cue: com.amazonaws.ivs.player.Cue) = Unit
+
+            override fun onStateChanged(state: Player.State) {
+                if (players[key] !== player) return
+                when (state) {
+                    Player.State.BUFFERING -> onLoadState(key, MultiPovLoadState.Loading)
+                    Player.State.READY,
+                    Player.State.PLAYING,
+                    -> {
+                        // SDK resets output volume on (re)start — keep muted tiles muted.
+                        onLoadState(key, MultiPovLoadState.Ready)
+                        assertFocusVolume(key, player)
+                        if (key == focusedKey) {
+                            syncDynamicsProcessing()
+                        }
+                    }
+                    Player.State.ENDED -> onLoadState(key, MultiPovLoadState.Offline)
+                    Player.State.IDLE -> {
+                        if (key !in errored && key in playRequested) {
+                            onLoadState(key, MultiPovLoadState.Loading)
+                        }
+                    }
+                }
+                onPlaybackStateChanged()
+            }
+
+            override fun onDurationChanged(duration: Long) = Unit
+
+            override fun onRebuffering() {
+                if (players[key] !== player) return
+                onLoadState(key, MultiPovLoadState.Loading)
+            }
+
+            override fun onError(exception: PlayerException) {
+                if (players[key] !== player) return
+                // Don't fight an actively playing picture over a transient SDK error.
+                if (runCatching { player.state == Player.State.PLAYING }.getOrDefault(false)) return
+                errored.add(key)
+                playRequested.remove(key)
+                // Never show raw SDK payloads (JSON blobs, signed URLs) on the tile.
+                onLoadState(key, MultiPovLoadState.Error(friendlyErrorMessage(exception.errorMessage)))
+                onPlaybackStateChanged()
+                // Route into the existing stale-URL re-resolve flow (2 tries, cooldown).
+                onHttpError(key, 403, currentUrls[key] ?: fallbackUrl)
+            }
+
+            override fun onSeekCompleted(position: Long) = Unit
+
+            override fun onVideoSizeChanged(width: Int, height: Int) {
+                if (players[key] !== player) return
+                if (width > 0 && height > 0) {
+                    aspectFrames[key]?.setAspectRatio(width.toFloat() / height.toFloat())
+                }
+            }
+
+            override fun onQualityChanged(quality: Quality) {
+                if (players[key] !== player) return
+                val nudgeTarget = pendingNudges[key]
+                if (nudgeTarget != null && (quality == nudgeTarget || quality.bitrate >= nudgeTarget.bitrate)) {
+                    cancelQualityNudge(key)
+                    resumeAutoQuality(player, focused = key == focusedKey, nudgeTarget)
+                }
+                // Ladder arrived after load — thumbs caps can now apply.
+                applyQualityCap(player, focused = key == focusedKey, key = key)
+                assertFocusVolume(key, player)
+                if (key == focusedKey) {
+                    syncDynamicsProcessing()
+                }
+            }
+        }
 
     fun retry(key: String, url: String?, focused: Boolean) {
         if (url.isNullOrBlank()) {
@@ -359,15 +370,29 @@ class MultiPovIvsPlaybackController(
     fun isPlaying(key: String?): Boolean {
         if (key == null) return false
         val player = players[key] ?: return false
-        if (key in userPaused || key in errored) return false
+        if (sessionPaused || key in userPaused || key in errored) return false
         val state = runCatching { player.state }.getOrNull() ?: return false
         return state == Player.State.PLAYING ||
-            (state == Player.State.BUFFERING && key in playRequested)
+            ((state == Player.State.BUFFERING || state == Player.State.READY) && key in playRequested)
+    }
+
+    fun hasActivePlayback(): Boolean = players.keys.any { isPlaying(it) }
+
+    fun detachSecondarySurfaces() {
+        players.keys.forEach { key ->
+            if (key != focusedKey) {
+                detachTextureSurface(key)
+            }
+        }
     }
 
     fun togglePlayPause(key: String?): Boolean {
         if (key == null) return false
         val player = players[key] ?: return false
+        if (sessionPaused) {
+            setPaused(key, false)
+            return true
+        }
         return if (key in userPaused || key !in playRequested) {
             userPaused.remove(key)
             errored.remove(key)
@@ -406,6 +431,11 @@ class MultiPovIvsPlaybackController(
         } else {
             userPaused.remove(key)
             errored.remove(key)
+            if (sessionPaused) {
+                sessionPaused = false
+                resumeAll()
+                return
+            }
             runCatching { player.play() }
             playRequested.add(key)
         }
@@ -432,7 +462,7 @@ class MultiPovIvsPlaybackController(
             } else {
                 currentUrls[key]?.let { player.load(Uri.parse(it)) }
             }
-            if (key !in userPaused) {
+            if (!sessionPaused && key !in userPaused) {
                 player.play()
                 playRequested.add(key)
             }
@@ -531,6 +561,7 @@ class MultiPovIvsPlaybackController(
     }
 
     fun resumeSecondaries() {
+        if (sessionPaused) return
         players.forEach { (key, player) ->
             if (key != focusedKey && key !in errored && key !in userPaused) {
                 runCatching { player.play() }
@@ -539,12 +570,13 @@ class MultiPovIvsPlaybackController(
         }
     }
 
-    fun pauseAll() {
+    fun pauseAll(userInitiated: Boolean = false) {
+        if (userInitiated) sessionPaused = true
         DiagnosticLogger.logPause(
             callingContext = context,
             source = "MultiPovIvsPlaybackController.pauseAll",
             reason = "Pause all MultiPOV streams",
-            isUserInitiated = true,
+            isUserInitiated = userInitiated,
             engine = "AmazonIVS",
         )
         playRequested.clear()
@@ -552,6 +584,7 @@ class MultiPovIvsPlaybackController(
     }
 
     fun resumeAll() {
+        if (sessionPaused) return
         players.forEach { (key, player) ->
             if (key !in errored && key !in userPaused) {
                 runCatching { player.play() }
@@ -610,6 +643,7 @@ class MultiPovIvsPlaybackController(
         appliedCapKeys.clear()
         volumes.clear()
         userPaused.clear()
+        sessionPaused = false
         errored.clear()
         compressorEnabled.clear()
         focusedKey = null
@@ -645,6 +679,12 @@ class MultiPovIvsPlaybackController(
         return withoutUrls.take(120).ifBlank { "Couldn't load this stream" }
     }
 
+    internal fun reattachNulledSurface(key: String, player: Player) {
+        if (surfaceNulled.remove(key)) {
+            ivsSurfaces[key]?.let { surface -> runCatching { player.setSurface(surface) } }
+        }
+    }
+
     private fun attachTextureSurface(key: String, textureView: TextureView) {
         val player = players[key] ?: return
         val surfaceTexture = textureView.surfaceTexture ?: return
@@ -654,16 +694,13 @@ class MultiPovIvsPlaybackController(
             // back over the empty framework-created one.
             if (runCatching { textureView.setSurfaceTexture(retained) }.isSuccess) {
                 runCatching { surfaceTexture.release() }
-                surfaceNulled.remove(key)
+                reattachNulledSurface(key, player)
                 return
             }
             // Swap refused: fall through and wire the fresh texture like new.
         }
         if (ivsSurfaces.containsKey(key) && surfaceTextures[key] === surfaceTexture) {
-            if (surfaceNulled.remove(key)) {
-                // Output was nulled: re-hand the same Surface; playback state untouched.
-                ivsSurfaces[key]?.let { surface -> runCatching { player.setSurface(surface) } }
-            }
+            reattachNulledSurface(key, player)
             return
         }
         detachTextureSurface(key)

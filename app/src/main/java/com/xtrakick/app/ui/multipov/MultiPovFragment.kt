@@ -7,10 +7,13 @@ import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -74,6 +77,7 @@ import com.xtrakick.app.ui.player.KickLivePlayback
 import com.xtrakick.app.ui.common.CompactDialogs.compact
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.ui.player.IvsPlayerService
+import com.xtrakick.app.ui.player.MultiPovWatchCoordinator
 import com.xtrakick.app.ui.player.PlayerVolumeDialog
 import com.xtrakick.app.ui.player.PlayerViewerListDialog
 import com.xtrakick.app.ui.player.VideoZoomController
@@ -82,6 +86,7 @@ import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.AuthStateHelper
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.NetworkMonitor
+import com.xtrakick.app.util.isDeviceLockedOrScreenOff
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.getAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
@@ -160,6 +165,30 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
     private var lastFocusFlashForKey: String? = null
     private var lastControlsVisible = false
     private var lastAutoCatchupMs = 0L
+    private var wasInPipMode = false
+    private var pipEnteredAtMs = 0L
+    private var pipGridNeedsRestore = false
+    private var isScreenOff = false
+    private var lastBackgroundPauseAtMs = 0L
+    private var lastBackgroundPauseFromPip = false
+    private var screenReceiverRegistered = false
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> isScreenOff = false
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenOff = true
+                    (activity as? MainActivity)?.hasLockedScreenSinceLastPip = true
+                    handleLateScreenOff()
+                }
+            }
+        }
+    }
+    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == AppConstants.PLAYER_KEEP_SCREEN_ON_WHEN_PAUSED) {
+            updateKeepScreenOn()
+        }
+    }
 
     private val hideControlsRunnable = Runnable {
         if (isAdded && isMaximized && !isInPipMode()) {
@@ -252,12 +281,13 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             prefs = requireContext().prefs(),
             onLoadState = { key, state ->
                 viewModel.updateLoadState(key, state)
-                if (key == viewModel.uiState.value.focusedKey) {
-                    syncFocusedToPlaybackService()
-                }
             },
             onHttpError = { key, code, failedUrl ->
                 viewModel.onPlaybackHttpError(key, code, failedUrl)
+            },
+            onPlaybackStateChanged = {
+                syncToPlaybackService()
+                updateKeepScreenOn()
             },
         ).also {
             it.setStreamQuality(viewModel.uiState.value.streamQuality)
@@ -266,6 +296,21 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         }
         updateAdaptiveQuality()
         registerAdaptiveMonitors()
+        prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+        if (!screenReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            ContextCompat.registerReceiver(
+                requireContext(),
+                screenStateReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            screenReceiverRegistered = true
+        }
+        updateKeepScreenOn()
 
         wireMultiPovTools()
         wireFocusedPlayerControls()
@@ -408,21 +453,26 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
                         return playbackController?.isPlaying(focusedKey) == true
                     }
 
+                    override fun hasAnyPlaying(): Boolean {
+                        return playbackController?.hasActivePlayback() == true
+                    }
+
                     override fun onPlay() {
                         val focusedKey = viewModel.uiState.value.focusedKey
                         playbackController?.setPaused(focusedKey, false)
-                        syncFocusedToPlaybackService()
+                        syncToPlaybackService()
                         updatePlayPauseIcon(true)
+                        updateKeepScreenOn()
                     }
 
                     override fun onPause() {
-                        val focusedKey = viewModel.uiState.value.focusedKey
-                        playbackController?.setPaused(focusedKey, true)
-                        syncFocusedToPlaybackService()
+                        playbackController?.pauseAll(userInitiated = true)
+                        syncToPlaybackService()
                         updatePlayPauseIcon(false)
+                        updateKeepScreenOn()
                     }
                 })
-                syncFocusedToPlaybackService()
+                syncToPlaybackService()
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
@@ -448,16 +498,54 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         playbackService = null
     }
 
-    private fun syncFocusedToPlaybackService() {
+    private fun updateKeepScreenOn() {
+        val root = _binding?.root ?: return
+        val ctx = context ?: return
+        root.keepScreenOn = shouldKeepScreenOn(
+            isMaximized = isMaximized,
+            inPip = isInPipMode(),
+            hasActivePlayback = playbackController?.hasActivePlayback() == true,
+            keepScreenOnWhenPaused = ctx.prefs().getBoolean(AppConstants.PLAYER_KEEP_SCREEN_ON_WHEN_PAUSED, false),
+        )
+    }
+
+    private fun isGenuinePip(): Boolean =
+        wasInPipMode && pipEnteredAtMs > 0L && (SystemClock.uptimeMillis() - pipEnteredAtMs >= MIN_PIP_DURATION_MS)
+
+    private fun isScreenLockedOrOff(): Boolean {
+        if (isScreenOff) return true
+        val mainAct = activity as? MainActivity
+        val leftWithoutHint = mainAct != null && !mainAct.hasUserLeaveHint && !isResumed
+        if (leftWithoutHint && !isGenuinePip()) return true
+        return context?.isDeviceLockedOrScreenOff() == true
+    }
+
+    private fun syncToPlaybackService() {
         val service = playbackService ?: return
-        val focused = viewModel.uiState.value.focusedSlot
+        val state = viewModel.uiState.value
+        val focused = state.focusedSlot
         val stream = focused?.stream
         val url = focused?.resolvedUrl
-        val isPlaying = playbackController?.isPlaying(focused?.key) == true
-        service.updateMultiPovFocus(
-            stream = stream,
-            url = url,
-            isPlaying = isPlaying,
+        val focusedPlaying = playbackController?.isPlaying(focused?.key) == true
+        val anyPlaying = playbackController?.hasActivePlayback() == true
+        val activeKickWatchTargets = state.slots.mapNotNull { slot ->
+            if (playbackController?.isPlaying(slot.key) != true) return@mapNotNull null
+            val slotStream = slot.stream
+            val isKick = slotStream.source.equals(AppConstants.KICK, true) || slotStream.channelId != null
+            if (!isKick) return@mapNotNull null
+            MultiPovWatchCoordinator.Target(
+                key = slot.key,
+                channelId = slotStream.channelId,
+                livestreamId = slotStream.id,
+                channelLogin = slotStream.channelLogin ?: slotStream.channelName,
+            )
+        }
+        service.updateMultiPovSession(
+            focusedStream = stream,
+            focusedUrl = url,
+            focusedPlaying = focusedPlaying,
+            anyPlaying = anyPlaying,
+            activeKickWatchTargets = activeKickWatchTargets,
         )
     }
 
@@ -963,7 +1051,8 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         val key = viewModel.uiState.value.focusedKey ?: return false
         val playing = playbackController?.togglePlayPause(key) == true
         updatePlayPauseIcon(playing)
-        syncFocusedToPlaybackService()
+        syncToPlaybackService()
+        updateKeepScreenOn()
         updatePictureInPictureParams()
         return playing
     }
@@ -1428,6 +1517,8 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         cancelHideControls()
         // Free bandwidth/decoders for the full-screen stream.
         playbackController?.pauseSecondaries()
+        syncToPlaybackService()
+        updateKeepScreenOn()
         updateExpandButtonIcon()
         render(viewModel.uiState.value)
     }
@@ -1437,6 +1528,8 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         resetVideoZoom()
         immersiveKey = null
         playbackController?.resumeSecondaries()
+        syncToPlaybackService()
+        updateKeepScreenOn()
         updateExpandButtonIcon()
         render(viewModel.uiState.value)
         showControlsTemporarily()
@@ -1466,42 +1559,166 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
 
     override fun onStart() {
         super.onStart()
-        // Cancel pending grace-period pause if user returned quickly.
-        backgroundPauseRunnable?.let { view?.removeCallbacks(it) }
-        backgroundPauseRunnable = null
+        isScreenOff = false
+        lastBackgroundPauseAtMs = 0L
+        lastBackgroundPauseFromPip = false
+        cancelPendingBackgroundPause()
         val inPip = isInPipMode()
         if (!inPip) {
             (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
             updatePictureInPictureParams()
-            playbackController?.resumeAll()
-            syncFocusedToPlaybackService()
+            if (pipGridNeedsRestore && activity?.isInMultiWindowMode == true) {
+                restoreFromPipToForeground()
+            } else if (!pipGridNeedsRestore) {
+                wasInPipMode = false
+                pipEnteredAtMs = 0L
+                playbackController?.resumeAll()
+                render(viewModel.uiState.value)
+                syncToPlaybackService()
+                updateKeepScreenOn()
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!isInPipMode() && pipGridNeedsRestore) {
+            restoreFromPipToForeground()
         }
     }
 
     override fun onStop() {
-        val inPip = isInPipMode()
-        if (!inPip && requireContext().prefs().getBoolean(AppConstants.MULTIPOV_PAUSE_INACTIVE_ON_BACKGROUND, true)) {
-            // Grace period: avoid re-buffer if user accidentally hid or rotated and comes back quickly.
-            // When optimization is ON:
-            // - if background audio is allowed, keep focused stream audible, pause others after grace
-            // - otherwise pause all after grace
-            val prefs = requireContext().prefs()
-            val keepFocusedAudible = prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO, true) ||
-                prefs.getString(AppConstants.PLAYER_BACKGROUND_PLAYBACK, "0") != "0" ||
-                prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO_LOCKED, true)
-            val runnable = Runnable {
-                if (!isAdded || isInPipMode()) return@Runnable
-                if (keepFocusedAudible && viewModel.uiState.value.focusedKey != null) {
-                    playbackController?.pauseSecondaries()
-                } else {
-                    playbackController?.pauseAll()
-                    playbackService?.setMultiPovPlayingState(false)
-                }
-            }
-            backgroundPauseRunnable = runnable
-            view?.postDelayed(runnable, backgroundGraceMs)
-        }
+        applyBackgroundStopAction()
         super.onStop()
+    }
+
+    private fun restoreFromPipToForeground() {
+        wasInPipMode = false
+        pipEnteredAtMs = 0L
+        pipGridNeedsRestore = false
+        exitPipUi()
+        if (context?.prefs()?.getBoolean(AppConstants.PIP_UNMUTE_ON_FULLSCREEN, false) == true && reducedVolume != null) {
+            toggleMute()
+        }
+        updatePictureInPictureParams()
+    }
+
+    private fun cancelPendingBackgroundPause() {
+        backgroundPauseRunnable?.let { view?.removeCallbacks(it) }
+        backgroundPauseRunnable = null
+    }
+
+    private fun resolveCurrentBackgroundAction(
+        inPip: Boolean,
+        genuinePipDismiss: Boolean = isGenuinePip(),
+        screenLockedOrOff: Boolean = isScreenLockedOrOff(),
+    ): BackgroundAction? {
+        val prefs = context?.prefs() ?: return null
+        return resolveMultiPovBackgroundAction(
+            inPip = inPip,
+            genuinePipDismiss = genuinePipDismiss,
+            screenLockedOrOff = screenLockedOrOff,
+            backgroundAudioAllowed = prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO, true) ||
+                prefs.getString(AppConstants.PLAYER_BACKGROUND_PLAYBACK, "0") != "0",
+            backgroundAudioLockedAllowed = prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO_LOCKED, true),
+            backgroundAudioPipClosedAllowed = prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_CLOSED, false),
+            backgroundAudioPipLockedAllowed = prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_LOCKED, true),
+            pauseInactiveOnBackground = prefs.getBoolean(AppConstants.MULTIPOV_PAUSE_INACTIVE_ON_BACKGROUND, true),
+            hasFocusedSlot = viewModel.uiState.value.focusedKey != null,
+        )
+    }
+
+    private fun handleLateScreenOff() {
+        if (!isAdded || view == null || isResumed) return
+        val elapsed = SystemClock.uptimeMillis() - lastBackgroundPauseAtMs
+        val recentPause = lastBackgroundPauseAtMs > 0L && elapsed in 0L..15_000L
+        val inPip = isInPipMode()
+        if (backgroundPauseRunnable == null && !recentPause && !inPip) return
+        val effectiveGenuinePip = isGenuinePip() || (recentPause && lastBackgroundPauseFromPip)
+        val lockedOrOff = isScreenLockedOrOff()
+        val action = resolveCurrentBackgroundAction(
+            inPip = inPip,
+            genuinePipDismiss = effectiveGenuinePip,
+            screenLockedOrOff = lockedOrOff,
+        ) ?: return
+        val allowsLockedAudio = action == BackgroundAction.PAUSE_SECONDARIES_AFTER_GRACE ||
+            action == BackgroundAction.DETACH_SECONDARY_SURFACES
+        if (allowsLockedAudio) {
+            cancelPendingBackgroundPause()
+            if (recentPause) {
+                playbackController?.resumeAll()
+            }
+            lastBackgroundPauseAtMs = 0L
+            lastBackgroundPauseFromPip = false
+        }
+        applyBackgroundStopAction(
+            inPip = inPip,
+            genuinePipDismiss = effectiveGenuinePip,
+            screenLockedOrOff = lockedOrOff,
+            precomputedAction = action,
+        )
+    }
+
+    private fun applyBackgroundStopAction(
+        inPip: Boolean = isInPipMode(),
+        genuinePipDismiss: Boolean = isGenuinePip(),
+        screenLockedOrOff: Boolean = isScreenLockedOrOff(),
+        precomputedAction: BackgroundAction? = null,
+    ) {
+        cancelPendingBackgroundPause()
+        val action = precomputedAction ?: resolveCurrentBackgroundAction(
+            inPip = inPip,
+            genuinePipDismiss = genuinePipDismiss,
+            screenLockedOrOff = screenLockedOrOff,
+        ) ?: return
+        when (action) {
+            BackgroundAction.NONE -> return
+            BackgroundAction.PAUSE_ALL_IMMEDIATELY -> {
+                lastBackgroundPauseAtMs = SystemClock.uptimeMillis()
+                lastBackgroundPauseFromPip = genuinePipDismiss
+                playbackController?.pauseAll()
+                syncToPlaybackService()
+                updateKeepScreenOn()
+            }
+            BackgroundAction.PAUSE_ALL_AFTER_GRACE -> {
+                val runnable = Runnable {
+                    if (!isAdded || !shouldExecuteGracePause(isInPipMode(), isScreenLockedOrOff())) return@Runnable
+                    lastBackgroundPauseAtMs = SystemClock.uptimeMillis()
+                    lastBackgroundPauseFromPip = genuinePipDismiss
+                    playbackController?.pauseAll()
+                    syncToPlaybackService()
+                    updateKeepScreenOn()
+                }
+                backgroundPauseRunnable = runnable
+                view?.postDelayed(runnable, backgroundGraceMs)
+            }
+            BackgroundAction.PAUSE_SECONDARIES_AFTER_GRACE -> {
+                if (genuinePipDismiss && !screenLockedOrOff) {
+                    playbackService?.markPipDismissedWithBackgroundAudio()
+                }
+                playbackController?.detachSecondarySurfaces()
+                val runnable = Runnable {
+                    if (!isAdded || !shouldExecuteGracePause(isInPipMode(), isScreenLockedOrOff())) return@Runnable
+                    playbackController?.pauseSecondaries()
+                    syncToPlaybackService()
+                    updateKeepScreenOn()
+                }
+                backgroundPauseRunnable = runnable
+                view?.postDelayed(runnable, backgroundGraceMs)
+            }
+            BackgroundAction.DETACH_SECONDARY_SURFACES -> {
+                if (genuinePipDismiss && !screenLockedOrOff) {
+                    playbackService?.markPipDismissedWithBackgroundAudio()
+                }
+                playbackController?.detachSecondarySurfaces()
+                syncToPlaybackService()
+                updateKeepScreenOn()
+            }
+        }
+        if (!inPip) {
+            wasInPipMode = false
+            pipEnteredAtMs = 0L
+        }
     }
 
     override fun onDestroyView() {
@@ -1534,6 +1751,11 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         chromeFlashActive = false
         lastFocusFlashForKey = null
         unregisterAdaptiveMonitors()
+        context?.prefs()?.unregisterOnSharedPreferenceChangeListener(prefsListener)
+        if (screenReceiverRegistered) {
+            runCatching { requireContext().unregisterReceiver(screenStateReceiver) }
+            screenReceiverRegistered = false
+        }
         unbindPlaybackService()
         playbackController?.releaseAll()
         playbackController = null
@@ -1543,6 +1765,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         immersiveKey = null
         resetVideoZoom()
         videoZoom = null
+        _binding?.root?.keepScreenOn = false
         _binding = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             activity?.safeSetPictureInPictureParams(
@@ -1575,13 +1798,17 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
         (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
         if (isInPictureInPictureMode) {
+            cancelPendingBackgroundPause()
+            wasInPipMode = true
+            pipEnteredAtMs = SystemClock.uptimeMillis()
+            pipGridNeedsRestore = true
             enterPipUi()
         } else {
-            exitPipUi()
-            if (context?.prefs()?.getBoolean(AppConstants.PIP_UNMUTE_ON_FULLSCREEN, false) == true && reducedVolume != null) {
-                toggleMute()
+            when (resolvePipExitAction(lifecycle.currentState)) {
+                PipExitAction.RESTORE_FOREGROUND -> restoreFromPipToForeground()
+                PipExitAction.DEFER_TO_ON_STOP_OR_RESUME -> Unit
+                PipExitAction.HANDLE_STOPPED_DISMISS -> applyBackgroundStopAction(inPip = false)
             }
-            updatePictureInPictureParams()
         }
     }
 
@@ -1764,6 +1991,8 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
                 playbackController?.releasePlayer(slot.key)
             }
         }
+        syncToPlaybackService()
+        updateKeepScreenOn()
         applyMinimizedTransform()
         backCallback.isEnabled = false
         updatePictureInPictureParams()
@@ -1788,6 +2017,8 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         applyOrientationLayout(rebuildTiles = false)
         playbackController?.resumeSecondaries()
         render(viewModel.uiState.value, forceGridRebuild = true)
+        syncToPlaybackService()
+        updateKeepScreenOn()
         showControlsTemporarily()
         backCallback.isEnabled = true
         view?.post { updatePictureInPictureParams() }
@@ -1819,7 +2050,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         setChatContainerVisible(false)
         updateFocusedControlsVisibility(show = false)
         binding.minimizeBadge.isVisible = false
-        playbackController?.pauseSecondaries()
+        playbackController?.detachSecondarySurfaces()
         binding.multiPovRoot.apply {
             scaleX = 1f
             scaleY = 1f
@@ -1836,6 +2067,8 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             ).apply { marginEnd = 0 }
         }
         rebuildGrid(viewModel.uiState.value)
+        syncToPlaybackService()
+        updateKeepScreenOn()
     }
 
     private fun exitPipUi() {
@@ -1848,6 +2081,8 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             playbackController?.resumeSecondaries()
             applyOrientationLayout(rebuildTiles = false)
             render(viewModel.uiState.value, forceGridRebuild = true)
+            syncToPlaybackService()
+            updateKeepScreenOn()
         } else {
             minimize()
         }
@@ -1869,14 +2104,17 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             reducedVolume = null
         }
         if (isInPipMode()) {
-            // Keep focused stream only while system PiP is active.
             state.slots.forEach { slot ->
                 val url = slot.resolvedUrl
                 if (slot.isFocused && !url.isNullOrBlank()) {
                     controller.ensurePlaying(slot.key, url, focused = true)
+                } else if (slot.loadState !is MultiPovLoadState.Offline && viewModel.isPlayableUrl(url)) {
+                    controller.ensurePlaying(slot.key, url.orEmpty(), focused = false)
                 }
             }
-            controller.pauseSecondaries()
+            controller.detachSecondarySurfaces()
+            syncToPlaybackService()
+            updateKeepScreenOn()
             return
         }
 
@@ -1971,7 +2209,8 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             applyPortraitChatLayout()
         }
         updateChat(state.focusedSlot)
-        syncFocusedToPlaybackService()
+        syncToPlaybackService()
+        updateKeepScreenOn()
 
         if (state.slots.isEmpty()) {
             (activity as? MainActivity)?.closeMultiPov()
@@ -3237,6 +3476,69 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         private const val TRANSIENT_CHROME_MS = 2_000L
         private const val TILE_MARGIN_PX = 1
         private const val CHAT_FLING_VELOCITY = 600f
+        private const val MIN_PIP_DURATION_MS = 500L
+
+        internal fun shouldExecuteGracePause(inPip: Boolean, screenLockedOrOff: Boolean): Boolean =
+            !inPip || screenLockedOrOff
+
+        internal enum class PipExitAction {
+            RESTORE_FOREGROUND,
+            DEFER_TO_ON_STOP_OR_RESUME,
+            HANDLE_STOPPED_DISMISS,
+        }
+
+        internal fun resolvePipExitAction(lifecycleState: Lifecycle.State): PipExitAction = when {
+            lifecycleState.isAtLeast(Lifecycle.State.RESUMED) -> PipExitAction.RESTORE_FOREGROUND
+            lifecycleState.isAtLeast(Lifecycle.State.STARTED) -> PipExitAction.DEFER_TO_ON_STOP_OR_RESUME
+            else -> PipExitAction.HANDLE_STOPPED_DISMISS
+        }
+
+        internal enum class BackgroundAction {
+            NONE,
+            PAUSE_ALL_IMMEDIATELY,
+            PAUSE_ALL_AFTER_GRACE,
+            PAUSE_SECONDARIES_AFTER_GRACE,
+            DETACH_SECONDARY_SURFACES,
+        }
+
+        internal fun shouldKeepScreenOn(
+            isMaximized: Boolean,
+            inPip: Boolean,
+            hasActivePlayback: Boolean,
+            keepScreenOnWhenPaused: Boolean,
+        ): Boolean = isMaximized && !inPip && (hasActivePlayback || keepScreenOnWhenPaused)
+
+        internal fun resolveMultiPovBackgroundAction(
+            inPip: Boolean,
+            genuinePipDismiss: Boolean,
+            screenLockedOrOff: Boolean,
+            backgroundAudioAllowed: Boolean,
+            backgroundAudioLockedAllowed: Boolean,
+            backgroundAudioPipClosedAllowed: Boolean,
+            backgroundAudioPipLockedAllowed: Boolean,
+            pauseInactiveOnBackground: Boolean,
+            hasFocusedSlot: Boolean,
+        ): BackgroundAction {
+            if (inPip && !screenLockedOrOff) return BackgroundAction.NONE
+            val allowBackground = when {
+                (inPip || genuinePipDismiss) && screenLockedOrOff -> backgroundAudioPipLockedAllowed
+                genuinePipDismiss -> backgroundAudioPipClosedAllowed
+                screenLockedOrOff -> backgroundAudioLockedAllowed
+                else -> backgroundAudioAllowed
+            }
+            if (!allowBackground || !hasFocusedSlot) {
+                return if (genuinePipDismiss || (inPip && screenLockedOrOff)) {
+                    BackgroundAction.PAUSE_ALL_IMMEDIATELY
+                } else {
+                    BackgroundAction.PAUSE_ALL_AFTER_GRACE
+                }
+            }
+            return if (pauseInactiveOnBackground) {
+                BackgroundAction.PAUSE_SECONDARIES_AFTER_GRACE
+            } else {
+                BackgroundAction.DETACH_SECONDARY_SURFACES
+            }
+        }
 
         fun newInstance(
             streams: List<Stream>,

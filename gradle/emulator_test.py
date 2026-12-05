@@ -95,6 +95,71 @@ def apk_version(aapt2, path, package, require_native=False):
     return int(info[2] or 0)
 
 
+def _first_meaningful_line(lines, ignore_stream_markers=False):
+    for raw in lines:
+        candidate = raw.strip()
+        if not candidate:
+            continue
+        if ignore_stream_markers and (
+            candidate in {".", "E", "I"} or candidate.startswith(("Error in ", "Time:", "OK "))
+        ):
+            continue
+        return candidate
+    return ""
+
+
+def instrumentation_failure_summary(output):
+    fields = {}
+    current_key = None
+    short_msg = ""
+    failures = []
+    seen = set()
+
+    for raw_line in output.splitlines():
+        if raw_line.startswith("INSTRUMENTATION_STATUS: "):
+            payload = raw_line[len("INSTRUMENTATION_STATUS: "):]
+            if "=" in payload:
+                key, value = payload.split("=", 1)
+                current_key = key.strip()
+                fields[current_key] = [value]
+                continue
+        elif raw_line.startswith("INSTRUMENTATION_STATUS_CODE: "):
+            current_key = None
+            try:
+                code = int(raw_line[len("INSTRUMENTATION_STATUS_CODE: "):].strip())
+            except ValueError:
+                code = 0
+            if code < 0:
+                class_name = fields.get("class", [""])[0].strip()
+                test_name = fields.get("test", [""])[0].strip()
+                location = ".".join(part for part in (class_name, test_name) if part)
+                stack = _first_meaningful_line(fields.get("stack", ()))
+                stream = _first_meaningful_line(fields.get("stream", ()), ignore_stream_markers=True)
+                detail = stack or stream or ("skipped" if code in (-3, -4) else f"status {code}")
+                entry = f"{location} - {detail}" if location else detail
+                if entry and entry not in seen:
+                    seen.add(entry)
+                    failures.append(entry)
+            fields = {}
+            continue
+        elif raw_line.startswith("INSTRUMENTATION_RESULT: shortMsg="):
+            current_key = None
+            short_msg = raw_line.split("=", 1)[1].strip()
+            continue
+        elif raw_line.startswith("INSTRUMENTATION_"):
+            current_key = None
+            continue
+
+        if current_key is not None:
+            fields.setdefault(current_key, []).append(raw_line)
+
+    if not failures and short_msg:
+        failures.append(short_msg)
+    if not failures:
+        return ""
+    return redacted("; ".join(failures))[:240]
+
+
 def instrumentation_count(result):
     output = decoded(result.stdout)
     codes = list(map(int, re.findall(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)\s*$", output, re.MULTILINE)))
@@ -102,6 +167,9 @@ def instrumentation_count(result):
     if re.search(r"Process (?:crashed|died)", output, re.IGNORECASE):
         raise TestFailure("The app process crashed or died during instrumentation.")
     if any(code < 0 for code in codes) or "FAILURES!!!" in output:
+        summary = instrumentation_failure_summary(output)
+        if summary:
+            raise TestFailure(f"Instrumentation reported failed or skipped tests: {summary}")
         raise TestFailure("Instrumentation reported failed or skipped tests.")
     runner_error = re.search(r"^INSTRUMENTATION_(?:FAILED|RESULT: shortMsg)", output, re.MULTILINE)
     if result.returncode or finished != ["-1"] or runner_error:
@@ -235,16 +303,24 @@ class Emulator:
         if not replace:
             cleanup.callback(self.cleanup, self.adb, "uninstall", package)
         output = ""
-        for attempt in range(2):
-            result = self.adb("install", *flags, path, timeout=120)
+        for attempt in range(3):
+            try:
+                result = self.adb("install", *flags, path, timeout=120)
+            except subprocess.TimeoutExpired:
+                if attempt < 2:
+                    time.sleep(3)
+                    self.adb("wait-for-device", timeout=30)
+                    continue
+                self.results.append(("install " + path.name, "ADB install timed out."))
+                raise InfrastructureFailure(f"ADB timed out installing {path.name}.")
             output = decoded(result.stdout)
             if not result.returncode and "Success" in output.splitlines():
                 break
             if "INSTALL_FAILED_" in output and "INSUFFICIENT_STORAGE" not in output:
                 self.results.append(("install " + path.name, output))
                 raise TestFailure(f"Android rejected {path.name}.")
-            if attempt == 0:
-                time.sleep(2)
+            if attempt < 2:
+                time.sleep(3)
                 self.adb("wait-for-device", timeout=30)
                 continue
             self.results.append(("install " + path.name, output))

@@ -31,6 +31,7 @@ class KickViewerWatchWebSocket(
     private val trustManager: X509TrustManager?,
     private val debugLogging: Boolean = false,
     private val rewardsRepository: KickRewardsRepository? = null,
+    private val pollRewards: Boolean = true,
 ) {
     private val tag = "KickViewerWatch"
     private val writeMutex = Mutex()
@@ -49,11 +50,19 @@ class KickViewerWatchWebSocket(
     private var resolvedLivestreamId: String? = null
     @Volatile
     private var resolvedChannelId: String? = null
+    private val rewardsPollLock = Any()
     @Volatile
     private var stopped = false
+    @Volatile
+    private var started = false
+    @Volatile
+    private var rewardsPollingEnabled = pollRewards
 
     fun start(scope: CoroutineScope): Job {
-        stopped = false
+        synchronized(rewardsPollLock) {
+            stopped = false
+            started = false
+        }
         parentScope = scope
         val job = scope.launch(Dispatchers.IO) {
             if (!kickRepository.isDailyRewardsEnabled()) {
@@ -96,12 +105,17 @@ class KickViewerWatchWebSocket(
             resolvedLivestreamId = activeLivestreamId
             resolvedChannelId = effectiveChannelId
 
-            if (stopped || !isActive) return@launch
+            synchronized(rewardsPollLock) {
+                if (stopped || !isActive) return@launch
+                started = true
+                if (rewardsPollingEnabled && rewardsPollJob?.isActive != true) {
+                    startRewardsPollingLocked()
+                }
+            }
             if (debugLogging) {
                 Log.i(tag, "starting viewer watch presence channel=$effectiveChannelId livestream=$activeLivestreamId channelLogin=$channelLogin")
             }
             startCurrentViewersHeartbeat(activeLivestreamId)
-            startRewardsPolling()
 
             if (BuildConfig.KICK_VIEWER_CLIENT_TOKEN.isBlank()) {
                 // Debug builds can run the periodic rewards work without viewer socket credentials.
@@ -167,17 +181,23 @@ class KickViewerWatchWebSocket(
             currentViewersHeartbeatJob = null
             heartbeatJob?.cancel()
             heartbeatJob = null
-            rewardsPollJob?.cancel()
-            rewardsPollJob = null
+            synchronized(rewardsPollLock) {
+                started = false
+                rewardsPollJob?.cancel()
+                rewardsPollJob = null
+            }
         }
         socketJob = job
         return job
     }
 
     suspend fun stop() = withContext(Dispatchers.IO) {
-        stopped = true
-        rewardsPollJob?.cancel()
-        rewardsPollJob = null
+        synchronized(rewardsPollLock) {
+            stopped = true
+            started = false
+            rewardsPollJob?.cancel()
+            rewardsPollJob = null
+        }
         currentViewersHeartbeatJob?.cancel()
         currentViewersHeartbeatJob = null
         heartbeatJob?.cancel()
@@ -209,12 +229,24 @@ class KickViewerWatchWebSocket(
         }
     }
 
-    private fun startRewardsPolling() {
+    fun setRewardsPollingEnabled(enabled: Boolean) {
+        synchronized(rewardsPollLock) {
+            rewardsPollingEnabled = enabled
+            if (!enabled) {
+                rewardsPollJob?.cancel()
+                rewardsPollJob = null
+            } else if (started && !stopped && rewardsPollJob?.isActive != true) {
+                startRewardsPollingLocked()
+            }
+        }
+    }
+
+    private fun startRewardsPollingLocked() {
         rewardsPollJob?.cancel()
         rewardsPollJob = parentScope?.launch(Dispatchers.IO) {
-            while (isActive && !stopped) {
+            while (isActive && !stopped && rewardsPollingEnabled) {
                 delay(REWARDS_POLL_INTERVAL_MS)
-                if (stopped) break
+                if (stopped || !rewardsPollingEnabled) break
                 if (!kickRepository.hasUsableKickWebsiteSession()) continue
                 runCatching {
                     val raw = kickRepository.executeKickWebSessionRequest("https://web.kick.com/api/v1/gamification/challenges")

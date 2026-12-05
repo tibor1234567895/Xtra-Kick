@@ -185,6 +185,78 @@ class InstrumentationResultTest(unittest.TestCase):
             with self.subTest(code=code), self.assertRaises(TestFailure):
                 instrumentation_count(result(f"INSTRUMENTATION_STATUS_CODE: {code}\nINSTRUMENTATION_CODE: -1\n"))
 
+    def test_failure_summary_identifies_only_failing_test_in_multitest_run_and_redacts_secrets(self):
+        output = (
+            "INSTRUMENTATION_STATUS: class=com.xtrakick.app.qa.AppSmokeTest\n"
+            "INSTRUMENTATION_STATUS: test=coldLaunchSupportsContinuingAsGuest\n"
+            "INSTRUMENTATION_STATUS: stream=.\n"
+            "INSTRUMENTATION_STATUS_CODE: 0\n"
+            "INSTRUMENTATION_STATUS: class=com.xtrakick.app.qa.AppFunctionalTest\n"
+            "INSTRUMENTATION_STATUS: test=importedVideoPlaysOffline\n"
+            "INSTRUMENTATION_STATUS: stack=\n"
+            "java.lang.AssertionError: https://secret.example/x?token=abc failed\n"
+            "\tat com.xtrakick.app.qa.AppFunctionalTest.test(AppFunctionalTest.kt:50)\n"
+            "INSTRUMENTATION_STATUS_CODE: -2\n"
+            "INSTRUMENTATION_STATUS: class=com.xtrakick.app.qa.AppSmokeTest\n"
+            "INSTRUMENTATION_STATUS: test=searchQueryCanBeEnteredAndCleared\n"
+            "INSTRUMENTATION_STATUS: stream=.\n"
+            "INSTRUMENTATION_STATUS_CODE: 0\n"
+            "FAILURES!!!\n"
+            "INSTRUMENTATION_CODE: -1\n"
+        )
+        with self.assertRaises(TestFailure) as ctx:
+            instrumentation_count(result(output))
+        message = str(ctx.exception)
+        self.assertIn("com.xtrakick.app.qa.AppFunctionalTest.importedVideoPlaysOffline", message)
+        self.assertIn("java.lang.AssertionError", message)
+        self.assertNotIn("coldLaunchSupportsContinuingAsGuest", message)
+        self.assertNotIn("searchQueryCanBeEnteredAndCleared", message)
+        self.assertNotIn("secret.example", message)
+        self.assertNotIn("abc", message)
+
+    def test_failure_summary_reports_skipped_tests_without_stack(self):
+        for code in (-3, -4):
+            output = (
+                "INSTRUMENTATION_STATUS: class=com.xtrakick.app.qa.AppSmokeTest\n"
+                "INSTRUMENTATION_STATUS: test=notificationDenialKeepsSettingsResponsive\n"
+                f"INSTRUMENTATION_STATUS_CODE: {code}\n"
+                "INSTRUMENTATION_CODE: -1\n"
+            )
+            with self.subTest(code=code), self.assertRaises(TestFailure) as ctx:
+                instrumentation_count(result(output))
+            message = str(ctx.exception)
+            self.assertIn("AppSmokeTest.notificationDenialKeepsSettingsResponsive", message)
+            self.assertIn("skipped", message)
+
+    def test_install_retries_transient_adb_failures_three_times_and_aborts_on_install_failed(self):
+        from contextlib import ExitStack
+        emulator = Emulator("adb", "emulator-5554")
+        adb_calls = []
+
+        def fake_adb(*args, timeout=30):
+            adb_calls.append(args)
+            if args[0] == "install":
+                install_attempt = len([c for c in adb_calls if c[0] == "install"])
+                if install_attempt == 1:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                if install_attempt == 2:
+                    return result("adb: device offline", return_code=1)
+            return result("Success\n")
+
+        with ExitStack() as cleanup, \
+                patch("emulator_test.time.sleep"), \
+                patch.object(emulator, "adb", side_effect=fake_adb), \
+                patch.object(emulator, "read", return_value="versionCode=123"):
+            emulator.install(Path("app.apk"), APP_PACKAGE, 123, cleanup)
+        self.assertEqual(len([c for c in adb_calls if c[0] == "install"]), 3)
+
+        adb_calls.clear()
+        with ExitStack() as cleanup, \
+                patch.object(emulator, "adb", return_value=result("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]", return_code=1)) as adb_mock:
+            with self.assertRaises(TestFailure):
+                emulator.install(Path("app.apk"), APP_PACKAGE, 123, cleanup)
+        self.assertEqual(len([c for c in adb_mock.call_args_list if c.args[0] == "install"]), 1)
+
     def test_process_crash_and_missing_runner_have_distinct_outcomes(self):
         with self.assertRaises(TestFailure):
             instrumentation_count(result("INSTRUMENTATION_RESULT: shortMsg=Process crashed."))

@@ -15,6 +15,8 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewConfiguration
+import androidx.fragment.app.FragmentActivity
+import androidx.fragment.app.FragmentHostCallback
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.FragmentPlayerBinding
 import com.xtrakick.app.util.prefs
@@ -25,6 +27,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -193,6 +196,48 @@ class PlayerViewLifecycleTest {
             val event = MotionEvent.obtain(now, time, action, 100f, 100f, 0)
             detector.onTouchEvent(event)
             event.recycle()
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    @Suppress("DEPRECATION")
+    fun systemBarCallbacksUpdateAttachedWindowAndIgnoreDetachedCalls() {
+        val controller = Robolectric.buildActivity(FragmentActivity::class.java).setup()
+        val activity = controller.get()
+        val fragment = IvsPlayerFragment()
+        val host = object : FragmentHostCallback<FragmentActivity>(activity, Handler(Looper.getMainLooper()), 0) {
+            override fun onGetHost() = activity
+        }
+        ReflectionHelpers.setField(fragment, "mHost", host)
+        try {
+            val decor = activity.window.decorView
+            val hiddenFlags = View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "hideStatusBar")
+            assertEquals(hiddenFlags, decor.systemUiVisibility and hiddenFlags)
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "showStatusBar")
+            assertEquals(0, decor.systemUiVisibility and hiddenFlags)
+
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "hideStatusBar")
+            val visibilityBeforeDetach = decor.systemUiVisibility
+            ReflectionHelpers.setField(fragment, "mHost", null)
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "showStatusBar")
+            assertEquals(visibilityBeforeDetach, decor.systemUiVisibility)
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "hideStatusBar")
+            assertEquals(visibilityBeforeDetach, decor.systemUiVisibility)
+        } finally {
+            ReflectionHelpers.setField(fragment, "mHost", null)
+            controller.pause().stop().destroy()
+        }
+    }
+
+    @Test
+    fun systemBarCallbacksWithoutAnActivityAreIgnored() {
+        val fragment = IvsPlayerFragment()
+        for (binding in listOf(playerBinding(), null)) {
+            ReflectionHelpers.setField(fragment, "_binding", binding)
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "showStatusBar")
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "hideStatusBar")
         }
     }
 

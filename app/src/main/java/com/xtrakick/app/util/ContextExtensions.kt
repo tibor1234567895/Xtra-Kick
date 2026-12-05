@@ -1,13 +1,17 @@
 package com.xtrakick.app.util
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.DialogInterface
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.os.Build
+import android.os.PowerManager
+import android.view.Display
 import android.view.KeyEvent
+import android.view.WindowManager
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.res.use
@@ -291,4 +295,27 @@ fun Context.findActivity(): Activity? {
         ctx = ctx.baseContext
     }
     return null
+}
+
+fun Context.isDeviceLockedOrScreenOff(): Boolean {
+    try {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (powerManager?.isInteractive == false) return true
+        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (keyguardManager?.isKeyguardLocked == true) return true
+        @Suppress("DEPRECATION")
+        if (keyguardManager?.inKeyguardRestrictedInputMode() == true) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1 && keyguardManager?.isDeviceLocked == true) {
+            return true
+        }
+        val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { display }.getOrNull()
+        } else {
+            @Suppress("DEPRECATION")
+            (getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay
+        }
+        if (display?.state != null && display.state != Display.STATE_ON) return true
+    } catch (_: Exception) {
+    }
+    return false
 }

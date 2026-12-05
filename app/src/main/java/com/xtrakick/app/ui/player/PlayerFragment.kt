@@ -3859,16 +3859,18 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     private fun showStatusBar() {
+        val window = activity?.window ?: return
         WindowCompat.getInsetsController(
-            requireActivity().window,
-            requireActivity().window.decorView
+            window,
+            window.decorView
         ).show(WindowInsetsCompat.Type.systemBars())
     }
 
     private fun hideStatusBar() {
+        val window = activity?.window ?: return
         WindowCompat.getInsetsController(
-            requireActivity().window,
-            requireActivity().window.decorView
+            window,
+            window.decorView
         ).hide(WindowInsetsCompat.Type.systemBars())
     }
 

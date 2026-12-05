@@ -4,7 +4,6 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.KeyguardManager
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -58,6 +57,7 @@ import com.xtrakick.app.repository.PlayerRepository
 import com.xtrakick.app.repository.ShownNotificationsRepository
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.isDeviceLockedOrScreenOff
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.UsagePing
 import com.xtrakick.app.util.prefs
@@ -138,6 +138,7 @@ class IvsPlayerService : Service() {
     private var lastNotifiedTitle: String? = null
     private var lastNotifiedChannel: String? = null
     private var lastNotifiedPlaying: Boolean? = null
+    private var lastNotifiedOngoing: Boolean? = null
     private var lastNotifiedArtworkUrl: String? = null
     private var hasStablePlayback = false
     private var playbackRequested = false
@@ -270,15 +271,31 @@ class IvsPlayerService : Service() {
     }
     interface MultiPovDelegate {
         fun isPlaying(): Boolean
+        fun hasAnyPlaying(): Boolean
         fun onPlay()
         fun onPause()
     }
 
     private var multiPovDelegate: MultiPovDelegate? = null
+    private val multiPovWatchCoordinator: MultiPovWatchCoordinator by lazy {
+        MultiPovWatchCoordinator { key, initialPollRewards ->
+            KickViewerWatchOwner(
+                kickRepository = kickRepository,
+                trustManager = trustManager,
+                debugLogging = BuildConfig.DEBUG,
+                isRewardsEnabled = { prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true) },
+                isPlaying = { multiPovDelegate != null && multiPovWatchCoordinator.isActive(key) },
+                rewardsRepository = rewardsRepository,
+                pollRewards = initialPollRewards,
+            )
+        }
+    }
 
     fun attachMultiPovSession(delegate: MultiPovDelegate) {
         multiPovDelegate = delegate
         runPlayerOp("multipov-attach-pause-solo") { it.pause() }
+        stopKickViewerWatch()
+        watchOwner.clearMetadata()
         evictPreloadedSources()
         disarmDeadStreamWatchdog()
         disarmIdleStop()
@@ -289,50 +306,51 @@ class IvsPlayerService : Service() {
         multiPovDelegate = null
         releasePlaybackLocks()
         stopKickViewerWatch()
+        multiPovWatchCoordinator.clear()
         clearActiveLiveChannel()
         dismissMediaNotificationAndSession()
         stopSelf()
     }
 
-    fun updateMultiPovFocus(
-        stream: Stream?,
-        url: String?,
-        isPlaying: Boolean,
+    fun updateMultiPovSession(
+        focusedStream: Stream?,
+        focusedUrl: String?,
+        focusedPlaying: Boolean,
+        anyPlaying: Boolean,
+        activeKickWatchTargets: List<MultiPovWatchCoordinator.Target>,
     ) {
         if (multiPovDelegate == null) return
-        this.currentUrl = url
-        this.title = stream?.title?.trim()
-        this.channelName = stream?.channelName ?: stream?.channelLogin
-        this.channelLogo = stream?.channelLogo
+        this.currentUrl = focusedUrl
+        this.title = focusedStream?.title?.trim()
+        this.channelName = focusedStream?.channelName ?: focusedStream?.channelLogin
+        this.channelLogo = focusedStream?.channelLogo
         if (channelLogo != loadedArtworkUrl) {
             currentArtworkBitmap = null
             loadedArtworkUrl = null
         }
-        val isKick = stream?.source.equals(AppConstants.KICK, true) || stream?.channelId != null
-        val channelId = stream?.channelId.takeIf { isKick }
-        val livestreamId = stream?.id.takeIf { isKick }
-        val channelLogin = (stream?.channelLogin ?: stream?.channelName).takeIf { isKick }
-        setKickViewerMetadata(channelId, livestreamId, channelLogin)
-        val startedMs = stream?.startedAt?.let { KickApiHelper.parseIso8601DateUTC(it) } ?: 0L
-        this.startedAtMs = startedMs
+        val isKick = focusedStream?.source.equals(AppConstants.KICK, true) || focusedStream?.channelId != null
+        val channelId = focusedStream?.channelId.takeIf { isKick }
+        val channelLogin = (focusedStream?.channelLogin ?: focusedStream?.channelName).takeIf { isKick }
+        this.startedAtMs = focusedStream?.startedAt?.let { KickApiHelper.parseIso8601DateUTC(it) } ?: 0L
+        playbackUsageId = focusedStream?.id ?: channelLogin ?: channelId ?: focusedUrl
         saveActiveLiveChannel(channelId, channelLogin)
-        setMultiPovPlayingState(isPlaying)
-    }
 
-    fun setMultiPovPlayingState(isPlaying: Boolean) {
-        if (multiPovDelegate == null) return
-        watchPlaybackActive = isPlaying
-        if (isPlaying) {
+        // All MultiPOV Kick watch sockets are managed in one coordinator (never solo watchOwner).
+        watchPlaybackActive = false
+        multiPovWatchCoordinator.sync(activeKickWatchTargets)
+
+        if (focusedPlaying) {
+            requestAudioFocus()
+        } else {
+            abandonAudioFocus()
+        }
+        if (anyPlaying) {
             UsagePing.noteWatchStarted()
             UsagePing.notePlaybackStarted(this, KickLivePlayback.ENGINE_IVS, playbackUsageId)
-            requestAudioFocus()
             acquirePlaybackLocks()
-            startKickViewerWatchIfNeeded()
         } else {
             UsagePing.noteWatchStopped(this)
-            abandonAudioFocus()
             releasePlaybackLocks()
-            stopKickViewerWatch()
         }
         updatePlaybackState()
         updateNotification()
@@ -350,7 +368,9 @@ class IvsPlayerService : Service() {
     }
     private val rewardsPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == AppConstants.KICK_DAILY_REWARDS_ENABLED) {
-            watchOwner.onRewardsToggle(prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true))
+            val enabled = prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true)
+            watchOwner.onRewardsToggle(enabled)
+            multiPovWatchCoordinator.onRewardsToggle(enabled)
         } else if (key == AppConstants.PLAYER_AUDIO_FOCUS) {
             if (prefs().getBoolean(AppConstants.PLAYER_AUDIO_FOCUS, true)) {
                 if (playbackRequested && !isPaused) requestAudioFocus()
@@ -605,21 +625,7 @@ class IvsPlayerService : Service() {
         audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
     }
 
-    private fun isDeviceLockedOrScreenOff(): Boolean {
-        try {
-            val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            if (powerManager?.isInteractive == false) return true
-            val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-            if (keyguardManager?.isKeyguardLocked == true) return true
-            @Suppress("DEPRECATION")
-            if (keyguardManager?.inKeyguardRestrictedInputMode() == true) return true
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
-                if (keyguardManager?.isDeviceLocked == true) return true
-            }
-        } catch (_: Exception) {
-        }
-        return false
-    }
+    private fun isDeviceLockedOrScreenOff(): Boolean = applicationContext.isDeviceLockedOrScreenOff()
 
     private fun acquirePlaybackLocks() {
         // Only hold locks while actively playing/buffering — safety timeout on both
@@ -644,7 +650,7 @@ class IvsPlayerService : Service() {
         disarmWifiLockSafetyTimeout()
         val runnable = Runnable {
             wifiLockSafetyRunnable = null
-            val isPlaying = multiPovDelegate?.isPlaying() ?: run {
+            val isPlaying = multiPovDelegate?.hasAnyPlaying() ?: run {
                 val state = player?.state
                 state == Player.State.PLAYING || state == Player.State.BUFFERING
             }
@@ -1249,6 +1255,7 @@ class IvsPlayerService : Service() {
         lastNotifiedTitle = null
         lastNotifiedChannel = null
         lastNotifiedPlaying = null
+        lastNotifiedOngoing = null
         lastNotifiedArtworkUrl = null
     }
 
@@ -1752,16 +1759,18 @@ class IvsPlayerService : Service() {
         } else {
             !isPaused && (ivsPlayer.state == Player.State.PLAYING || ivsPlayer.state == Player.State.BUFFERING)
         }
+        val ongoing = isPlaying || multiPovDelegate?.hasAnyPlaying() == true
         val artworkUrl = loadedArtworkUrl
         // Every startForeground() counts in notification history.
-        if (title == lastNotifiedTitle && channelName == lastNotifiedChannel &&
-            isPlaying == lastNotifiedPlaying && artworkUrl == lastNotifiedArtworkUrl
-        ) {
+        val sameMeta = title == lastNotifiedTitle && channelName == lastNotifiedChannel && artworkUrl == lastNotifiedArtworkUrl
+        val sameState = isPlaying == lastNotifiedPlaying && ongoing == lastNotifiedOngoing
+        if (sameMeta && sameState) {
             return
         }
         lastNotifiedTitle = title
         lastNotifiedChannel = channelName
         lastNotifiedPlaying = isPlaying
+        lastNotifiedOngoing = ongoing
         lastNotifiedArtworkUrl = artworkUrl
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, getString(R.string.notification_playback_channel_id))
@@ -1777,7 +1786,7 @@ class IvsPlayerService : Service() {
             }
             setVisibility(Notification.VISIBILITY_PUBLIC)
             setOnlyAlertOnce(true)
-            setOngoing(isPlaying)
+            setOngoing(ongoing)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 setCategory(Notification.CATEGORY_TRANSPORT)
             }
@@ -1801,7 +1810,7 @@ class IvsPlayerService : Service() {
                 Notification.Action.Builder(
                     Icon.createWithResource(
                         this@IvsPlayerService,
-                        if (ivsPlayer.state == Player.State.PLAYING) {
+                        if (isPlaying) {
                             androidx.media3.session.R.drawable.media3_icon_pause
                         } else {
                             androidx.media3.session.R.drawable.media3_icon_play
@@ -1809,7 +1818,7 @@ class IvsPlayerService : Service() {
                     ),
                     ContextCompat.getString(
                         this@IvsPlayerService,
-                        if (ivsPlayer.state == Player.State.PLAYING) R.string.pause else R.string.resume
+                        if (isPlaying) R.string.pause else R.string.resume
                     ),
                     PendingIntent.getService(
                         this@IvsPlayerService,
@@ -1872,6 +1881,7 @@ class IvsPlayerService : Service() {
         lastNotifiedTitle = null
         lastNotifiedChannel = null
         lastNotifiedPlaying = null
+        lastNotifiedOngoing = null
         lastNotifiedArtworkUrl = null
     }
 
@@ -2110,6 +2120,7 @@ class IvsPlayerService : Service() {
         becomingNoisyReceiver = null
         ioScope.cancel()
         watchOwner.release()
+        multiPovWatchCoordinator.clear()
         clearActiveLiveChannel()
         artworkDisposable?.dispose()
         artworkDisposable = null
