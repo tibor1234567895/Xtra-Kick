@@ -5,7 +5,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
 import android.net.http.UrlResponseInfo
 import android.os.Build
@@ -149,6 +151,161 @@ object NetworkUtils {
 
     private const val BYTE_BUFFER_CAPACITY = 32 * 1024
     private const val DEFAULT_TIMEOUT_MS = 20_000L
+    internal const val DEFAULT_MAX_IN_MEMORY_BYTES = 16 * 1024 * 1024
+    internal const val INITIAL_BUFFER_CAP_BYTES = 256 * 1024
+    private val CANCELED_OOM_FALLBACK = IOException("The request was canceled!")
+
+    private class ExposedByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
+        fun toByteArrayNoCopyIfExact(): ByteArray = when {
+            count == 0 -> ByteArray(0)
+            count == buf.size -> buf
+            else -> toByteArray()
+        }
+    }
+
+    internal fun resolveInitialHttpBufferCapacity(
+        contentLength: Long,
+        maxInMemoryBytes: Int = DEFAULT_MAX_IN_MEMORY_BYTES,
+    ): Int {
+        if (contentLength <= 0L) return 32
+        val cap = minOf(maxInMemoryBytes.coerceAtLeast(32), INITIAL_BUFFER_CAP_BYTES).toLong()
+        return contentLength.coerceAtMost(cap).toInt()
+    }
+
+    internal class BoundedResponseBodyAccumulator<Info>(
+        private val continuation: Continuation<Pair<Info, ByteArray>>,
+        private val progressListener: ProgressListener? = null,
+        private val output: OutputStream? = null,
+        private val onContentLength: ((Long) -> Unit)? = null,
+        private val shouldFollowRedirect: (String?) -> Boolean = { true },
+        private val maxInMemoryBytes: Int = DEFAULT_MAX_IN_MEMORY_BYTES,
+    ) {
+        private var buffer: ExposedByteArrayOutputStream? = null
+        private var channel: WritableByteChannel? = null
+        private var bytesRead = 0L
+        private val resumed = AtomicBoolean(false)
+        private val failureCause = AtomicReference<Throwable?>(null)
+
+        private fun releaseBuffers() {
+            // Release channel before buffer so WritableByteChannelImpl does not pin the byte array;
+            // never close channel because it may wrap a caller-supplied OutputStream.
+            channel = null
+            buffer = null
+        }
+
+        private fun wrapOom(message: String, oom: OutOfMemoryError): Throwable =
+            try {
+                IOException(message, oom)
+            } catch (_: OutOfMemoryError) {
+                oom
+            }
+
+        private fun resumeFailure(error: Throwable) {
+            releaseBuffers()
+            if (resumed.compareAndSet(false, true)) {
+                try {
+                    continuation.resumeWithException(error)
+                } catch (_: OutOfMemoryError) {
+                    // Last-resort guard: never allow OOM to unwind back into JNI callbacks.
+                }
+            }
+        }
+
+        private fun abort(cancelRequest: () -> Unit, error: Throwable) {
+            releaseBuffers()
+            failureCause.compareAndSet(null, error)
+            cancelRequest()
+        }
+
+        fun onRedirect(newLocationUrl: String?, follow: () -> Unit, cancel: () -> Unit) {
+            try {
+                if (shouldFollowRedirect(newLocationUrl)) {
+                    follow()
+                } else {
+                    cancel()
+                }
+            } catch (oom: OutOfMemoryError) {
+                releaseBuffers()
+                abort(cancel, wrapOom("Out of memory evaluating redirect", oom))
+            }
+        }
+
+        fun onResponseStarted(
+            readContentLength: () -> Long,
+            startRead: (ByteBuffer) -> Unit,
+            cancel: () -> Unit,
+        ) {
+            try {
+                val contentLength = readContentLength()
+                onContentLength?.invoke(contentLength)
+                if (output == null && contentLength > maxInMemoryBytes) {
+                    abort(cancel, IOException("Response body exceeds max in-memory size ($maxInMemoryBytes bytes)"))
+                    return
+                }
+                val target: OutputStream = output ?: ExposedByteArrayOutputStream(
+                    resolveInitialHttpBufferCapacity(contentLength, maxInMemoryBytes)
+                ).also { buffer = it }
+                channel = Channels.newChannel(target)
+                startRead(ByteBuffer.allocateDirect(BYTE_BUFFER_CAPACITY))
+            } catch (oom: OutOfMemoryError) {
+                releaseBuffers()
+                abort(cancel, wrapOom("Out of memory starting HTTP response", oom))
+            }
+        }
+
+        fun onReadCompleted(
+            byteBuffer: ByteBuffer,
+            continueRead: (ByteBuffer) -> Unit,
+            cancel: () -> Unit,
+        ) {
+            try {
+                byteBuffer.flip()
+                val count = byteBuffer.remaining()
+                if (output == null && bytesRead + count > maxInMemoryBytes) {
+                    abort(cancel, IOException("Response body exceeds max in-memory size ($maxInMemoryBytes bytes)"))
+                    return
+                }
+                channel?.write(byteBuffer)
+                bytesRead += count
+                byteBuffer.clear()
+                progressListener?.update(bytesRead.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+                continueRead(byteBuffer)
+            } catch (error: IOException) {
+                abort(cancel, error)
+            } catch (oom: OutOfMemoryError) {
+                releaseBuffers()
+                abort(cancel, wrapOom("Out of memory reading HTTP response", oom))
+            }
+        }
+
+        fun onSucceeded(info: Info) {
+            try {
+                val body = if (output != null) ByteArray(0) else buffer?.toByteArrayNoCopyIfExact() ?: ByteArray(0)
+                releaseBuffers()
+                val result = Pair(info, body)
+                if (resumed.compareAndSet(false, true)) {
+                    continuation.resume(result)
+                }
+            } catch (oom: OutOfMemoryError) {
+                releaseBuffers()
+                resumeFailure(wrapOom("Out of memory finalizing HTTP response", oom))
+            }
+        }
+
+        fun onFailed(error: Throwable) {
+            resumeFailure(failureCause.get() ?: error)
+        }
+
+        fun onCanceled() {
+            releaseBuffers()
+            val cause = failureCause.get() ?: try {
+                IOException("The request was canceled!")
+            } catch (_: OutOfMemoryError) {
+                CANCELED_OOM_FALLBACK
+            }
+            resumeFailure(cause)
+        }
+    }
 
     fun interface ProgressListener {
         fun update(bytesRead: Int)
@@ -158,52 +315,51 @@ object NetworkUtils {
     // reporting. Unlike the apihelpers ByteArrayCronetCallback, this exposes the
     // bytes read so far so callers can show download progress.
     class ByteArrayCronetUrlCallback(
-        private val continuation: Continuation<Pair<CronetUrlResponseInfo, ByteArray>>,
-        private val progressListener: ProgressListener? = null,
-        private val output: OutputStream? = null,
-        private val onContentLength: ((Long) -> Unit)? = null,
+        continuation: Continuation<Pair<CronetUrlResponseInfo, ByteArray>>,
+        progressListener: ProgressListener? = null,
+        output: OutputStream? = null,
+        onContentLength: ((Long) -> Unit)? = null,
+        shouldFollowRedirect: (String?) -> Boolean = { true },
+        maxInMemoryBytes: Int = DEFAULT_MAX_IN_MEMORY_BYTES,
     ) : CronetUrlRequest.Callback() {
-        private lateinit var mResponseBodyStream: ByteArrayOutputStream
-        private lateinit var mResponseBodyChannel: WritableByteChannel
-        private var bytesRead = 0
+        private val accumulator = BoundedResponseBodyAccumulator(
+            continuation = continuation,
+            progressListener = progressListener,
+            output = output,
+            onContentLength = onContentLength,
+            shouldFollowRedirect = shouldFollowRedirect,
+            maxInMemoryBytes = maxInMemoryBytes,
+        )
 
         override fun onRedirectReceived(request: CronetUrlRequest, info: CronetUrlResponseInfo, newLocationUrl: String) {
-            request.followRedirect()
+            accumulator.onRedirect(newLocationUrl, follow = request::followRedirect, cancel = request::cancel)
         }
 
         override fun onResponseStarted(request: CronetUrlRequest, info: CronetUrlResponseInfo) {
-            onContentLength?.invoke(info.allHeaders.entries.firstOrNull { it.key.equals("Content-Length", true) }
-                ?.value?.firstOrNull()?.toLongOrNull() ?: -1L)
-            mResponseBodyStream = ByteArrayOutputStream()
-            mResponseBodyChannel = Channels.newChannel(output ?: mResponseBodyStream)
-            request.read(ByteBuffer.allocateDirect(BYTE_BUFFER_CAPACITY))
+            accumulator.onResponseStarted(
+                readContentLength = {
+                    info.allHeaders.entries.firstOrNull { it.key.equals("Content-Length", true) }
+                        ?.value?.firstOrNull()?.toLongOrNull() ?: -1L
+                },
+                startRead = request::read,
+                cancel = request::cancel,
+            )
         }
 
         override fun onReadCompleted(request: CronetUrlRequest, info: CronetUrlResponseInfo, byteBuffer: ByteBuffer) {
-            byteBuffer.flip()
-            val count = byteBuffer.remaining()
-            try {
-                mResponseBodyChannel.write(byteBuffer)
-            } catch (error: IOException) {
-                request.cancel()
-                return
-            }
-            bytesRead += count
-            byteBuffer.clear()
-            progressListener?.update(bytesRead)
-            request.read(byteBuffer)
+            accumulator.onReadCompleted(byteBuffer, continueRead = request::read, cancel = request::cancel)
         }
 
         override fun onSucceeded(request: CronetUrlRequest, info: CronetUrlResponseInfo) {
-            continuation.resume(Pair(info, mResponseBodyStream.toByteArray()))
+            accumulator.onSucceeded(info)
         }
 
         override fun onFailed(request: CronetUrlRequest, info: CronetUrlResponseInfo?, error: CronetException) {
-            continuation.resumeWithException(error)
+            accumulator.onFailed(error)
         }
 
         override fun onCanceled(request: CronetUrlRequest, info: CronetUrlResponseInfo?) {
-            continuation.resumeWithException(IOException("The request was canceled!"))
+            accumulator.onCanceled()
         }
     }
 
@@ -250,8 +406,8 @@ object NetworkUtils {
     }
 
     /**
-     * Small-file GET across the three engines. Preserves current behavior:
-     * no timeout, follow redirects, OkHttp fallback. Cancellable.
+     * Small-file GET across the three engines with a 20s timeout, redirect following,
+     * and OkHttp fallback. Cancellable.
      */
     suspend fun fetchBytesRaw(
         httpEngine: Lazy<HttpEngine>?,
@@ -293,8 +449,10 @@ object NetworkUtils {
             }
             return response.first.httpStatusCode to response.second
         }
-        return okHttp.newCall(Request.Builder().url(url).build()).useCancellable { response ->
-            response.code to response.body.bytes()
+        return withTimeout(DEFAULT_TIMEOUT_MS) {
+            okHttp.newCall(Request.Builder().url(url).build()).useCancellable { response ->
+                response.code to response.body.bytes()
+            }
         }
     }
 }

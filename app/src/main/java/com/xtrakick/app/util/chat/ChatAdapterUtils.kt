@@ -164,6 +164,14 @@ object ChatAdapterUtils {
         chatImageCoordinator.clear()
     }
 
+    fun trimMemory() {
+        MasterEmoteManager.trimIdle()
+        synchronized(preparedMessages) {
+            preparedMessages.clear()
+        }
+        chatImageCoordinator.clearCache()
+    }
+
     private class ThrottledAnimatedDrawable(
         private val delegate: Drawable,
         private val itemView: View,
@@ -296,6 +304,12 @@ object ChatAdapterUtils {
             } catch (error: Exception) {
                 complete(null)
                 throw error
+            }
+        }
+
+        fun clearCache() {
+            synchronized(this) {
+                cache.clear()
             }
         }
 

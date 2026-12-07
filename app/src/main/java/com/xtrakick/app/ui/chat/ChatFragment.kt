@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.os.CountDownTimer
@@ -62,8 +63,6 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.xtrakick.app.ui.view.SafeLinearLayoutManager
 import coil3.imageLoader
-import coil3.network.NetworkHeaders
-import coil3.network.httpHeaders
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.request.target
@@ -100,6 +99,10 @@ import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import com.google.android.material.color.MaterialColors
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -107,6 +110,7 @@ import java.text.DateFormat
 import java.text.NumberFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.roundToInt
 import javax.inject.Inject
@@ -234,8 +238,9 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     private var emoteSectionAdapter: EmoteSectionAdapter? = null
     private var emoteSearchQuery = ""
     private val emoteSectionExpansion = mutableMapOf<String, Boolean>()
-    private val prewarmedEmoteUrls = LinkedHashSet<String>()
+    private val prewarmedEmoteUrls = ConcurrentHashMap.newKeySet<String>()
     private var pickerWarmupQueued = false
+    private var pickerWarmupJob: Job? = null
 
     private val backPressedCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
@@ -423,7 +428,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         binding.emoteSections.layoutManager = gridLayoutManager
         binding.emoteSections.adapter = emoteSectionAdapter
         binding.emoteSections.setHasFixedSize(true)
-        binding.emoteSections.setItemViewCacheSize(64)
+        binding.emoteSections.setItemViewCacheSize(20)
         // setupEmotePicker re-runs on every messaging-state change; listeners stack.
         if (binding.emoteSections.tag == null) {
             binding.emoteSections.tag = true
@@ -479,45 +484,62 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         pickerWarmupQueued = true
         binding.emoteSections.post {
             pickerWarmupQueued = false
+            if (_binding == null) return@post
             prewarmEmotePickerAssets(sections)
         }
     }
 
     private fun prewarmEmotePickerAssets(sections: List<EmotePickerSection>) {
         val context = context ?: return
-        val quality = context.prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4"
-        val warmupCandidates = sections
-            .take(4)
-            .flatMapIndexed { index, section ->
-                section.emotes.take(if (index == 0) 18 else 10)
-            }
-            .distinctBy { it.name }
-            .take(36)
-
-        warmupCandidates.forEach { emote ->
-            val url = when (quality) {
-                "4" -> emote.url4x ?: emote.url3x ?: emote.url2x ?: emote.url1x
-                "3" -> emote.url3x ?: emote.url2x ?: emote.url1x
-                "2" -> emote.url2x ?: emote.url1x
-                else -> emote.url1x
-            } ?: return@forEach
-            if (!prewarmedEmoteUrls.add(url)) {
-                return@forEach
-            }
-            context.imageLoader.enqueue(
-                ImageRequest.Builder(context).apply {
-                    data(url)
-                    size(40.dp(), 40.dp())
-                    if (emote.thirdParty) {
-                        httpHeaders(
-                            NetworkHeaders.Builder()
-                                .add("User-Agent", "Xtra/" + BuildConfig.VERSION_NAME)
-                                .build()
-                        )
+        val appContext = context.applicationContext
+        val connectivityManager = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        if (connectivityManager?.isActiveNetworkMetered == true) return
+        val quality = appContext.prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4"
+        val warmupCandidates = buildList(36) {
+            val seenNames = HashSet<String?>(36)
+            for (sectionIndex in 0 until minOf(4, sections.size)) {
+                val emotes = sections[sectionIndex].emotes
+                val sectionLimit = minOf(if (sectionIndex == 0) 18 else 10, emotes.size)
+                for (i in 0 until sectionLimit) {
+                    val emote = emotes[i]
+                    if (seenNames.add(emote.name)) {
+                        val url = when (quality) {
+                            "4" -> emote.url4x ?: emote.url3x ?: emote.url2x ?: emote.url1x
+                            "3" -> emote.url3x ?: emote.url2x ?: emote.url1x
+                            "2" -> emote.url2x ?: emote.url1x
+                            else -> emote.url1x
+                        }
+                        if (url != null && url !in prewarmedEmoteUrls) {
+                            add(url to emote.thirdParty)
+                        }
+                        if (size >= 36) break
                     }
-                    crossfade(false)
-                }.build()
-            )
+                }
+                if (size >= 36) break
+            }
+        }
+        if (warmupCandidates.isEmpty()) return
+
+        pickerWarmupJob?.cancel()
+        pickerWarmupJob = viewLifecycleOwner.lifecycleScope.launch(Dispatchers.IO) {
+            val loader = appContext.imageLoader
+            for ((url, thirdParty) in warmupCandidates) {
+                ensureActive()
+                val alreadyCached = runCatching {
+                    loader.diskCache?.openSnapshot(url)?.use { true } ?: false
+                }.getOrDefault(false)
+                if (alreadyCached) {
+                    prewarmedEmoteUrls.add(url)
+                } else {
+                    runCatching {
+                        loader.execute(EmoteImageLoader.buildWarmCacheRequest(appContext, url, thirdParty))
+                    }.onSuccess {
+                        prewarmedEmoteUrls.add(url)
+                    }.onFailure { error ->
+                        if (error is CancellationException) throw error
+                    }
+                }
+            }
         }
     }
 
@@ -3481,9 +3503,11 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         suppressQuickEmotesReorder = false
         _binding?.emoteSections?.adapter = null
         emoteSectionAdapter = null
+        pickerWarmupJob?.cancel()
+        pickerWarmupJob = null
         _binding?.recyclerView?.adapter = null
         adapter = null
-        ChatAdapterUtils.clearViewCaches()
+        ChatAdapterUtils.trimMemory()
         _binding?.autoCompleteRecyclerView?.adapter = null
         autoCompleteAdapter = null
         inputEmoteRenderer?.detach()

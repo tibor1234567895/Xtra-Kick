@@ -342,6 +342,27 @@ class ChatAdapterUtilsTest {
     }
 
     @Test
+    fun clearCacheEvictsCachedEntriesWhilePreservingInFlightRequests() {
+        val coordinator = ChatAdapterUtils.RequestCoordinator<String, String>(10)
+        val completions = mutableListOf<(String?) -> Unit>()
+        val cachedResults = mutableListOf<String?>()
+        val inFlightResults = mutableListOf<String?>()
+
+        coordinator.load("cached", startLoad = completions::add, callback = cachedResults::add)
+        completions[0]("cached-value")
+
+        coordinator.load("inflight", startLoad = completions::add, callback = inFlightResults::add)
+        coordinator.clearCache()
+
+        // Cached entry was evicted and must re-load, while in-flight completion still delivers.
+        coordinator.load("cached", startLoad = completions::add, callback = cachedResults::add)
+        assertEquals(3, completions.size)
+
+        completions[1]("inflight-value")
+        assertEquals(listOf("inflight-value"), inFlightResults)
+    }
+
+    @Test
     fun emptyEmotesListDoesNotSplit() {
         assertNull(ChatAdapterUtils.splitConcatenatedThirdPartyEmotes("testemote", emptyList()))
     }

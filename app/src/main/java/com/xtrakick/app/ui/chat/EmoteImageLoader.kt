@@ -2,18 +2,20 @@ package com.xtrakick.app.ui.chat
 
 import android.content.Context
 import android.graphics.drawable.Animatable
-import android.graphics.drawable.Drawable
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
+import coil3.annotation.ExperimentalCoilApi
+import coil3.decode.BlackholeDecoder
 import coil3.decode.DataSource
 import coil3.dispose
 import coil3.imageLoader
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.crossfade
@@ -75,7 +77,6 @@ object EmoteImageLoader {
         val url = urls.firstOrNull()
         if (item == null || url == null) {
             clear(imageView)
-            boundStates.remove(imageView)
             imageView.background = if (item == null) {
                 fragment.requireContext().getDrawable(R.drawable.bg_emote_placeholder)
             } else {
@@ -135,17 +136,27 @@ object EmoteImageLoader {
         }
     }
 
-    private fun clear(imageView: ImageView) {
+    internal fun clear(imageView: ImageView) {
+        (imageView.drawable as? Animatable)?.stop()
         imageView.dispose()
         imageView.setImageDrawable(null)
+        boundStates.remove(imageView)
     }
 
+    @OptIn(ExperimentalCoilApi::class)
+    internal fun buildWarmCacheRequest(appContext: Context, url: String, thirdParty: Boolean): ImageRequest =
+        EmoteRequest(url, thirdParty).coilRequest(appContext)
+            .memoryCachePolicy(CachePolicy.DISABLED)
+            .decoderFactory(BlackholeDecoder.Factory())
+            .build()
+
     private suspend fun warmCache(fragment: Fragment, request: EmoteRequest) {
-        val context = fragment.requireContext()
+        val appContext = fragment.requireContext().applicationContext
         var retry = 0
         while (true) {
             delay(warmRetryDelaysMs[retry])
-            val result = context.imageLoader.execute(request.coilRequest(context).build())
+            val warmRequest = buildWarmCacheRequest(appContext, request.url, request.thirdParty)
+            val result = appContext.imageLoader.execute(warmRequest)
             if (result !is SuccessResult || result.dataSource == DataSource.NETWORK) {
                 request.recordHealth(result is SuccessResult)
             }

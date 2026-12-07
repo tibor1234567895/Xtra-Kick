@@ -54,7 +54,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -62,10 +61,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import okhttp3.Credentials
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 import okhttp3.OkHttpClient
@@ -75,6 +71,7 @@ import java.io.BufferedWriter
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.ExecutorService
@@ -82,6 +79,32 @@ import javax.inject.Inject
 import javax.net.ssl.X509TrustManager
 
 import kotlin.math.max
+
+internal suspend fun appendRecordingSegments(
+    urls: List<String>,
+    concurrency: Int,
+    cacheDir: File,
+    output: OutputStream,
+    download: suspend (String, OutputStream) -> Unit,
+    onAppended: suspend (String, Long) -> Unit,
+) {
+    val turn = MutableStateFlow(0)
+    downloadSegments(urls, concurrency) { index, url ->
+        val staged = File.createTempFile("vodseg_recording_", ".part", cacheDir)
+        try {
+            staged.outputStream().use { download(url, it) }
+            val size = staged.length()
+            check(size > 0) { "Empty recording segment response" }
+            turn.first { it == index }
+            check(staged.exists() && staged.length() == size) { "Recording segment staging file disappeared or changed" }
+            staged.inputStream().use { it.copyTo(output) }
+            onAppended(url, size)
+            turn.update { it + 1 }
+        } finally {
+            staged.delete()
+        }
+    }
+}
 
 internal fun selectStreamQualityUrl(qualities: Map<String, String>, requestedQuality: String?): String? {
     qualities[requestedQuality]?.let { return it }
@@ -323,6 +346,7 @@ class StreamDownloadWorker @AssistedInject constructor(
 
     @Suppress("UNUSED_EXPRESSION", "UNREACHABLE_CODE")
     private suspend fun download(channelLogin: String, sourceUrl: String, path: String): Boolean {
+        clearStaleDownloadSegments(context.cacheDir)
         val isShared = path.toUri().scheme == ContentResolver.SCHEME_CONTENT
         val liveCheck = max(context.prefs().getString(AppConstants.DOWNLOAD_STREAM_LIVE_CHECK, "2")?.toLongOrNull() ?: 2L, 2L) * 1000L
         val downloadDate = System.currentTimeMillis()
@@ -418,54 +442,17 @@ class StreamDownloadWorker @AssistedInject constructor(
                 val dir = DownloadStorage.containerFile(path, offlineVideo)
                 "$dir${File.separator}$fileName"
             }
-            val initSegmentBytes = initSegmentUri?.let {
-                when {
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                        SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7 &&
-                        http is HttpEngine -> {
-                        val response = NetworkUtils.downloadHttpEngine(http, it, cronetExecutor)
-                        if (isShared) {
-                            context.contentResolver.openOutputStream(fileUri.toUri(), "wa")!!.use {
-                                it.write(response.second)
-                            }
-                        } else {
-                            FileOutputStream(fileUri, true).use {
-                                it.write(response.second)
-                            }
-                        }
-                        response.second.size.toLong()
-                    }
-                    cronet != null -> {
-                        val response = NetworkUtils.downloadCronet(cronet, it, cronetExecutor).let { result ->
-                            check(result.first.httpStatusCode in 200..299) { "Segment request failed (${result.first.httpStatusCode})" }
-                            result.second
-                        }
-                        if (isShared) {
-                            context.contentResolver.openOutputStream(fileUri.toUri(), "wa")!!.use {
-                                it.write(response)
-                            }
-                        } else {
-                            FileOutputStream(fileUri, true).use {
-                                it.write(response)
-                            }
-                        }
-                        response.size.toLong()
-                    }
-                    else -> {
-                        okHttpClient.newCall(Request.Builder().url(it).build()).execute().use { response ->
-                            if (isShared) {
-                                context.contentResolver.openOutputStream(fileUri.toUri(), "wa")!!
-                            } else {
-                                FileOutputStream(fileUri, true)
-                            }.use { outputStream ->
-                                response.body.byteStream().use { inputStream ->
-                                    inputStream.copyTo(outputStream)
-                                }
-                            }
-                            response.body.contentLength()
-                        }
-                    }
+            val initSegmentBytes = initSegmentUri?.let { initUrl ->
+                val output = if (isShared) {
+                    context.contentResolver.openOutputStream(fileUri.toUri(), "wa")!!
+                } else FileOutputStream(fileUri, true)
+                var written = 0L
+                output.use { stream ->
+                    appendRecordingSegments(listOf(initUrl), 1, context.cacheDir, stream,
+                        download = { url, target -> playerRepository.downloadTo(networkLibrary, url, target) },
+                        onAppended = { _, bytes -> written = bytes })
                 }
+                written
             }
             offlineRepository.updateRecordingFile(offlineVideo.apply {
                 url = fileUri
@@ -508,66 +495,25 @@ class StreamDownloadWorker @AssistedInject constructor(
             }
             fileUri
         }
-        val requestSemaphore = Semaphore(context.prefs().getInt(AppConstants.DOWNLOAD_CONCURRENT_LIMIT, 10).coerceIn(1, 32))
+        val concurrency = context.prefs().getInt(AppConstants.DOWNLOAD_CONCURRENT_LIMIT, 10).coerceIn(1, 32)
         if (isShared) {
             context.contentResolver.openOutputStream(videoFileUri.toUri(), "wa")!!
         } else {
             FileOutputStream(videoFileUri, true)
         }.use { outputStream ->
-            val firstCount = MutableStateFlow(0)
-            val firstJobs = coroutineScope {
-                firstUrls.mapIndexed { id, segmentUrl ->
-                    launch(start = CoroutineStart.UNDISPATCHED) {
-                        requestSemaphore.withPermit {
-                            when {
-                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                                    SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7 &&
-                                    http is HttpEngine -> {
-                                    val response = NetworkUtils.downloadHttpEngine(http, segmentUrl, cronetExecutor)
-                                    check(response.first.httpStatusCode in 200..299) { "Segment request failed (${response.first.httpStatusCode})" }
-                                    firstCount.first { it == id }
-                                    outputStream.write(response.second)
-                                    offlineRepository.updateRecordingProgress(offlineVideo.apply {
-                                        bytes += response.second.size
-                                        chatBytes = chatPosition
-                                        lastSegmentUrl = segmentUrl
-                                    })
-                                }
-                                cronet != null -> {
-                                    val response = NetworkUtils.downloadCronet(cronet, segmentUrl, cronetExecutor).let { result ->
-                                        check(result.first.httpStatusCode in 200..299) { "Segment request failed (${result.first.httpStatusCode})" }
-                                        result.second
-                                    }
-                                    firstCount.first { it == id }
-                                    outputStream.write(response)
-                                    offlineRepository.updateRecordingProgress(offlineVideo.apply {
-                                        bytes += response.size
-                                        chatBytes = chatPosition
-                                        lastSegmentUrl = segmentUrl
-                                    })
-                                }
-                                else -> {
-                                    okHttpClient.newCall(Request.Builder().url(segmentUrl).build()).useCancellable { response ->
-                                        check(response.isSuccessful) { "Segment request failed (${response.code})" }
-                                        firstCount.first { it == id }
-                                        val writtenBytes = response.body.byteStream().use { inputStream ->
-                                            inputStream.copyTo(outputStream)
-                                        }
-                                        offlineRepository.updateRecordingProgress(offlineVideo.apply {
-                                            bytes += writtenBytes
-                                            chatBytes = chatPosition
-                                            lastSegmentUrl = segmentUrl
-                                        })
-                                    }
-                                }
-                            }
-                            lastUrl = segmentUrl
-                            firstCount.update { it + 1 }
-                        }
-                    }
-                }
+            suspend fun appendSegments(urls: List<String>) {
+                appendRecordingSegments(urls, concurrency, context.cacheDir, outputStream,
+                    download = { url, target -> playerRepository.downloadTo(networkLibrary, url, target) },
+                    onAppended = { url, written ->
+                        offlineRepository.updateRecordingProgress(offlineVideo.apply {
+                            bytes += written
+                            chatBytes = chatPosition
+                            lastSegmentUrl = url
+                        })
+                        lastUrl = url
+                    })
             }
-            firstJobs.joinAll()
+            appendSegments(firstUrls)
             var playlistFailures = 0
             while (true) {
                 val playlist = try {
@@ -618,60 +564,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                 }
                 if (playlist.segments.isNotEmpty()) {
                     val urls = playlist.segments.map { it.uri }.takeLastWhile { it != lastUrl }
-                    val count = MutableStateFlow(0)
-                    val jobs = coroutineScope {
-                        urls.mapIndexed { id, segmentUrl ->
-                            launch(start = CoroutineStart.UNDISPATCHED) {
-                                requestSemaphore.withPermit {
-                                    when {
-                                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                                            SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7 &&
-                                            http is HttpEngine -> {
-                                            val response = NetworkUtils.downloadHttpEngine(http, segmentUrl, cronetExecutor)
-                                            check(response.first.httpStatusCode in 200..299) { "Segment request failed (${response.first.httpStatusCode})" }
-                                            count.first { it == id }
-                                            outputStream.write(response.second)
-                                            offlineRepository.updateRecordingProgress(offlineVideo.apply {
-                                                bytes += response.second.size
-                                                chatBytes = chatPosition
-                                                lastSegmentUrl = segmentUrl
-                                            })
-                                        }
-                                        cronet != null -> {
-                                            val response = NetworkUtils.downloadCronet(cronet, segmentUrl, cronetExecutor).let { result ->
-                                                check(result.first.httpStatusCode in 200..299) { "Segment request failed (${result.first.httpStatusCode})" }
-                                                result.second
-                                            }
-                                            count.first { it == id }
-                                            outputStream.write(response)
-                                            offlineRepository.updateRecordingProgress(offlineVideo.apply {
-                                                bytes += response.size
-                                                chatBytes = chatPosition
-                                                lastSegmentUrl = segmentUrl
-                                            })
-                                        }
-                                        else -> {
-                                            okHttpClient.newCall(Request.Builder().url(segmentUrl).build()).useCancellable { response ->
-                                                check(response.isSuccessful) { "Segment request failed (${response.code})" }
-                                                count.first { it == id }
-                                                val writtenBytes = response.body.byteStream().use { inputStream ->
-                                                    inputStream.copyTo(outputStream)
-                                                }
-                                                offlineRepository.updateRecordingProgress(offlineVideo.apply {
-                                                    bytes += writtenBytes
-                                                    chatBytes = chatPosition
-                                                    lastSegmentUrl = segmentUrl
-                                                })
-                                            }
-                                        }
-                                    }
-                                    lastUrl = segmentUrl
-                                    count.update { it + 1 }
-                                }
-                            }
-                        }
-                    }
-                    jobs.joinAll()
+                    appendSegments(urls)
                     if (playlist.end) {
                         return true
                     }

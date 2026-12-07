@@ -1,6 +1,7 @@
 package com.xtrakick.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.os.Bundle
 import android.net.http.HttpEngine
@@ -17,6 +18,7 @@ import coil3.SingletonImageLoader
 import coil3.annotation.ExperimentalCoilApi
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
+import coil3.memory.MemoryCache
 import coil3.network.NetworkClient
 import coil3.network.NetworkFetcher
 import coil3.network.NetworkHeaders
@@ -40,6 +42,7 @@ import com.xtrakick.app.util.getByteArrayCronetCallback
 import com.xtrakick.app.util.UsagePing
 import com.xtrakick.app.util.CrashReports
 import com.xtrakick.app.util.prefs
+import com.xtrakick.app.util.chat.ChatAdapterUtils
 import com.xtrakick.app.util.chat.StvCdnHealth
 import com.xtrakick.app.repository.NotificationUsersRepository
 import com.xtrakick.app.repository.KickFollowActions
@@ -63,6 +66,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
 
 
@@ -74,10 +79,26 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         PUBLIC_CDN,
     }
 
+    internal enum class TrimAction {
+        NONE,
+        TRIM,
+        CLEAR,
+    }
+
     companion object {
         lateinit var INSTANCE: Application
         var showUnexpectedLogoutNoticeThisProcess = false
         private const val IMAGE_REQUEST_TIMEOUT_MS = 30_000L
+        internal const val IMAGE_NETWORK_MAX_CONCURRENCY = 12
+        internal const val IMAGE_MAX_IN_MEMORY_BYTES = 8 * 1024 * 1024
+
+        @Suppress("DEPRECATION")
+        internal fun resolveTrimAction(level: Int): TrimAction = when {
+            level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> TrimAction.CLEAR
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> TrimAction.TRIM
+            else -> TrimAction.NONE
+        }
 
         internal fun classifyKickImageUrl(url: String): KickImageHostTier? {
             val parsed = url.toHttpUrlOrNull() ?: return null
@@ -267,6 +288,33 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
     @Inject
     lateinit var okHttpClient: OkHttpClient
 
+    @Volatile
+    internal var createdImageLoader: ImageLoader? = null
+
+    private val imageNetworkSemaphore = Semaphore(IMAGE_NETWORK_MAX_CONCURRENCY)
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        when (resolveTrimAction(level)) {
+            TrimAction.CLEAR -> {
+                ChatAdapterUtils.trimMemory()
+                createdImageLoader?.memoryCache?.clear()
+            }
+            TrimAction.TRIM -> {
+                ChatAdapterUtils.trimMemory()
+                createdImageLoader?.memoryCache?.let { it.trimToSize(it.maxSize / 2) }
+            }
+            TrimAction.NONE -> Unit
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        ChatAdapterUtils.trimMemory()
+        createdImageLoader?.memoryCache?.clear()
+    }
+
     private fun kickStreamThumbnailHeaders(): Map<String, String> {
         val cookies = linkedSetOf<String>()
         fun collectCookies(url: String) {
@@ -315,6 +363,11 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
     @kotlin.OptIn(ExperimentalCoilApi::class)
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         return ImageLoader.Builder(context).apply {
+            memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, 0.15)
+                    .build()
+            }
             // Coil 3 ships with disk caching disabled unless configured. Without this, every
             // successful emote/image load dies with the process and each app start refetches
             // everything from the wire — brutal under a throttling image CDN. The 7TV CDN
@@ -356,31 +409,34 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                                             buffer.readByteArray()
                                         }
                                         val requestMillis = System.currentTimeMillis()
-                                        val response = withTimeout(IMAGE_REQUEST_TIMEOUT_MS) {
-                                            suspendCancellableCoroutine { continuation ->
-                                                val urlRequest = http.newUrlRequestBuilder(
-                                                    request.url,
-                                                    cronetExecutor,
-                                                    HttpEngineUtils.byteArrayUrlCallback(
-                                                        continuation = continuation,
-                                                        shouldFollowRedirect = { newLocationUrl ->
-                                                            canFollowKickImageRedirect(request.url, newLocationUrl)
-                                                        },
-                                                    ),
-                                                ).apply {
-                                                    mergeKickImageHeaders(
-                                                        request.headers.asMap(),
-                                                        kickImageHeaders(request.url),
-                                                    ).forEach { (name, value) ->
-                                                        addHeader(name, value)
-                                                    }
-                                                    requestBody?.let {
-                                                        setUploadDataProvider(HttpEngineUtils.byteArrayUploadProvider(requestBody), cronetExecutor)
-                                                    }
-                                                    setHttpMethod(request.method)
-                                                }.build()
-                                                continuation.invokeOnCancellation { urlRequest.cancel() }
-                                                urlRequest.start()
+                                        val response = imageNetworkSemaphore.withPermit {
+                                            withTimeout(IMAGE_REQUEST_TIMEOUT_MS) {
+                                                suspendCancellableCoroutine { continuation ->
+                                                    val urlRequest = http.newUrlRequestBuilder(
+                                                        request.url,
+                                                        cronetExecutor,
+                                                        HttpEngineUtils.byteArrayUrlCallback(
+                                                            continuation = continuation,
+                                                            shouldFollowRedirect = { newLocationUrl ->
+                                                                canFollowKickImageRedirect(request.url, newLocationUrl)
+                                                            },
+                                                            maxInMemoryBytes = IMAGE_MAX_IN_MEMORY_BYTES,
+                                                        ),
+                                                    ).apply {
+                                                        mergeKickImageHeaders(
+                                                            request.headers.asMap(),
+                                                            kickImageHeaders(request.url),
+                                                        ).forEach { (name, value) ->
+                                                            addHeader(name, value)
+                                                        }
+                                                        requestBody?.let {
+                                                            setUploadDataProvider(HttpEngineUtils.byteArrayUploadProvider(requestBody), cronetExecutor)
+                                                        }
+                                                        setHttpMethod(request.method)
+                                                    }.build()
+                                                    continuation.invokeOnCancellation { urlRequest.cancel() }
+                                                    urlRequest.start()
+                                                }
                                             }
                                         }
                                         val responseMillis = System.currentTimeMillis()
@@ -414,31 +470,34 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                                             buffer.readByteArray()
                                         }
                                         val requestMillis = System.currentTimeMillis()
-                                        val response = withTimeout(IMAGE_REQUEST_TIMEOUT_MS) {
-                                            suspendCancellableCoroutine { continuation ->
-                                                val urlRequest = cronet.newUrlRequestBuilder(
-                                                    request.url,
-                                                    getByteArrayCronetCallback(
-                                                        continuation = continuation,
-                                                        shouldFollowRedirect = { newLocationUrl ->
-                                                            canFollowKickImageRedirect(request.url, newLocationUrl)
-                                                        },
-                                                    ),
-                                                    cronetExecutor,
-                                                ).apply {
-                                                    mergeKickImageHeaders(
-                                                        request.headers.asMap(),
-                                                        kickImageHeaders(request.url),
-                                                    ).forEach { (name, value) ->
-                                                        addHeader(name, value)
-                                                    }
-                                                    requestBody?.let {
-                                                        setUploadDataProvider(UploadDataProviders.create(requestBody), cronetExecutor)
-                                                    }
-                                                    setHttpMethod(request.method)
-                                                }.build()
-                                                continuation.invokeOnCancellation { urlRequest.cancel() }
-                                                urlRequest.start()
+                                        val response = imageNetworkSemaphore.withPermit {
+                                            withTimeout(IMAGE_REQUEST_TIMEOUT_MS) {
+                                                suspendCancellableCoroutine { continuation ->
+                                                    val urlRequest = cronet.newUrlRequestBuilder(
+                                                        request.url,
+                                                        getByteArrayCronetCallback(
+                                                            continuation = continuation,
+                                                            shouldFollowRedirect = { newLocationUrl ->
+                                                                canFollowKickImageRedirect(request.url, newLocationUrl)
+                                                            },
+                                                            maxInMemoryBytes = IMAGE_MAX_IN_MEMORY_BYTES,
+                                                        ),
+                                                        cronetExecutor,
+                                                    ).apply {
+                                                        mergeKickImageHeaders(
+                                                            request.headers.asMap(),
+                                                            kickImageHeaders(request.url),
+                                                        ).forEach { (name, value) ->
+                                                            addHeader(name, value)
+                                                        }
+                                                        requestBody?.let {
+                                                            setUploadDataProvider(UploadDataProviders.create(requestBody), cronetExecutor)
+                                                        }
+                                                        setHttpMethod(request.method)
+                                                    }.build()
+                                                    continuation.invokeOnCancellation { urlRequest.cancel() }
+                                                    urlRequest.start()
+                                                }
                                             }
                                         }
                                         val responseMillis = System.currentTimeMillis()
@@ -501,6 +560,6 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                     }
                 }
             }
-        }.build()
+        }.build().also { createdImageLoader = it }
     }
 }

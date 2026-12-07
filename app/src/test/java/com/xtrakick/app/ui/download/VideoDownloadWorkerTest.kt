@@ -19,13 +19,27 @@ import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.repository.OfflineRepository
 import com.xtrakick.app.util.DownloadStorage
 import com.xtrakick.app.util.m3u8.PlaylistUtils
+import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.prefs
+import dagger.Lazy
+import org.chromium.net.CronetEngine
+import org.chromium.net.UrlRequest
+import org.chromium.net.UrlResponseInfo
+import org.chromium.net.UploadDataProvider
 import java.io.File
+import java.net.URL
+import java.net.URLConnection
+import java.net.URLStreamHandlerFactory
+import java.nio.ByteBuffer
 import java.net.InetSocketAddress
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import org.junit.After
@@ -188,6 +202,187 @@ class VideoDownloadWorkerTest {
         val result = worker(video.id).doWork()
         assertEquals(failures(), ListenableWorker.Result.success(), result)
         assertEquals("bcdfg", File(repository.getVideoById(video.id)!!.url!!).readText())
+    }
+
+    @Test fun concatenationStreamsLargeSegmentsAndCountsOnlyRequestedRanges() = runBlocking {
+        val segmentSize = 17 * 1024 * 1024
+        route("/large.m3u8") {
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nlarge.ts\n" +
+                "#EXTINF:1,\n#EXT-X-BYTERANGE:4@${segmentSize - 4}\nlarge.ts\n#EXT-X-ENDLIST\n"
+        }
+        server.createContext("/large.ts") { exchange ->
+            exchange.sendResponseHeaders(200, segmentSize.toLong())
+            val chunk = ByteArray(32 * 1024) { 7 }
+            exchange.responseBody.use { output -> repeat(segmentSize / chunk.size) { output.write(chunk) } }
+        }
+        server.start()
+        val video = OfflineVideo(sourceUrl = "http://127.0.0.1:${server.address.port}/large.m3u8",
+            downloadPath = root.path, downloadDate = 93, playlistToFile = true)
+        video.id = repository.saveVideo(video).toInt()
+        assertEquals(failures(), ListenableWorker.Result.success(), worker(video.id).doWork())
+        val stored = repository.getVideoById(video.id)!!
+        assertEquals(segmentSize + 4L, stored.bytes)
+        assertEquals(segmentSize + 4L, File(stored.url!!).length())
+        assertEquals(2, stored.progress)
+    }
+
+    @Test fun concatenationDoesNotSlicePartialContentTwice() = runBlocking {
+        route("/partial.m3u8") {
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n#EXT-X-BYTERANGE:3@5\npartial.ts\n#EXT-X-ENDLIST\n"
+        }
+        server.createContext("/partial.ts") { exchange ->
+            assertEquals("bytes=5-7", exchange.requestHeaders.getFirst("Range"))
+            exchange.responseHeaders.add("Content-Range", "bytes 5-7/8")
+            exchange.sendResponseHeaders(206, 3)
+            exchange.responseBody.use { it.write("fgh".toByteArray()) }
+        }
+        server.start()
+        val video = OfflineVideo(sourceUrl = "http://127.0.0.1:${server.address.port}/partial.m3u8",
+            downloadPath = root.path, downloadDate = 94, playlistToFile = true)
+        video.id = repository.saveVideo(video).toInt()
+        assertEquals(failures(), ListenableWorker.Result.success(), worker(video.id).doWork())
+        val stored = repository.getVideoById(video.id)!!
+        assertEquals("fgh", File(stored.url!!).readText())
+        assertEquals(3L, stored.bytes)
+    }
+
+    @Test fun incompleteRangeDoesNotAppendOrAdvanceProgress() = runBlocking {
+        route("/short-range.m3u8") {
+            "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n#EXT-X-BYTERANGE:4@5\nshort.ts\n#EXT-X-ENDLIST\n"
+        }
+        route("/short.ts") { "abc" }
+        server.start()
+        val video = OfflineVideo(sourceUrl = "http://127.0.0.1:${server.address.port}/short-range.m3u8",
+            downloadPath = root.path, downloadDate = 95, playlistToFile = true)
+        video.id = repository.saveVideo(video).toInt()
+        assertEquals(ListenableWorker.Result.failure(), worker(video.id).doWork())
+        val stored = repository.getVideoById(video.id)!!
+        assertEquals(0, stored.progress)
+        assertEquals(0L, stored.bytes)
+        assertEquals(0L, File(stored.url!!).length())
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun cronetWorkerStreamsLargeInitAndMediaBodiesThroughBoundedCallbacks() = runBlocking {
+        val segmentSize = 17 * 1024 * 1024
+        val playlist = playlistOf("large.ts", initUri = "init.mp4").toByteArray()
+        val callbackExecutor = Executors.newSingleThreadExecutor()
+        val engine = object : CronetEngine() {
+            override fun newUrlRequestBuilder(url: String, callback: UrlRequest.Callback, executor: Executor): UrlRequest.Builder =
+                object : UrlRequest.Builder() {
+                    override fun setHttpMethod(method: String) = this
+                    override fun addHeader(header: String, value: String) = this
+                    override fun disableCache() = this
+                    override fun setPriority(priority: Int) = this
+                    override fun setUploadDataProvider(provider: UploadDataProvider, executor: Executor) = this
+                    override fun allowDirectExecutor() = this
+                    override fun build(): UrlRequest {
+                        val isPlaylist = url.endsWith(".m3u8")
+                        val size = if (isPlaylist) playlist.size else segmentSize
+                        val headers = mapOf("Content-Length" to listOf(size.toString()))
+                        val info = object : UrlResponseInfo() {
+                            override fun getHttpStatusCode() = 200
+                            override fun getHttpStatusText() = "OK"
+                            override fun getNegotiatedProtocol() = "h2"
+                            override fun getReceivedByteCount() = size.toLong()
+                            override fun getProxyServer() = ""
+                            override fun getUrl() = url
+                            override fun getUrlChain() = listOf(url)
+                            override fun getAllHeaders() = headers
+                            override fun getAllHeadersAsList(): List<Map.Entry<String, String>> =
+                                listOf(java.util.AbstractMap.SimpleEntry("Content-Length", size.toString()))
+                            override fun wasCached() = false
+                        }
+                        return object : UrlRequest() {
+                            private var position = 0
+                            @Volatile private var done = false
+                            private val chunk = ByteArray(32 * 1024) { 7 }
+                            override fun start() { executor.execute { if (!done) callback.onResponseStarted(this, info) } }
+                            override fun read(buffer: ByteBuffer) {
+                                executor.execute {
+                                    if (!done) {
+                                        if (position == size) {
+                                            done = true
+                                            callback.onSucceeded(this, info)
+                                        } else {
+                                            val count = minOf(buffer.remaining(), size - position)
+                                            buffer.put(if (isPlaylist) playlist else chunk, if (isPlaylist) position else 0, count)
+                                            position += count
+                                            callback.onReadCompleted(this, info, buffer)
+                                        }
+                                    }
+                                }
+                            }
+                            override fun cancel() { done = true; executor.execute { callback.onCanceled(this, info) } }
+                            override fun followRedirect() = Unit
+                            override fun getStatus(listener: StatusListener?) = Unit
+                            override fun isDone() = done
+                        }
+                    }
+                }
+            override fun openConnection(url: URL): URLConnection = error("unexpected fallback")
+            @Deprecated("Deprecated in Java")
+            override fun createURLStreamHandlerFactory(): URLStreamHandlerFactory = error("unused")
+            override fun shutdown() = Unit
+            override fun getVersionString() = "test"
+            override fun startNetLogToFile(fileName: String, logAll: Boolean) = Unit
+            override fun stopNetLog() = Unit
+            @Deprecated("Deprecated in Java")
+            override fun getGlobalMetricsDeltas() = ByteArray(0)
+        }
+        context.prefs().edit().putString(AppConstants.NETWORK_LIBRARY, "Cronet").commit()
+        try {
+            val video = OfflineVideo(sourceUrl = "https://unit.test/cronet.m3u8",
+                downloadPath = root.path, downloadDate = 96, playlistToFile = true)
+            video.id = repository.saveVideo(video).toInt()
+            val worker = worker(video.id).apply {
+                cronetEngine = Lazy { engine }
+                cronetExecutor = callbackExecutor
+            }
+            val result = kotlinx.coroutines.withTimeout(15_000) { worker.doWork() }
+            assertEquals(failures(), ListenableWorker.Result.success(), result)
+            val stored = repository.getVideoById(video.id)!!
+            assertEquals(2L * segmentSize, stored.bytes)
+            assertEquals(2L * segmentSize, File(stored.url!!).length())
+            assertEquals(1, stored.progress)
+        } finally {
+            context.prefs().edit().remove(AppConstants.NETWORK_LIBRARY).commit()
+            callbackExecutor.shutdownNow()
+        }
+    }
+
+    @Test fun cancellingStagedVodClosesTheRequestAndDiscardsPartialData() = runBlocking {
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseServer = java.util.concurrent.CountDownLatch(1)
+        route("/cancel.m3u8") { playlistOf("stalled.ts") }
+        server.createContext("/stalled.ts") { exchange ->
+            try {
+                exchange.sendResponseHeaders(200, 64L * 1024 * 1024)
+                exchange.responseBody.write(ByteArray(32 * 1024))
+                exchange.responseBody.flush()
+                started.complete(Unit)
+                releaseServer.await(10, java.util.concurrent.TimeUnit.SECONDS)
+            } finally {
+                exchange.close()
+            }
+        }
+        server.start()
+        val video = OfflineVideo(sourceUrl = "http://127.0.0.1:${server.address.port}/cancel.m3u8",
+            downloadPath = root.path, downloadDate = 97, playlistToFile = true)
+        video.id = repository.saveVideo(video).toInt()
+        val work = async(Dispatchers.IO) { worker(video.id).doWork() }
+        try {
+            kotlinx.coroutines.withTimeout(5_000) { started.await() }
+            kotlinx.coroutines.withTimeout(3_000) { work.cancelAndJoin() }
+            val stored = repository.getVideoById(video.id)!!
+            assertEquals(0, stored.progress)
+            assertEquals(0L, stored.bytes)
+            assertTrue(context.cacheDir.listFiles()!!.none { it.name.startsWith("vodseg_") && it.name.endsWith(".part") })
+        } finally {
+            releaseServer.countDown()
+            work.cancelAndJoin()
+        }
     }
 
     // ---- Issue #150: resume-state classification for single-file rows ----

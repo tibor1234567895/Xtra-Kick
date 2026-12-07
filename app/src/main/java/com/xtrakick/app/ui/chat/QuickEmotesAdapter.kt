@@ -109,7 +109,7 @@ class QuickEmotesAdapter(
     }
 
     override fun onViewRecycled(holder: ViewHolder) {
-        (holder.imageView.drawable as? Animatable)?.stop()
+        EmoteImageLoader.clear(holder.imageView)
         super.onViewRecycled(holder)
     }
 }

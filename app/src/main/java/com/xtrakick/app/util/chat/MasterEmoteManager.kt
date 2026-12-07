@@ -41,8 +41,26 @@ internal object MasterEmoteManager {
         }
     }
 
+    fun reattachOrAdopt(master: MasterAnimatedEmote): MasterAnimatedEmote = synchronized(masters) {
+        masters.getOrPut(master.key) { master }
+    }
+
     fun updateFps(fps: Int) = synchronized(masters) {
         masters.values.forEach { it.updateFrameRate(fps) }
+    }
+
+    fun trimIdle(): Int = synchronized(masters) {
+        var evicted = 0
+        val iterator = masters.entries.iterator()
+        while (iterator.hasNext()) {
+            val entry = iterator.next()
+            if (entry.value.activeSubscriberCount == 0) {
+                entry.value.release()
+                iterator.remove()
+                evicted++
+            }
+        }
+        evicted
     }
 
     fun clear() = synchronized(masters) {

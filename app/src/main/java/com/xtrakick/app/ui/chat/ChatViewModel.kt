@@ -5021,13 +5021,7 @@ class ChatViewModel @Inject constructor(
     }
 
     private fun addChatter(displayName: String?) {
-        if (displayName != null && !chatters.containsKey(displayName)) {
-            val chatter = Chatter(displayName)
-            chatters[displayName] = chatter
-            synchronized(autoCompleteList) {
-                autoCompleteList.add(chatter)
-            }
-        }
+        tryAddChatter(chatters, autoCompleteList, displayName)
     }
 
     /**
@@ -5793,6 +5787,22 @@ class ChatViewModel @Inject constructor(
         private const val PREVIOUS_STREAM_PREDICTION_SKEW_MS = 60_000L
         private const val PREDICTION_TIMEOUT_PHASE_LOCKED = "locked"
         private const val PREDICTION_TIMEOUT_PHASE_TERMINAL = "terminal"
+        internal const val MAX_CHATTERS = 5_000
+
+        internal fun tryAddChatter(
+            chatters: ConcurrentHashMap<String, Chatter>,
+            autoCompleteList: MutableList<Any?>,
+            displayName: String?,
+            maxChatters: Int = MAX_CHATTERS,
+        ): Boolean {
+            if (displayName.isNullOrBlank() || chatters.size >= maxChatters) return false
+            val chatter = Chatter(displayName)
+            if (chatters.putIfAbsent(displayName, chatter) != null) return false
+            synchronized(autoCompleteList) {
+                autoCompleteList.add(chatter)
+            }
+            return true
+        }
         private val KICK_INLINE_EMOTE_REGEX = Regex("\\[emote:(\\d+):([^\\]]+)]")
         private var savedEmoteSets: List<String>? = null
         private var savedUserEmotes: List<ChatEmote>? = null

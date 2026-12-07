@@ -14,7 +14,7 @@ import android.view.View
  * subscribes/unsubscribes its host [View] on lifecycle start/stop.
  */
 class ProxyEmoteDrawable internal constructor(
-    internal val master: MasterAnimatedEmote,
+    internal var master: MasterAnimatedEmote,
     private val hostView: View,
 ) : Drawable(), Animatable {
 
@@ -41,6 +41,7 @@ class ProxyEmoteDrawable internal constructor(
     override fun getOpacity(): Int = master.opacity
 
     override fun start() {
+        master = MasterEmoteManager.reattachOrAdopt(master)
         master.subscribe(hostView)
     }
 

@@ -41,6 +41,7 @@ import coil3.imageLoader
 import com.xtrakick.app.util.DiagnosticLogger
 import coil3.request.Disposable
 import coil3.request.ImageRequest
+import coil3.request.allowHardware
 import coil3.toBitmap
 import com.amazonaws.ivs.player.Quality
 import com.xtrakick.app.BuildConfig
@@ -1684,14 +1685,13 @@ class IvsPlayerService : Service() {
         loadingArtworkUrl = url
 
         artworkDisposable = imageLoader.enqueue(
-            ImageRequest.Builder(this)
-                .data(url)
+            buildArtworkRequest(this, url)
                 .target(
                     onSuccess = { image ->
                         loadingArtworkUrl = null
                         artworkDisposable = null
                         if (this.channelLogo == url) {
-                            val bitmap = image.toBitmap()
+                            val bitmap = ensureSoftwareBitmap(runCatching { image.toBitmap() }.getOrNull()) ?: return@target
                             currentArtworkBitmap = bitmap
                             loadedArtworkUrl = url
                             setMetadata(bitmap)
@@ -1721,14 +1721,15 @@ class IvsPlayerService : Service() {
             } else {
                 -1L
             }
+            val safeBitmap = ensureSoftwareBitmap(bitmap)
             session?.setMetadata(
                 MediaMetadata.Builder().apply {
                     putText(MediaMetadata.METADATA_KEY_TITLE, title)
                     putText(MediaMetadata.METADATA_KEY_ARTIST, channelName)
-                    if (bitmap != null) {
-                        putBitmap(MediaMetadata.METADATA_KEY_ART, bitmap)
-                        putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, bitmap)
-                        putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, bitmap)
+                    if (safeBitmap != null) {
+                        putBitmap(MediaMetadata.METADATA_KEY_ART, safeBitmap)
+                        putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, safeBitmap)
+                        putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, safeBitmap)
                     }
                     // expose the stream uptime as a synthetic timeline so system UI
                     // can render a seekbar for live streams too
@@ -1781,8 +1782,9 @@ class IvsPlayerService : Service() {
             setContentTitle(title)
             setContentText(channelName)
             setSmallIcon(R.drawable.notification_icon)
-            if (bitmap != null) {
-                setLargeIcon(bitmap)
+            val safeBitmap = ensureSoftwareBitmap(bitmap)
+            if (safeBitmap != null) {
+                setLargeIcon(safeBitmap)
             }
             setVisibility(Notification.VISIBILITY_PUBLIC)
             setOnlyAlertOnce(true)
@@ -2208,6 +2210,21 @@ class IvsPlayerService : Service() {
         /** Pre-release wait budget for reaching a safe player state. */
         private const val SAFE_RELEASE_WAIT_MS = 1_000L
         private const val SAFE_RELEASE_POLL_MS = 50L
+        internal const val ARTWORK_MAX_SIZE_PX = 512
+
+        internal fun buildArtworkRequest(context: Context, url: String): ImageRequest.Builder =
+            ImageRequest.Builder(context)
+                .data(url)
+                .size(ARTWORK_MAX_SIZE_PX, ARTWORK_MAX_SIZE_PX)
+                .allowHardware(false)
+
+        internal fun ensureSoftwareBitmap(bitmap: Bitmap?): Bitmap? {
+            if (bitmap == null || bitmap.isRecycled) return null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE) {
+                return runCatching { bitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            }
+            return bitmap
+        }
     }
 }
 

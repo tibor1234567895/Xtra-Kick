@@ -95,10 +95,25 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import javax.inject.Inject
 
-internal suspend fun downloadSegments(
-    segments: List<Segment>,
+private const val STAGING_FILE_PREFIX = "vodseg_"
+private const val STAGING_FILE_SUFFIX = ".part"
+private const val STALE_STAGING_FILE_AGE_MS = 60L * 60L * 1000L
+private val stagingSessionStartedAt = System.currentTimeMillis()
+
+internal fun clearStaleDownloadSegments(cacheDir: File, now: Long = System.currentTimeMillis()) {
+    // Files created by this process can still be active after the age cutoff.
+    val cutoff = minOf(now - STALE_STAGING_FILE_AGE_MS, stagingSessionStartedAt)
+    runCatching {
+        cacheDir.listFiles { _, name -> name.startsWith(STAGING_FILE_PREFIX) && name.endsWith(STAGING_FILE_SUFFIX) }
+            ?.filter { it.isFile && it.lastModified() in 1 until cutoff }
+            ?.forEach { it.delete() }
+    }
+}
+
+internal suspend fun <T> downloadSegments(
+    segments: List<T>,
     concurrency: Int,
-    download: suspend (Int, Segment) -> Unit,
+    download: suspend (Int, T) -> Unit,
 ): List<Job> = coroutineScope {
     val next = AtomicInteger()
     List(minOf(concurrency.coerceAtLeast(1), segments.size)) {
@@ -160,19 +175,6 @@ class VideoDownloadWorker @AssistedInject constructor(
         val length = segment.byteRangeLength
         if (start == null || length == null || length <= 0L) return null
         return "bytes=$start-${start + length - 1}"
-    }
-
-    /**
-     * Carve a segment slice out of an in-memory response that ignored the
-     * Range request (non-206). A 206 body is already just the slice.
-     */
-    private fun applySegmentRange(data: ByteArray, httpStatus: Int, segment: Segment): ByteArray {
-        val start = segment.byteRangeStart
-        val length = segment.byteRangeLength
-        if (start == null || length == null) return data
-        val offset = if (httpStatus == 206) 0 else start
-        require(length > 0 && offset >= 0 && offset <= data.size && length <= data.size - offset) { "Incomplete HLS byte range" }
-        return data.copyOfRange(offset.toInt(), (offset + length).toInt())
     }
 
     private fun copySegmentStream(input: InputStream, output: OutputStream, httpStatus: Int, segment: Segment) {
@@ -467,21 +469,9 @@ class VideoDownloadWorker @AssistedInject constructor(
                     fileUri
                 }
                 coroutineScope {
-                    // Staging files share the single process cache dir while concurrent
-                    // downloads (one unique-work chain per video) write to it in parallel,
-                    // so only reclaim leftovers from crashed runs instead of deleting
-                    // files a sibling worker may still be appending right now.
-                    val staleCutoff = System.currentTimeMillis() - STALE_STAGING_FILE_AGE_MS
-                    runCatching {
-                        context.cacheDir
-                            ?.listFiles { _, name ->
-                                name.startsWith(STAGING_FILE_PREFIX) && name.endsWith(STAGING_FILE_SUFFIX)
-                            }
-                            ?.filter { it.lastModified() in 1..staleCutoff }
-                            ?.forEach { it.delete() }
-                    }
+                    clearStaleDownloadSegments(context.cacheDir)
                     val stagingRunToken = System.nanoTime()
-                    downloadSegments(remainingSegments, concurrency) { id, it ->
+                    downloadSegments(remainingSegments, concurrency) { id, segment ->
                         // Download to a staging file first, then append in write
                         // order. Waiting for the write turn while holding the open
                         // network response buffers every in-flight stream in memory
@@ -490,49 +480,19 @@ class VideoDownloadWorker @AssistedInject constructor(
                         // RAM, absorbing out-of-order completions.
                         val stagingName = "$STAGING_FILE_PREFIX${stagingRunToken}_$id$STAGING_FILE_SUFFIX"
                         val stagingFile = File(context.cacheDir, stagingName)
-                        var stagedBytes = 0L
                         try {
-                            val segmentTargetUrl = resolveSegmentUrl(urlPath, it.uri)
-                            when {
-                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                                    SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7 &&
-                                    http is HttpEngine -> {
-                                    val rangeHeader = segmentRangeHeader(it)
-                                    val response = NetworkUtils.downloadHttpEngine(http, segmentTargetUrl, cronetExecutor, range = rangeHeader)
-                                    check(response.first.httpStatusCode in 200..299) { "HTTP ${response.first.httpStatusCode} downloading segment ${it.uri}" }
-                                    val body = applySegmentRange(response.second, response.first.httpStatusCode, it)
-                                    stagingFile.outputStream().use {
-                                        it.write(body)
-                                    }
-                                    stagedBytes = body.size.toLong()
-                                }
-                                cronet != null -> {
-                                    val rangeHeader = segmentRangeHeader(it)
-                                    val cronetResponse = NetworkUtils.downloadCronet(cronet, segmentTargetUrl, cronetExecutor, range = rangeHeader)
-                                    val statusCode = cronetResponse.first.httpStatusCode
-                                    val body = cronetResponse.second
-                                    check(statusCode in 200..299) { "HTTP $statusCode downloading segment ${it.uri}" }
-                                    val bytes = applySegmentRange(body, statusCode, it)
-                                    stagingFile.outputStream().use {
-                                        it.write(bytes)
-                                    }
-                                    stagedBytes = bytes.size.toLong()
-                                }
-                                else -> {
-                                    val rangeHeader = segmentRangeHeader(it)
-                                    okHttpClient.newCall(Request.Builder().url(segmentTargetUrl).apply {
-                                        if (rangeHeader != null) header("Range", rangeHeader)
-                                    }.build()).useCancellable { response ->
-                                        check(response.isSuccessful || response.code == 206) { "HTTP ${response.code} downloading segment ${it.uri}" }
-                                        stagingFile.outputStream().use { outputStream ->
-                                            response.body.byteStream().use { inputStream ->
-                                                copySegmentStream(inputStream, outputStream, response.code, it)
-                                            }
-                                        }
-                                        stagedBytes = stagingFile.length()
-                                    }
-                                }
+                            val segmentTargetUrl = resolveSegmentUrl(urlPath, segment.uri)
+                            val status = stagingFile.outputStream().use { output ->
+                                downloadAsset(networkLibrary, segmentTargetUrl, output,
+                                    range = segmentRangeHeader(segment), cancelCallOnCancellation = true).first
                             }
+                            val rangeLength = segment.byteRangeLength
+                            val rangeStart = if (status == 206) 0L else segment.byteRangeStart ?: 0L
+                            if (rangeLength != null) {
+                                require(rangeLength > 0 && rangeStart >= 0 && rangeStart <= stagingFile.length() &&
+                                    rangeLength <= stagingFile.length() - rangeStart) { "Incomplete HLS byte range" }
+                            }
+                            val stagedBytes = rangeLength ?: stagingFile.length()
                             count.first { turn -> turn == id }
                             // A vanished staging file means the cache was trimmed or a
                             // sibling run reclaimed it; fail loudly instead of silently
@@ -544,7 +504,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                             // segment: appending nothing while counting progress would
                             // finalize a file with holes in the byte stream.
                             check(stagingFile.length() > 0L) {
-                                "Empty response for segment ${it.uri}"
+                                "Empty response for segment ${segment.uri}"
                             }
                             val outputStream = if (isShared) {
                                 context.contentResolver.openOutputStream(videoFileUri.toUri(), "wa")!!
@@ -552,7 +512,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                                 FileOutputStream(videoFileUri, true)
                             }
                             outputStream.use { stream ->
-                                stagingFile.inputStream().use { it.copyTo(stream) }
+                                stagingFile.inputStream().use { input -> copySegmentStream(input, stream, status, segment) }
                             }
                             offlineRepository.updateVideoProgress(offlineVideo.apply {
                                 bytes += stagedBytes
@@ -1561,43 +1521,20 @@ class VideoDownloadWorker @AssistedInject constructor(
      * count actually written — content-length is unreliable for chunked responses.
      */
     private suspend fun downloadInitSegment(networkLibrary: String?, playlistUrl: String, initUri: String, fileUri: String, shared: Boolean): Long {
-        val http = NetworkUtils.resolveHttpEngine(networkLibrary, httpEngine)
-        val cronet = NetworkUtils.resolveCronetEngine(networkLibrary, cronetEngine)
         val initUrl = resolveSegmentUrl(playlistUrl, initUri)
-        val written = when {
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7 &&
-                http is HttpEngine -> {
-                val response = NetworkUtils.downloadHttpEngine(http, initUrl, cronetExecutor)
-                check(response.first.httpStatusCode in 200..299) { "HTTP ${response.first.httpStatusCode} downloading init segment" }
-                openDownloadOutput(fileUri, shared).use { it.write(response.second) }
-                response.second.size.toLong()
-            }
-            cronet != null -> {
-                val cronetResponse = NetworkUtils.downloadCronet(cronet, initUrl, cronetExecutor)
-                check(cronetResponse.first.httpStatusCode in 200..299) { "HTTP ${cronetResponse.first.httpStatusCode} downloading init segment" }
-                val response = cronetResponse.second
-                openDownloadOutput(fileUri, shared).use { it.write(response) }
-                response.size.toLong()
-            }
-            else -> {
-                var count = 0L
-                okHttpClient.newCall(Request.Builder().url(initUrl).build()).execute().use { response ->
-                    check(response.isSuccessful) { "HTTP ${response.code} downloading init segment" }
-                    openDownloadOutput(fileUri, shared).use { outputStream ->
-                        response.body.byteStream().use { inputStream ->
-                            count = inputStream.copyTo(outputStream)
-                        }
-                    }
-                }
-                count
-            }
-        }
-        check(written > 0L) { "Empty init segment response" }
-        return written
+        return openDownloadOutput(fileUri, shared).use { output ->
+            downloadAsset(networkLibrary, initUrl, output)
+        }.second
     }
 
-    private suspend fun downloadAsset(networkLibrary: String?, url: String, output: OutputStream, reportProgress: Boolean = false) = coroutineScope {
+    private suspend fun downloadAsset(
+        networkLibrary: String?,
+        url: String,
+        output: OutputStream,
+        reportProgress: Boolean = false,
+        range: String? = null,
+        cancelCallOnCancellation: Boolean = false,
+    ) = coroutineScope {
         val http = NetworkUtils.resolveHttpEngine(networkLibrary, httpEngine)
         val cronet = NetworkUtils.resolveCronetEngine(networkLibrary, cronetEngine)
         val bytesWritten = AtomicLong()
@@ -1629,20 +1566,23 @@ class VideoDownloadWorker @AssistedInject constructor(
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                     SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7 &&
                     http is HttpEngine -> {
-                    val response = NetworkUtils.downloadHttpEngine(http, url, cronetExecutor, output = countedOutput, onContentLength = contentLength::set)
+                    val response = NetworkUtils.downloadHttpEngine(http, url, cronetExecutor, range = range, output = countedOutput, onContentLength = contentLength::set)
                     response.first.httpStatusCode
                 }
                 cronet != null -> {
-                    val response = NetworkUtils.downloadCronet(cronet, url, cronetExecutor, output = countedOutput, onContentLength = contentLength::set)
+                    val response = NetworkUtils.downloadCronet(cronet, url, cronetExecutor, range = range, output = countedOutput, onContentLength = contentLength::set)
                     response.first.httpStatusCode
                 }
-                else -> okHttpClient.newCall(Request.Builder().url(url).build()).useCancellable(cancelCallOnCancellation = false) { response ->
+                else -> okHttpClient.newCall(Request.Builder().url(url).apply {
+                    if (range != null) header("Range", range)
+                }.build()).useCancellable(cancelCallOnCancellation) { response ->
                     contentLength.set(response.body.contentLength())
                     if (response.isSuccessful) response.body.byteStream().use { it.copyTo(countedOutput) }
                     response.code
                 }
             }
             check(status in 200..299 && bytesWritten.get() > 0) { "Download failed: HTTP $status, ${bytesWritten.get()} bytes" }
+            status to bytesWritten.get()
         } finally {
             progressJob?.cancel()
             progressJob?.join()
@@ -1658,13 +1598,6 @@ class VideoDownloadWorker @AssistedInject constructor(
 
         const val KEY_VIDEO_ID = "KEY_VIDEO_ID"
         const val KEY_FORCE_CHAT_REDOWNLOAD = "forceChatRedownload"
-
-        private const val STAGING_FILE_PREFIX = "vodseg_"
-        private const val STAGING_FILE_SUFFIX = ".part"
-
-        // A staging file only lives while its own segment downloads, so anything this old
-        // is guaranteed to be a leftover from a crashed or killed run.
-        private const val STALE_STAGING_FILE_AGE_MS = 60L * 60L * 1000L
 
         // Per-video work chains: downloads run in parallel, not in one shared queue.
         fun workName(videoId: Int) = "download-$videoId"

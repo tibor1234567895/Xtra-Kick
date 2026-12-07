@@ -35,8 +35,8 @@ internal class MasterAnimatedEmote(
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isDebounceScheduled = false
     private val debouncePauseRunnable = Runnable {
-        isDebounceScheduled = false
         synchronized(this) {
+            isDebounceScheduled = false
             if (subscribers.isEmpty() && animatable.isRunning) {
                 animatable.stop()
             }
@@ -80,6 +80,9 @@ internal class MasterAnimatedEmote(
             if (isDebounceScheduled) {
                 mainHandler.removeCallbacks(debouncePauseRunnable)
                 isDebounceScheduled = false
+            }
+            if (delegate.callback !== this) {
+                delegate.callback = this
             }
             if (!animatable.isRunning) {
                 animatable.start()
@@ -137,6 +140,7 @@ internal class MasterAnimatedEmote(
             if (animatable.isRunning) {
                 animatable.stop()
             }
+            mainHandler.removeCallbacksAndMessages(delegate)
             delegate.callback = null
         }
     }

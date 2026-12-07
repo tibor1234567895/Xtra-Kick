@@ -2,10 +2,13 @@ package com.xtrakick.app.util.chat
 
 import android.content.Context
 import android.net.ConnectivityManager
+import coil3.annotation.ExperimentalCoilApi
+import coil3.decode.BlackholeDecoder
 import coil3.imageLoader
 import coil3.memory.MemoryCache
 import coil3.network.NetworkHeaders
 import coil3.network.httpHeaders
+import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import com.xtrakick.app.BuildConfig
@@ -82,16 +85,21 @@ object StvEmotePrefetcher {
         return failed
     }
 
-    private suspend fun fetchOne(appContext: Context, loader: coil3.ImageLoader, url: String): Boolean {
-        val request = ImageRequest.Builder(appContext).apply {
+    @OptIn(ExperimentalCoilApi::class)
+    internal fun buildPrefetchRequest(appContext: Context, url: String): ImageRequest =
+        ImageRequest.Builder(appContext).apply {
             data(url)
+            memoryCachePolicy(CachePolicy.DISABLED)
+            decoderFactory(BlackholeDecoder.Factory())
             httpHeaders(
                 NetworkHeaders.Builder()
                     .add("User-Agent", "Xtra/" + BuildConfig.VERSION_NAME)
                     .build()
             )
         }.build()
-        return loader.execute(request) is SuccessResult
+
+    private suspend fun fetchOne(appContext: Context, loader: coil3.ImageLoader, url: String): Boolean {
+        return loader.execute(buildPrefetchRequest(appContext, url)) is SuccessResult
     }
 
     private fun isCached(loader: coil3.ImageLoader, url: String): Boolean {

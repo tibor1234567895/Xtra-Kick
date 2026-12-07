@@ -21,7 +21,8 @@ import org.chromium.net.CronetEngine
 import org.chromium.net.CronetProvider
 import org.chromium.net.QuicOptions
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 import javax.net.ssl.X509TrustManager
@@ -84,7 +85,19 @@ class AppModule {
     @Singleton
     @Provides
     fun providesCronetExecutor(): ExecutorService {
-        return Executors.newCachedThreadPool()
+        return ThreadPoolExecutor(
+            CRONET_EXECUTOR_MAX_THREADS,
+            CRONET_EXECUTOR_MAX_THREADS,
+            60L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(),
+        ).apply {
+            allowCoreThreadTimeOut(true)
+        }
+    }
+
+    companion object {
+        internal const val CRONET_EXECUTOR_MAX_THREADS = 12
     }
 
     @Singleton

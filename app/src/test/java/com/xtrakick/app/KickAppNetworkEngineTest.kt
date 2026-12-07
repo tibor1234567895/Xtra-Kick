@@ -1,10 +1,22 @@
 package com.xtrakick.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorFilter
+import android.graphics.drawable.Animatable
+import android.graphics.drawable.Drawable
 import android.net.http.HttpEngine
 import android.os.Build
+import android.view.View
+import coil3.ImageLoader
+import coil3.asImage
+import coil3.memory.MemoryCache
+import com.xtrakick.app.util.chat.ChatAdapterUtils
+import com.xtrakick.app.util.chat.MasterEmoteManager
 import dagger.Lazy
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -190,6 +202,82 @@ class KickAppNetworkEngineTest {
         } finally {
             executor.shutdownNow()
             HttpEngineAvailability.resetForTests()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun resolveTrimActionClearsOnApi34BackgroundAndCriticalLevels() {
+        assertEquals(KickApp.TrimAction.CLEAR, KickApp.resolveTrimAction(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND))
+        assertEquals(KickApp.TrimAction.CLEAR, KickApp.resolveTrimAction(ComponentCallbacks2.TRIM_MEMORY_COMPLETE))
+        assertEquals(
+            KickApp.TrimAction.CLEAR,
+            KickApp.resolveTrimAction(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL),
+        )
+        assertEquals(KickApp.TrimAction.TRIM, KickApp.resolveTrimAction(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN))
+        assertEquals(KickApp.TrimAction.TRIM, KickApp.resolveTrimAction(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW))
+        assertEquals(KickApp.TrimAction.NONE, KickApp.resolveTrimAction(0))
+    }
+
+    @Suppress("DEPRECATION")
+    @Test
+    fun onTrimMemoryAndOnLowMemoryEvictCachesAndPreserveActiveMastersWithoutLazyInit() {
+        val app = KickApp()
+        // Calling onTrimMemory before Coil is created must remain a safe no-op without initializing ImageLoader.
+        app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        assertEquals(null, app.createdImageLoader)
+
+        val context = RuntimeEnvironment.getApplication()
+        val loader = ImageLoader.Builder(context)
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizeBytes(100_000)
+                    .build()
+            }
+            .build()
+        val cache = loader.memoryCache!!
+        val bmp = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+        cache[MemoryCache.Key("k1")] = MemoryCache.Value(bmp.asImage())
+        cache[MemoryCache.Key("k2")] = MemoryCache.Value(bmp.asImage())
+        val sizeBeforeTrim = cache.size
+        assertTrue(sizeBeforeTrim > cache.maxSize / 2)
+        app.createdImageLoader = loader
+
+        fun fakeAnimatableDrawable(): Drawable = object : Drawable(), Animatable {
+            var running = false
+            override fun start() { running = true }
+            override fun stop() { running = false }
+            override fun isRunning(): Boolean = running
+            override fun draw(canvas: Canvas) = Unit
+            override fun setAlpha(alpha: Int) = Unit
+            override fun setColorFilter(colorFilter: ColorFilter?) = Unit
+            @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+        MasterEmoteManager.clear()
+        val idleKey = ChatAdapterUtils.ChatImageKey("https://example.com/idle.webp", 32, isEmote = true, isAnimated = true)
+        val activeKey = ChatAdapterUtils.ChatImageKey("https://example.com/active.webp", 32, isEmote = true, isAnimated = true)
+        MasterEmoteManager.getOrCreateMaster(idleKey, fakeAnimatableDrawable(), 32, 15)
+        val activeMaster = MasterEmoteManager.getOrCreateMaster(activeKey, fakeAnimatableDrawable(), 32, 15)
+        activeMaster.subscribe(View(context))
+
+        try {
+            app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            assertTrue(cache.size <= cache.maxSize / 2)
+            assertTrue(cache.size < sizeBeforeTrim)
+            assertEquals(1, MasterEmoteManager.activeMasterCount)
+            assertTrue(activeMaster.isRunning)
+
+            app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+            assertEquals(0L, cache.size)
+
+            cache[MemoryCache.Key("k3")] = MemoryCache.Value(bmp.asImage())
+            assertTrue(cache.size > 0L)
+            app.onLowMemory()
+            assertEquals(0L, cache.size)
+        } finally {
+            MasterEmoteManager.clear()
         }
     }
 

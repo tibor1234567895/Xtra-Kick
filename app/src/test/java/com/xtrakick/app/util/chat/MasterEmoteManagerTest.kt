@@ -5,10 +5,11 @@ import android.graphics.ColorFilter
 import android.graphics.Rect
 import android.graphics.drawable.Animatable
 import android.graphics.drawable.Drawable
+import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -17,6 +18,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 class MasterEmoteManagerTest {
@@ -140,5 +143,79 @@ class MasterEmoteManagerTest {
         assertEquals(0, MasterEmoteManager.activeMasterCount)
         assertNull(MasterEmoteManager.getMaster(key1))
         assertNull(MasterEmoteManager.getMaster(key2))
+    }
+
+    @Test
+    fun reattachingEvictedProxyWithNoReplacementRetracksMaster() {
+        val idleKey = ChatAdapterUtils.ChatImageKey(source = "https://example.com/idle.gif", targetHeight = 32, isEmote = true, isAnimated = true)
+        val activeKey = ChatAdapterUtils.ChatImageKey(source = "https://example.com/active.gif", targetHeight = 32, isEmote = true, isAnimated = true)
+
+        val idleDrawable = FakeAnimatedDrawable()
+        val activeDrawable = FakeAnimatedDrawable()
+        val idleMaster = MasterEmoteManager.getOrCreateMaster(idleKey, idleDrawable, 32, 15)
+        val activeMaster = MasterEmoteManager.getOrCreateMaster(activeKey, activeDrawable, 32, 15)
+        val view = View(RuntimeEnvironment.getApplication())
+        val proxy = ProxyEmoteDrawable(idleMaster, view)
+        // Start and unsubscribe proxy so idleMaster stays running during its 2.5s debounce window.
+        proxy.start()
+        proxy.stop()
+        assertTrue(idleMaster.isRunning)
+        activeMaster.subscribe(view)
+
+        val evicted = MasterEmoteManager.trimIdle()
+
+        assertEquals(1, evicted)
+        assertEquals(1, idleDrawable.stopCount)
+        assertNull(idleDrawable.callback)
+        assertNull(MasterEmoteManager.getMaster(idleKey))
+        assertFalse(idleMaster.isRunning)
+        assertSame(activeMaster, MasterEmoteManager.getMaster(activeKey))
+        assertTrue(activeMaster.isRunning)
+
+        // Cached RecyclerView ViewHolder re-attaching must re-track the master and restore callback.
+        proxy.start()
+        assertSame(idleMaster, MasterEmoteManager.getMaster(idleKey))
+        assertSame(idleMaster, idleDrawable.callback)
+        assertTrue(idleMaster.isRunning)
+
+        MasterEmoteManager.clear()
+        assertEquals(2, idleDrawable.stopCount)
+        assertNull(MasterEmoteManager.getMaster(idleKey))
+    }
+
+    @Test
+    fun reattachingEvictedProxyAdoptsNewerReplacementMaster() {
+        val key = ChatAdapterUtils.ChatImageKey(source = "https://example.com/replaced.gif", targetHeight = 32, isEmote = true, isAnimated = true)
+        val oldDrawable = FakeAnimatedDrawable()
+        val newDrawable = FakeAnimatedDrawable()
+        val oldMaster = MasterEmoteManager.getOrCreateMaster(key, oldDrawable, 32, 15)
+        val view = View(RuntimeEnvironment.getApplication())
+        val proxy = ProxyEmoteDrawable(oldMaster, view)
+
+        proxy.start()
+        proxy.stop()
+        assertEquals(1, MasterEmoteManager.trimIdle())
+
+        val replacement = MasterEmoteManager.getOrCreateMaster(key, newDrawable, 32, 15)
+        proxy.start()
+
+        assertSame(replacement, proxy.master)
+        assertEquals(1, oldDrawable.startCount)
+        assertTrue(replacement.isRunning)
+        assertEquals(1, replacement.activeSubscriberCount)
+    }
+
+    @Test
+    fun releaseClearsPendingScheduledDrawableCallbacks() {
+        val key = ChatAdapterUtils.ChatImageKey(source = "https://example.com/scheduled.gif", targetHeight = 32, isEmote = true, isAnimated = true)
+        val drawable = FakeAnimatedDrawable()
+        val master = MasterEmoteManager.getOrCreateMaster(key, drawable, 32, 15)
+        var ran = false
+        master.scheduleDrawable(drawable, { ran = true }, SystemClock.uptimeMillis() + 5_000L)
+
+        master.release()
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(10, TimeUnit.SECONDS)
+
+        assertFalse(ran)
     }
 }

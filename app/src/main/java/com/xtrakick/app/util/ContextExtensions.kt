@@ -22,15 +22,10 @@ import com.xtrakick.app.R
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.color.DynamicColorsOptions
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import org.chromium.net.CronetException
+import org.chromium.net.UrlRequest
 import org.chromium.net.UrlResponseInfo
-import org.chromium.net.apihelpers.ByteArrayCronetCallback
-import org.chromium.net.apihelpers.CronetRequestCompletionListener
-import java.io.IOException
 import java.util.Locale
 import kotlin.coroutines.Continuation
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 
 fun Context.prefs(): SharedPreferences = PreferenceManager.getDefaultSharedPreferences(this)
 
@@ -227,27 +222,12 @@ private class GuardedAlertDialogBuilder(context: Context) : AlertDialog.Builder(
 fun getByteArrayCronetCallback(
     continuation: Continuation<Pair<UrlResponseInfo, ByteArray>>,
     shouldFollowRedirect: (String?) -> Boolean = { true },
-): ByteArrayCronetCallback {
-    return object : ByteArrayCronetCallback() {
-        override fun shouldFollowRedirect(info: UrlResponseInfo?, newLocationUrl: String?): Boolean {
-            return shouldFollowRedirect(newLocationUrl)
-        }
-    }.also {
-        it.addCompletionListener(object : CronetRequestCompletionListener<ByteArray> {
-            override fun onFailed(info: UrlResponseInfo?, exception: CronetException) {
-                continuation.resumeWithException(exception)
-            }
-
-            override fun onCanceled(info: UrlResponseInfo?) {
-                continuation.resumeWithException(IOException("The request was canceled!"))
-            }
-
-            override fun onSucceeded(info: UrlResponseInfo, body: ByteArray) {
-                continuation.resume(Pair(info, body))
-            }
-        })
-    }
-}
+    maxInMemoryBytes: Int = NetworkUtils.DEFAULT_MAX_IN_MEMORY_BYTES,
+): UrlRequest.Callback = NetworkUtils.ByteArrayCronetUrlCallback(
+    continuation = continuation,
+    shouldFollowRedirect = shouldFollowRedirect,
+    maxInMemoryBytes = maxInMemoryBytes,
+)
 
 fun isPersistedUriGranted(
     permUri: String,

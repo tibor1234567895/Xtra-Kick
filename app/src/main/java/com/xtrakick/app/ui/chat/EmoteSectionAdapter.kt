@@ -42,7 +42,7 @@ class EmoteSectionAdapter(
     }
 
     private val sharedRecycledViewPool = RecyclerView.RecycledViewPool().apply {
-        setMaxRecycledViews(VIEW_TYPE_EMOTE, 160)
+        setMaxRecycledViews(VIEW_TYPE_EMOTE, 48)
         setMaxRecycledViews(VIEW_TYPE_HEADER, 16)
     }
 
@@ -132,7 +132,7 @@ class EmoteSectionAdapter(
 
     override fun onViewRecycled(holder: RecyclerView.ViewHolder) {
         if (holder is EmoteViewHolder) {
-            (holder.imageView.drawable as? Animatable)?.stop()
+            EmoteImageLoader.clear(holder.imageView)
         }
         super.onViewRecycled(holder)
     }
