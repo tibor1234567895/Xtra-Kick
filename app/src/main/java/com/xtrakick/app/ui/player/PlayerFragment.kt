@@ -3493,55 +3493,39 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             ?: viewModel.qualities.entries.firstOrNull()?.key
     }
 
-    protected fun resolvePreferredQuality(cellular: Boolean): String? {
+    protected fun resolveConfiguredQualityPreference(cellular: Boolean): String? {
         val defaultQuality = if (cellular) {
             prefs.getString(AppConstants.PLAYER_DEFAULT_CELLULAR_QUALITY, "saved")
         } else {
             prefs.getString(AppConstants.PLAYER_DEFAULTQUALITY, "saved")
         }?.substringBefore(" ")
-        return when (defaultQuality) {
-            "saved" -> {
-                val savedQuality = prefs.getString(AppConstants.PLAYER_QUALITY, "720p60")?.substringBefore(" ")
-                when (savedQuality) {
-                    AUTO_QUALITY -> viewModel.qualities.entries.find { it.key == AUTO_QUALITY }?.key
-                    AUDIO_ONLY_QUALITY -> viewModel.qualities.entries.find { it.key == AUDIO_ONLY_QUALITY }?.key
-                    CHAT_ONLY_QUALITY -> viewModel.qualities.entries.find { it.key == CHAT_ONLY_QUALITY }?.key
-                    else -> findQuality(savedQuality)
-                }
-            }
-            AUTO_QUALITY -> viewModel.qualities.entries.find { it.key == AUTO_QUALITY }?.key
-            "Source" -> viewModel.qualities.entries.find { it.key != AUTO_QUALITY }?.key
-            AUDIO_ONLY_QUALITY -> viewModel.qualities.entries.find { it.key == AUDIO_ONLY_QUALITY }?.key
-            CHAT_ONLY_QUALITY -> viewModel.qualities.entries.find { it.key == CHAT_ONLY_QUALITY }?.key
-            else -> findQuality(defaultQuality)
+        return if (defaultQuality == "saved") {
+            prefs.getString(AppConstants.PLAYER_QUALITY, "720p60")?.substringBefore(" ")
+        } else {
+            defaultQuality
         }
     }
 
-    private fun findQuality(targetQualityString: String?): String? {
-        val targetQuality = targetQualityString?.split("p")
-        return targetQuality?.getOrNull(0)?.takeWhile { it.isDigit() }?.toIntOrNull()?.let { targetResolution ->
-            val targetFps = targetQuality.getOrNull(1)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 30
-            // Sort high->low so insertion order (localized labels, suffixed IVS
-            // keys like "720p60 2.5 Mbps") can't flip the match.
-            val selectableQualities = viewModel.qualities.keys.filter {
-                it != AUDIO_ONLY_QUALITY && it != CHAT_ONLY_QUALITY
-            }.sortedWith(
-                compareByDescending<String> {
-                    it.substringBefore("p").takeWhile { c -> c.isDigit() }.toIntOrNull() ?: -1
-                }.thenByDescending {
-                    it.substringAfter("p", "").takeWhile { c -> c.isDigit() }.toIntOrNull() ?: 30
-                }.thenBy {
-                    it
-                }
-            )
-            val fallbackQuality = selectableQualities.lastOrNull()
-            selectableQualities.find { qualityString ->
-                val quality = qualityString.split("p")
-                val resolution = quality.getOrNull(0)?.takeWhile { it.isDigit() }?.toIntOrNull()
-                val fps = quality.getOrNull(1)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 30
-                resolution != null && ((targetResolution == resolution && targetFps >= fps) || targetResolution > resolution || qualityString == fallbackQuality)
-            } ?: fallbackQuality
+    protected fun resolvePreferredQuality(cellular: Boolean): String? {
+        val resolvedPreference = resolveConfiguredQualityPreference(cellular)
+        return when {
+            resolvedPreference == AUTO_QUALITY -> AUTO_QUALITY.takeIf { viewModel.qualities.containsKey(it) }
+            resolvedPreference.equals("Source", ignoreCase = true) ->
+                viewModel.qualities.keys.firstOrNull { it !in NON_VIDEO_QUALITY_KEYS }
+            resolvedPreference == AUDIO_ONLY_QUALITY -> AUDIO_ONLY_QUALITY.takeIf { viewModel.qualities.containsKey(it) }
+            resolvedPreference == CHAT_ONLY_QUALITY -> CHAT_ONLY_QUALITY.takeIf { viewModel.qualities.containsKey(it) }
+            else -> findQuality(resolvedPreference)
         }
+    }
+
+    protected fun isVideoQuality(quality: String?): Boolean = quality != null && quality !in NON_VIDEO_QUALITY_KEYS
+
+    private fun findQuality(targetQualityString: String?): String? {
+        return KickLivePlayback.selectQualityKey(
+            targetQualityString = targetQualityString,
+            availableKeys = viewModel.qualities.keys,
+            excludedKeys = NON_VIDEO_QUALITY_KEYS,
+        )
     }
 
     fun changePlayerMode() {
@@ -5512,6 +5496,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         protected const val AUTO_QUALITY = "auto"
         protected const val AUDIO_ONLY_QUALITY = "audio_only"
         protected const val CHAT_ONLY_QUALITY = "chat_only"
+        private val NON_VIDEO_QUALITY_KEYS = setOf(AUTO_QUALITY, AUDIO_ONLY_QUALITY, CHAT_ONLY_QUALITY)
 
         private const val SKIP_STACK_DEBOUNCE_MS = 600L
         private const val MIN_PIP_DURATION_MS = 500L

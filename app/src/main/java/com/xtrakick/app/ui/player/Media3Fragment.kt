@@ -54,7 +54,6 @@ import com.google.common.util.concurrent.MoreExecutors
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlin.math.floor
 
 @OptIn(UnstableApi::class)
 @AndroidEntryPoint
@@ -168,11 +167,17 @@ class Media3Fragment : PlayerFragment() {
                 surfaceCreated = true
                 val controller = player
                 if (controller != null && controller.isConnected && viewModel.quality != AUDIO_ONLY_QUALITY && viewModel.quality != CHAT_ONLY_QUALITY) {
-                    if (prefs.getBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true)) {
-                        controller.trackSelectionParameters = controller.trackSelectionParameters.buildUpon().apply {
-                            setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, false)
-                            clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_VIDEO)
-                        }.build()
+                    if (prefs.getBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true) &&
+                        controller.trackSelectionParameters.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+                    ) {
+                        val selectedQuality = viewModel.quality
+                        if (selectedQuality != null && selectedQuality != AUTO_QUALITY) {
+                            runAutomaticQualityChange {
+                                changeQuality(selectedQuality)
+                            }
+                        } else {
+                            clearVideoTrackOverrideIfNeeded(controller)
+                        }
                     }
                     controller.setVideoSurface(holder.surface)
                 }
@@ -312,9 +317,14 @@ class Media3Fragment : PlayerFragment() {
                     }
                     setSubtitlesButton()
                     if (!tracks.isEmpty) {
-                        if (viewModel.qualities.containsKey(AUTO_QUALITY)
-                            && viewModel.quality != AUDIO_ONLY_QUALITY) {
-                            changeQuality(viewModel.quality)
+                        val currentQuality = viewModel.quality
+                        if (viewModel.qualities.containsKey(AUTO_QUALITY) &&
+                            isVideoQuality(currentQuality) &&
+                            player?.let { needsVideoTrackOverride(it, currentQuality) } == true
+                        ) {
+                            runAutomaticQualityChange {
+                                changeQuality(currentQuality)
+                            }
                         }
                         chatFragment?.startReplayChatLoad()
                     }
@@ -426,8 +436,12 @@ class Media3Fragment : PlayerFragment() {
                                             viewModel.quality = previousQuality
                                         }
                                         changePlayerMode()
-                                        if (viewModel.quality == AUDIO_ONLY_QUALITY) {
-                                            changeQuality(viewModel.quality)
+                                        if (viewModel.quality == AUDIO_ONLY_QUALITY ||
+                                            (isVideoQuality(viewModel.quality) && !expectedController.currentTracks.isEmpty)
+                                        ) {
+                                            runAutomaticQualityChange {
+                                                changeQuality(viewModel.quality)
+                                            }
                                         }
                                     }
                                     if (reason == Player.TIMELINE_CHANGE_REASON_SOURCE_UPDATE) {
@@ -1322,10 +1336,6 @@ class Media3Fragment : PlayerFragment() {
                 player.clearVideoSurface()
                 binding.playerSurface.visibility = View.GONE
             } else {
-                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().apply {
-                    setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, false)
-                    clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_VIDEO)
-                }.build()
                 if (quality != null) {
                     player.currentMediaItem?.let { mediaItem ->
                         when (quality.key) {
@@ -1338,7 +1348,12 @@ class Media3Fragment : PlayerFragment() {
                                         player.seekTo(position)
                                     }
                                     viewModel.playlistUrl = null
-                                } ?: player.prepare()
+                                } ?: run {
+                                    if (player.playbackState == Player.STATE_IDLE) {
+                                        player.prepare()
+                                    }
+                                }
+                                clearVideoTrackOverrideIfNeeded(player)
                             }
                             else -> {
                                 if (viewModel.qualities.containsKey(AUTO_QUALITY)) {
@@ -1348,37 +1363,29 @@ class Media3Fragment : PlayerFragment() {
                                         player.prepare()
                                         player.seekTo(position)
                                         viewModel.playlistUrl = null
-                                    } ?: player.prepare()
-                                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().apply {
-                                        setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, false)
-                                        if (!player.currentTracks.isEmpty) {
-                                            player.currentTracks.groups.find { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }?.let {
-                                                val selectedQuality = quality.key.split("p")
-                                                val targetResolution = selectedQuality.getOrNull(0)?.takeWhile { it.isDigit() }?.toIntOrNull()
-                                                val targetFps = selectedQuality.getOrNull(1)?.takeWhile { it.isDigit() }?.toIntOrNull() ?: 30
-                                                if (it.mediaTrackGroup.length > 0) {
-                                                    if (targetResolution != null) {
-                                                        val formats = mutableListOf<Triple<Int, Int, Float>>()
-                                                        for (i in 0 until it.mediaTrackGroup.length) {
-                                                            val format = it.mediaTrackGroup.getFormat(i)
-                                                            formats.add(Triple(i, format.height, format.frameRate))
-                                                        }
-                                                        val list = formats.sortedWith(
-                                                            compareByDescending<Triple<Int, Int, Float>> { it.third }.thenByDescending { it.second }
-                                                        )
-                                                        list.find {
-                                                            (targetResolution == it.second && targetFps >= floor(it.third)) || targetResolution > it.second || it == list.last()
-                                                        }?.first?.let { index ->
-                                                            setOverrideForType(TrackSelectionOverride(it.mediaTrackGroup, index))
-                                                        }
-                                                    } else {
-                                                        setOverrideForType(TrackSelectionOverride(it.mediaTrackGroup, 0))
-                                                    }
-                                                }
-                                            }
+                                    } ?: run {
+                                        if (player.playbackState == Player.STATE_IDLE) {
+                                            player.prepare()
                                         }
-                                    }.build()
+                                    }
+                                    val params = player.trackSelectionParameters
+                                    val isVideoDisabled = params.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+                                    val resolved = resolveTargetVideoTrack(player, quality.key)
+                                    if (resolved != null) {
+                                        val (videoGroup, targetIndex) = resolved
+                                        val existingIndices = params.overrides[videoGroup]?.trackIndices
+                                        if (KickLivePlayback.shouldApplyVideoTrackOverride(isVideoDisabled, existingIndices, targetIndex)) {
+                                            player.trackSelectionParameters = params.buildUpon().apply {
+                                                setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, false)
+                                                clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+                                                setOverrideForType(TrackSelectionOverride(videoGroup, targetIndex))
+                                            }.build()
+                                        }
+                                    } else if (isVideoDisabled) {
+                                        clearVideoTrackOverrideIfNeeded(player)
+                                    }
                                 } else {
+                                    clearVideoTrackOverrideIfNeeded(player)
                                     if (mediaItemUri(mediaItem)?.toString() != quality.value.second && !quality.value.second.isNullOrBlank()) {
                                         val position = player.currentPosition
                                         player.setMediaItem(mediaItem.buildUpon().setUri(quality.value.second).setMediaId(quality.value.second ?: "").build())
@@ -1392,6 +1399,13 @@ class Media3Fragment : PlayerFragment() {
                     val cellular = networkMonitor.isCellular
                     if (!automaticQualityChangeInProgress && ((!cellular && prefs.getString(AppConstants.PLAYER_DEFAULTQUALITY, "saved") == "saved") || (cellular && prefs.getString(AppConstants.PLAYER_DEFAULT_CELLULAR_QUALITY, "saved") == "saved"))) {
                         prefs.edit { putString(AppConstants.PLAYER_QUALITY, quality.key) }
+                    }
+                } else {
+                    val params = player.trackSelectionParameters
+                    if (params.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_VIDEO)) {
+                        player.trackSelectionParameters = params.buildUpon().apply {
+                            setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, false)
+                        }.build()
                     }
                 }
                 showVideoSurface(player)
@@ -1668,6 +1682,42 @@ class Media3Fragment : PlayerFragment() {
         }
     }
 
+
+    private fun clearVideoTrackOverrideIfNeeded(player: Player) {
+        val params = player.trackSelectionParameters
+        val hasVideoOverride = params.overrides.keys.any { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
+        val isVideoDisabled = params.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+        if (isVideoDisabled || hasVideoOverride) {
+            player.trackSelectionParameters = params.buildUpon().apply {
+                setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, false)
+                clearOverridesOfType(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+            }.build()
+        }
+    }
+
+    private fun resolveTargetVideoTrack(
+        player: Player,
+        qualityKey: String?,
+    ): Pair<androidx.media3.common.TrackGroup, Int>? {
+        if (qualityKey.isNullOrBlank() || player.currentTracks.isEmpty) return null
+        val group = player.currentTracks.groups.find { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
+            ?: return null
+        if (group.mediaTrackGroup.length <= 0) return null
+        val formats = (0 until group.mediaTrackGroup.length).map { i ->
+            val format = group.mediaTrackGroup.getFormat(i)
+            KickLivePlayback.VideoFormatCandidate(i, format.height, format.frameRate, format.bitrate)
+        }
+        val index = KickLivePlayback.selectBestVideoFormatIndex(qualityKey, formats) ?: return null
+        return group.mediaTrackGroup to index
+    }
+
+    private fun needsVideoTrackOverride(player: Player, qualityKey: String?): Boolean {
+        val (videoGroup, targetIndex) = resolveTargetVideoTrack(player, qualityKey) ?: return false
+        val params = player.trackSelectionParameters
+        val isDisabled = params.disabledTrackTypes.contains(androidx.media3.common.C.TRACK_TYPE_VIDEO)
+        val existingIndices = params.overrides[videoGroup]?.trackIndices
+        return KickLivePlayback.shouldApplyVideoTrackOverride(isDisabled, existingIndices, targetIndex)
+    }
 
     companion object {
         private const val TAG = "Media3Fragment"

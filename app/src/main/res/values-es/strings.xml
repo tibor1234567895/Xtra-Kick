@@ -554,6 +554,8 @@
     <string name="has_redeemed">ha canjeado</string>
     <string name="close">Cerrar</string>
     <string name="pinned_message_restore">Restaurar mensaje fijado</string>
+    <string name="remember_dismissed_pinned_messages">Recordar los mensajes fijados descartados</string>
+    <string name="remember_dismissed_pinned_messages_summary">Mantener ocultos los mensajes fijados que hayas cerrado al volver a abrir una transmisión. Los nuevos mensajes fijados seguirán apareciendo.</string>
     <string name="pinned_message_expand">Expandir mensaje fijado</string>
     <string name="pinned_message_collapse">Contraer mensaje fijado</string>
     <string name="pinned_gift_title_prefix">Enviado por </string>

@@ -665,6 +665,7 @@ class ChatAdapter(
             val boundSeq = bindSeq
             val currentPosition = resolveCurrentMessagePosition(chatMessage, bindingAdapterPosition, position)
             val resolvedBackgroundColor = resolveMessageBackgroundColor(textView.context, currentPosition, backgroundRes)
+            itemView.setBackgroundColor(resolvedBackgroundColor)
             val dividerColors = resolveDividerColor(currentPosition, resolvedBackgroundColor)
             val previewKey = replyPreviewKey(chatMessage)
             val expanded = previewKey != null && previewKey in expandedReplyPreviewKeys
@@ -820,7 +821,7 @@ class ChatAdapter(
                     }
                 }
             }
-            dividerView.isVisible = dividerColors != null && !isKicksDonation && !isGiftedSub
+            dividerView.isVisible = dividerColors != null && !isGiftedSub
             dividerColors?.let {
                 dividerHighlightView.setBackgroundColor(it.highlightColor)
                 dividerShadowView.setBackgroundColor(it.shadowColor)

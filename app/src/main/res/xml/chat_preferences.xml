@@ -237,6 +237,14 @@
         app:singleLineTitle="false" />
 
     <SwitchPreferenceCompat
+        android:defaultValue="false"
+        android:key="chat_remember_dismissed_pins"
+        android:title="@string/remember_dismissed_pinned_messages"
+        android:summary="@string/remember_dismissed_pinned_messages_summary"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
         android:defaultValue="true"
         android:key="chat_system_message_emotes"
         android:title="@string/show_system_message_emotes"

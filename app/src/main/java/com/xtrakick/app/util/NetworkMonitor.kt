@@ -31,6 +31,7 @@ class NetworkMonitor @Inject constructor(
 
     val isCellular: Boolean get() = _networkType.value == NetworkType.CELLULAR
 
+    @Volatile
     private var currentNetwork: Network? = null
 
     init {
@@ -54,6 +55,13 @@ class NetworkMonitor @Inject constructor(
                     currentNetwork = null
                     _networkType.value = NetworkType.NONE
                 }
+            }
+        }
+        runCatching {
+            val active = connectivityManager.activeNetwork
+            if (active != null) {
+                currentNetwork = active
+                connectivityManager.getNetworkCapabilities(active)?.let(::updateNetworkType)
             }
         }
         connectivityManager.registerDefaultNetworkCallback(callback)

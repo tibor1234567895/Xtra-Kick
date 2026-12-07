@@ -1,11 +1,17 @@
 package com.xtrakick.app.ui.chat
 
 import android.content.Context
+import androidx.core.content.edit
+import com.xtrakick.app.model.chat.PinnedGift
 import com.xtrakick.app.model.chat.Poll
 import com.xtrakick.app.model.chat.Prediction
+import com.xtrakick.app.repository.KickFeatureParsingUtils
+import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.prefs
 import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -18,9 +24,15 @@ class ChatBannerDismissalStoreTest {
     private val context: Context = RuntimeEnvironment.getApplication()
     private val store = ChatBannerDismissalStore(context)
 
+    @Before
+    fun setUp() {
+        context.prefs().edit { putBoolean(AppConstants.CHAT_REMEMBER_DISMISSED_PINS, true) }
+    }
+
     @After
     fun tearDown() {
         store.clear()
+        context.prefs().edit { remove(AppConstants.CHAT_REMEMBER_DISMISSED_PINS) }
     }
 
     @Test
@@ -118,5 +130,117 @@ class ChatBannerDismissalStoreTest {
         store.clearSupersededPollTitle(otherIdSameTitle, "chan_a")
         assertTrue(store.isPollDismissed(otherIdSameTitle, "chan_a"))
         assertTrue(store.isPollDismissed(idlessBlocked, "chan_a"))
+    }
+
+    @Test
+    fun pinnedGiftDismissalPersistsAcrossInstancesAndCanBeCleared() {
+        val pinned = PinnedGift(id = "pin-1", message = "Welcome to the stream!")
+        store.markPinnedGiftDismissed(pinned, "chan_a")
+
+        val reloaded = ChatBannerDismissalStore(context)
+        assertTrue(reloaded.isPinnedGiftDismissed(pinned, "chan_a"))
+
+        reloaded.clearPinnedGiftDismissed(pinned, "chan_a")
+        val reloadedAfterClear = ChatBannerDismissalStore(context)
+        assertFalse(reloadedAfterClear.isPinnedGiftDismissed(pinned, "chan_a"))
+    }
+
+    @Test
+    fun pinnedGiftWithDifferentIdOrNoIdIsNotBlockedByReusedMessage() {
+        val pin1 = PinnedGift(id = "pin-1", message = "Use !discord")
+        val pin2 = PinnedGift(id = "pin-2", message = "Use !discord")
+        val syntheticPin2 = PinnedGift(id = "kick-pinned:mod:Use !discord", message = "Use !discord")
+
+        store.markPinnedGiftDismissed(pin1, "chan_a")
+        assertTrue(store.isPinnedGiftDismissed(pin1, "chan_a"))
+        assertFalse(store.isPinnedGiftDismissed(pin2, "chan_a"))
+
+        assertFalse(store.isPinnedGiftDismissed(syntheticPin2, "chan_a"))
+        assertTrue(store.isPinnedGiftDismissed(pin1, "chan_a"))
+    }
+
+    @Test
+    fun syntheticPinnedGiftDismissalDoesNotPersistOrHideLaterPinsWithSameText() {
+        val syntheticPin = PinnedGift(id = "kick-pinned:42:Check schedule", message = "Check schedule")
+        val realPinSameChannel = PinnedGift(id = "pin-99", message = "Check schedule")
+        val realPinOtherChannel = PinnedGift(id = "pin-99", message = "Check schedule")
+
+        store.markPinnedGiftDismissed(syntheticPin, "ChanA")
+        assertFalse(ChatBannerDismissalStore(context).isPinnedGiftDismissed(syntheticPin, "ChanA"))
+        assertFalse(store.isPinnedGiftDismissed(realPinSameChannel, " chana "))
+        assertFalse(store.isPinnedGiftDismissed(realPinOtherChannel, "ChanB"))
+
+        val giftOnlySyntheticPin = PinnedGift(id = "kick-pinned:42:500", giftValue = 500)
+        store.markPinnedGiftDismissed(giftOnlySyntheticPin, "ChanA")
+        assertFalse(store.isPinnedGiftDismissed(giftOnlySyntheticPin, "ChanA"))
+    }
+
+    @Test
+    fun giftOnlyPinnedCardWithBlankMessagePersistsAndClearsById() {
+        val giftOnly = PinnedGift(id = "gift-only-7", message = null, giftValue = 500)
+        store.markPinnedGiftDismissed(giftOnly, "chan_a")
+
+        val reloaded = ChatBannerDismissalStore(context)
+        assertTrue(reloaded.isPinnedGiftDismissed(giftOnly, "chan_a"))
+
+        reloaded.clearPinnedGiftDismissed(giftOnly, "chan_a")
+        assertFalse(ChatBannerDismissalStore(context).isPinnedGiftDismissed(giftOnly, "chan_a"))
+    }
+
+    @Test
+    fun pinnedGiftPersistenceIsOffByDefaultAndIgnoresStoredDismissalsWhileDisabled() {
+        val pin = PinnedGift(id = "pin-1", message = "Check schedule")
+        context.prefs().edit { remove(AppConstants.CHAT_REMEMBER_DISMISSED_PINS) }
+        store.markPinnedGiftDismissed(pin, "chan_a")
+        assertFalse(store.isPinnedGiftDismissed(pin, "chan_a"))
+
+        context.prefs().edit { putBoolean(AppConstants.CHAT_REMEMBER_DISMISSED_PINS, true) }
+        assertFalse(store.isPinnedGiftDismissed(pin, "chan_a"))
+        store.markPinnedGiftDismissed(pin, "chan_a")
+        assertTrue(store.isPinnedGiftDismissed(pin, "chan_a"))
+
+        context.prefs().edit { putBoolean(AppConstants.CHAT_REMEMBER_DISMISSED_PINS, false) }
+        assertFalse(ChatBannerDismissalStore(context).isPinnedGiftDismissed(pin, "chan_a"))
+    }
+
+    @Test
+    fun pinnedGiftIdDismissalIsChannelScoped() {
+        val pinChanA = PinnedGift(id = "999", message = "Pinned A")
+        val pinChanB = PinnedGift(id = "999", message = "Pinned B")
+
+        store.markPinnedGiftDismissed(pinChanA, "chan_a")
+        assertTrue(store.isPinnedGiftDismissed(pinChanA, "chan_a"))
+        assertFalse(store.isPinnedGiftDismissed(pinChanB, "chan_b"))
+    }
+
+    @Test
+    fun roundTripRealtimePinnedDismissalStaysDismissedOnInitialStateReopen() {
+        val realtimePin = KickFeatureParsingUtils.parsePinnedGiftUpdate(
+            "App\\Events\\PinnedMessageCreated",
+            """
+            {
+              "duration": 60,
+              "pinnedBy": { "id": "999", "username": "Mod" },
+              "message": { "id": "pin-42", "content": "Sub goal active" }
+            }
+            """.trimIndent()
+        )!!.pinnedGift!!
+
+        store.markPinnedGiftDismissed(realtimePin, "streamer_one")
+
+        val reopenedPin = KickFeatureParsingUtils.parsePinnedGiftUpdate(
+            "initial_state",
+            """
+            {
+              "pinned_message": {
+                "pinned_by": { "id": "999", "username": "Mod" },
+                "message": { "id": "pin-42", "content": "Sub goal active" }
+              }
+            }
+            """.trimIndent()
+        )!!.pinnedGift!!
+
+        val reloaded = ChatBannerDismissalStore(context)
+        assertTrue(reloaded.isPinnedGiftDismissed(reopenedPin, "streamer_one"))
     }
 }

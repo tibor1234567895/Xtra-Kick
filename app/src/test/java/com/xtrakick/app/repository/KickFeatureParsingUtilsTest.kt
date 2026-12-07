@@ -220,4 +220,55 @@ class KickFeatureParsingUtilsTest {
       assertEquals("https://files.kick.com/mod.svg", extracted["moderator"])
       assertEquals("https://files.kick.com/vip.svg", extracted["vip"])
     }
+
+    @Test
+    fun `initial_state pinned message extracts message id instead of pinnedBy id`() {
+        val initialStateUpdate = KickFeatureParsingUtils.parsePinnedGiftUpdate(
+            "initial_state",
+            """
+            {
+              "pinned_message": {
+                "duration": 45,
+                "pinnedBy": {
+                  "id": "999",
+                  "username": "HolySkittles",
+                  "slug": "holyskittles"
+                },
+                "message": {
+                  "id": "pin-2",
+                  "content": "https://kick.com/example",
+                  "sender": {
+                    "id": "42",
+                    "username": "SenderUser",
+                    "slug": "sender_user"
+                  }
+                }
+              }
+            }
+            """.trimIndent()
+        )
+        val realtimeUpdate = KickFeatureParsingUtils.parsePinnedGiftUpdate(
+            "App\\Events\\PinnedMessageCreated",
+            """
+            {
+              "duration": 45,
+              "pinnedBy": {
+                "id": "999",
+                "username": "HolySkittles",
+                "slug": "holyskittles"
+              },
+              "message": {
+                "id": "pin-2",
+                "content": "https://kick.com/example"
+              }
+            }
+            """.trimIndent()
+        )
+
+        assertNotNull(initialStateUpdate)
+        assertNotNull(realtimeUpdate)
+        assertEquals("pin-2", initialStateUpdate!!.pinnedGift?.id)
+        assertEquals(realtimeUpdate!!.pinnedGift?.id, initialStateUpdate.pinnedGift?.id)
+        assertEquals("https://kick.com/example", initialStateUpdate.pinnedGift?.message)
+    }
 }

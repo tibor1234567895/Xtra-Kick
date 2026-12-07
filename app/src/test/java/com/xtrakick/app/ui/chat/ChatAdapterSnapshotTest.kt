@@ -2,24 +2,72 @@ package com.xtrakick.app.ui.chat
 
 import android.app.Application
 import android.graphics.Color
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.os.Looper
 import android.view.View
 import android.widget.TextView
 import androidx.fragment.app.Fragment
+import androidx.fragment.app.FragmentActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.xtrakick.app.model.chat.ChatMessage
+import com.xtrakick.app.model.chat.KicksDonation
+import com.xtrakick.app.util.chat.ChatBackgroundUtils
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class)
 class ChatAdapterSnapshotTest {
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun kicksRowsKeepTheirOwnAlternatingBackgroundAndSeparator() {
+        val activity = Robolectric.buildActivity(FragmentActivity::class.java).setup()
+        val fragment = Fragment()
+        activity.get().supportFragmentManager.beginTransaction().add(fragment, "chat").commitNow()
+        val messages = listOf(
+            ChatMessage(id = "before", message = "hello"),
+            ChatMessage(id = "gift-1", userName = "donor", kicksDonation = KicksDonation(amount = 500)),
+            ChatMessage(id = "gift-2", userName = "another", kicksDonation = KicksDonation(amount = 500)),
+            ChatMessage(id = "after", message = "world"),
+        )
+        try {
+            for (shadowsEnabled in listOf(true, false)) {
+                val adapter = adapter(messages, fragment = fragment, enableAlternatingLineShadows = shadowsEnabled)
+                val parent = RecyclerView(activity.get()).apply { layoutManager = LinearLayoutManager(context) }
+                val holder = adapter.onCreateViewHolder(parent, adapter.getItemViewType(0))
+                messages.indices.forEach { index ->
+                    adapter.onBindViewHolder(holder, index)
+                    val row = holder.itemView
+                    row.measure(View.MeasureSpec.makeMeasureSpec(500, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(150, View.MeasureSpec.EXACTLY))
+                    row.layout(0, 0, 500, 150)
+                    val bitmap = Bitmap.createBitmap(500, 150, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(Color.BLACK)
+                    row.draw(Canvas(bitmap))
+                    val expected = ChatBackgroundUtils.resolveMessageBackgroundColor(
+                        Color.BLACK, null, shadowsEnabled, 3, index,
+                    )
+                    assertEquals("Row $index outer background", expected, bitmap.getPixel(0, 75))
+                    assertEquals("Row $index separator",
+                        if (shadowsEnabled && index > 0) View.VISIBLE else View.GONE,
+                        row.findViewById<View>(com.xtrakick.app.R.id.chatLineDivider).visibility)
+                    bitmap.recycle()
+                }
+            }
+        } finally {
+            activity.pause().stop().destroy()
+        }
+    }
+
     @Test fun sourceMutationDoesNotChangeTheDisplayedCountOrRows() {
         val source = mutableListOf(ChatMessage(id = "one"), ChatMessage(id = "two"))
         val adapter = adapter(source)
@@ -201,7 +249,12 @@ class ChatAdapterSnapshotTest {
         assertEquals(expected, adapter.currentList)
     }
 
-    private fun adapter(messages: List<ChatMessage>, dimPendingMessages: Boolean = false) = ChatAdapter(
+    private fun adapter(
+        messages: List<ChatMessage>,
+        dimPendingMessages: Boolean = false,
+        fragment: Fragment = Fragment(),
+        enableAlternatingLineShadows: Boolean = false,
+    ) = ChatAdapter(
         initialMessages = messages,
         localChatEmotes = emptyList(), thirdPartyEmotes = emptyList(), globalBadges = emptyList(),
         channelBadges = emptyList(), namePaints = emptyList(),
@@ -210,8 +263,8 @@ class ChatAdapterSnapshotTest {
         firstChatMsg = "", redeemedChatMsg = "", redeemedNoMsg = "", rewardChatMsg = "", replyMessage = "",
         useRandomColors = false, useReadableColors = false, isLightTheme = false, nameDisplay = null,
         useBoldNames = false, showNamePaints = false, showStvBadges = false, showKickBadges = false,
-        showPersonalEmotes = false, enableAlternatingLineShadows = false, alternatingLineShadowStrength = 0,
-        showSystemMessageEmotes = false, chatUrl = null, getEmoteBytes = null, fragment = Fragment(),
+        showPersonalEmotes = false, enableAlternatingLineShadows = enableAlternatingLineShadows, alternatingLineShadowStrength = 3,
+        showSystemMessageEmotes = false, chatUrl = null, getEmoteBytes = null, fragment = fragment,
         backgroundColor = Color.BLACK, dialogBackgroundColor = Color.BLACK,
         messageTextSize = 14f, emoteSize = 28, badgeSize = 18, emoteQuality = "1", animateGifs = false,
         animatedEmoteFps = 15, enableOverlayEmotes = false, channelId = null, loggedInUser = null,

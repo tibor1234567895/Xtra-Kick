@@ -554,6 +554,8 @@
     <string name="has_redeemed">kullandı</string>
     <string name="close">Kapat</string>
     <string name="pinned_message_restore">Sabitlenmiş mesajı geri yükle</string>
+    <string name="remember_dismissed_pinned_messages">Kapatılan sabitlenmiş mesajları hatırla</string>
+    <string name="remember_dismissed_pinned_messages_summary">Yayın yeniden açıldığında kapattığınız sabitlenmiş mesajları gizli tut. Yeni sabitlenmiş mesajlar gösterilmeye devam eder.</string>
     <string name="pinned_message_expand">Sabitlenmiş mesajı genişlet</string>
     <string name="pinned_message_collapse">Sabitlenmiş mesajı daralt</string>
     <string name="pinned_gift_title_prefix">Gönderen: </string>

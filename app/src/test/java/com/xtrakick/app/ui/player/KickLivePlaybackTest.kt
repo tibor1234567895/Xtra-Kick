@@ -4,6 +4,7 @@ import com.xtrakick.app.ui.multipov.MultiPovQuality
 import com.xtrakick.app.util.AppConstants
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -258,5 +259,114 @@ class KickLivePlaybackTest {
         // Null or invalid latency falls back to rebufferMs
         assertEquals(1_500L, KickLivePlayback.estimateLiveForwardBufferMs(null, 1_500, 15_000))
         assertEquals(1_500L, KickLivePlayback.estimateLiveForwardBufferMs(-1L, 1_500, 15_000))
+    }
+
+    @Test
+    fun selectQualityKeyMatchesResolutionEvenWhenOnly60FpsExists() {
+        val standardLadder = listOf("auto", "1080p60", "720p60", "480p30", "360p30", "160p30", "audio_only", "chat_only")
+        assertEquals("1080p60", KickLivePlayback.selectQualityKey("1080", standardLadder))
+        assertEquals("720p60", KickLivePlayback.selectQualityKey("720", standardLadder))
+        assertEquals("1080p60", KickLivePlayback.selectQualityKey("1080p60", standardLadder))
+
+        val mixedLadder = listOf("auto", "1080p60", "1080p30", "720p60", "480p30")
+        assertEquals("1080p30", KickLivePlayback.selectQualityKey("1080", mixedLadder))
+        assertEquals("1080p60", KickLivePlayback.selectQualityKey("1080p60", mixedLadder))
+
+        assertEquals(
+            "1080p30",
+            KickLivePlayback.selectQualityKey("1080p60", listOf("auto", "1080p30", "720p60"))
+        )
+        assertEquals(
+            "720p60",
+            KickLivePlayback.selectQualityKey("1080", listOf("auto", "720p60", "480p30"))
+        )
+        assertEquals(
+            "480p30",
+            KickLivePlayback.selectQualityKey("160", listOf("auto", "720p60", "480p30"))
+        )
+        assertNull(KickLivePlayback.selectQualityKey("1080", listOf("auto", "audio_only", "chat_only")))
+        assertEquals("source", KickLivePlayback.selectQualityKey("1080", listOf("source", "audio_only")))
+    }
+
+    @Test
+    fun selectBestVideoFormatIndexPrioritizesResolutionOverFramerate() {
+        val twoFormats = listOf(
+            KickLivePlayback.VideoFormatCandidate(index = 0, height = 1080, frameRate = 60f),
+            KickLivePlayback.VideoFormatCandidate(index = 1, height = 720, frameRate = 60f),
+        )
+        assertEquals(0, KickLivePlayback.selectBestVideoFormatIndex("1080p", twoFormats))
+
+        val heightVsFps = listOf(
+            KickLivePlayback.VideoFormatCandidate(index = 0, height = 720, frameRate = 60f),
+            KickLivePlayback.VideoFormatCandidate(index = 1, height = 1080, frameRate = 30f),
+        )
+        assertEquals(1, KickLivePlayback.selectBestVideoFormatIndex("1080p30", heightVsFps))
+    }
+
+    @Test
+    fun selectBestVideoFormatIndexSourcePicksHighestResolutionFpsAndBitrate() {
+        val ascendingFormats = listOf(
+            KickLivePlayback.VideoFormatCandidate(index = 0, height = 160, frameRate = 30f, bitrate = 350_000),
+            KickLivePlayback.VideoFormatCandidate(index = 1, height = 720, frameRate = 60f, bitrate = 4_500_000),
+            KickLivePlayback.VideoFormatCandidate(index = 2, height = 1080, frameRate = 60f, bitrate = 6_000_000),
+            KickLivePlayback.VideoFormatCandidate(index = 3, height = 1080, frameRate = 60f, bitrate = 8_500_000),
+        )
+        assertEquals(3, KickLivePlayback.selectBestVideoFormatIndex("source", ascendingFormats))
+        assertEquals(3, KickLivePlayback.selectBestVideoFormatIndex("Source", ascendingFormats))
+        assertEquals(3, KickLivePlayback.selectBestVideoFormatIndex("1080p60 (8.5 Mbps)", ascendingFormats))
+        assertEquals(2, KickLivePlayback.selectBestVideoFormatIndex("1080p60 (6.0 Mbps)", ascendingFormats))
+    }
+
+    @Test
+    fun selectQualityKeyPrefersHighestBitrateVariantOnDuplicateRungs() {
+        assertEquals(
+            "1080p60",
+            KickLivePlayback.selectQualityKey("1080", listOf("1080p60", "1080p60 5.5 Mbps", "720p60"))
+        )
+        assertEquals(
+            "1080p60 (8.0 Mbps)",
+            KickLivePlayback.selectQualityKey("1080", listOf("1080p60 (6.0 Mbps)", "1080p60 (8.0 Mbps)", "720p60"))
+        )
+        assertEquals(
+            "1080p60 (6.0 Mbps)",
+            KickLivePlayback.selectQualityKey("1080p60 (6.0 Mbps)", listOf("1080p60 (6.0 Mbps)", "1080p60 (8.0 Mbps)"))
+        )
+    }
+
+    @Test
+    fun duplicateBitrateVariantsAcceptCommaDecimalLabels() {
+        val keys = listOf("1080p60 (6,0 Mbps)", "1080p60 (8,0 Mbps)", "720p60")
+        assertEquals(keys[1], KickLivePlayback.selectQualityKey("1080", keys))
+        assertEquals(keys[0], KickLivePlayback.selectQualityKey(keys[0], keys))
+        assertEquals(keys[1], KickLivePlayback.selectQualityKey(keys[1], keys))
+        val formats = listOf(
+            KickLivePlayback.VideoFormatCandidate(0, 1080, 60f, 6_000_000),
+            KickLivePlayback.VideoFormatCandidate(1, 1080, 60f, 8_000_000),
+        )
+        assertEquals(0, KickLivePlayback.selectBestVideoFormatIndex(keys[0], formats))
+        assertEquals(1, KickLivePlayback.selectBestVideoFormatIndex(keys[1], formats))
+    }
+
+    @Test
+    fun resolveInitialBitrateMapsBareResolutionPrefsTo60FpsCeiling() {
+        KickLivePlayback.clearBitrateCache()
+        assertTrue(KickLivePlayback.BITRATE_1080P_60 >= 10_000_000)
+        assertEquals(KickLivePlayback.BITRATE_1080P_60, KickLivePlayback.resolveInitialBitrate("1080"))
+        assertEquals(KickLivePlayback.BITRATE_720P_60, KickLivePlayback.resolveInitialBitrate("720"))
+
+        KickLivePlayback.recordBitrate("1080p60", 9_200_000)
+        try {
+            assertEquals(9_200_000, KickLivePlayback.resolveInitialBitrate("1080"))
+        } finally {
+            KickLivePlayback.clearBitrateCache()
+        }
+    }
+
+    @Test
+    fun shouldApplyVideoTrackOverrideIsIdempotent() {
+        assertFalse(KickLivePlayback.shouldApplyVideoTrackOverride(false, listOf(2), 2))
+        assertTrue(KickLivePlayback.shouldApplyVideoTrackOverride(true, listOf(2), 2))
+        assertTrue(KickLivePlayback.shouldApplyVideoTrackOverride(false, null, 2))
+        assertTrue(KickLivePlayback.shouldApplyVideoTrackOverride(false, listOf(1), 2))
     }
 }

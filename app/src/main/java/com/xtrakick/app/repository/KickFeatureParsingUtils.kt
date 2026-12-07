@@ -76,6 +76,9 @@ object KickFeatureParsingUtils {
     )
     private val PINNED_CONTENT_KEYS = listOf("content", "text", "body", "plain_text", "display_text", "comment")
     private val PINNED_MESSAGE_CONTAINER_KEYS = listOf("message", "chat_message", "pinned_message", "current_pinned_message", "data")
+    private val PINNED_NESTED_MESSAGE_KEYS = setOf("message", "chat_message")
+    private val PINNED_MESSAGE_ID_KEYS = listOf("id", "message_id", "chat_message_id", "uuid", "pinned_message_id", "pinned_chat_message_id")
+    private val PINNED_CONTAINER_ID_KEYS = listOf("pinned_message_id", "pinned_chat_message_id", "chat_message_id", "message_id", "uuid", "id")
 
     data class KickWebBadgeSnapshot(
         val jsonPayloads: List<JsonElement> = emptyList(),
@@ -273,6 +276,11 @@ object KickFeatureParsingUtils {
             return KickRepository.PinnedGiftUpdate(cleared = true)
         }
         val pinnedMessage = pinnedMessageElement as? JsonObject
+        val nestedMessageObject = when {
+            pinnedMessage != null -> findObjectRecursive(pinnedMessage, PINNED_NESTED_MESSAGE_KEYS)
+            allowRootFallback -> findObjectRecursive(root, PINNED_NESTED_MESSAGE_KEYS)
+            else -> null
+        }
         val messageSenderSource: JsonElement? = when {
             pinnedMessage != null -> findObjectRecursive(pinnedMessage, setOf("sender", "user", "author")) ?: pinnedMessage
             allowRootFallback -> findObjectRecursive(root, setOf("sender", "user", "author")) ?: root
@@ -282,15 +290,8 @@ object KickFeatureParsingUtils {
             ?: findObjectRecursive(root, setOf("pinned_by", "pinnedby"))
         val messageSource = pinnedMessageElement ?: if (allowRootFallback) root else null
         val directPinnedText = extractPinnedMessageContent(pinnedMessageElement)
-        val id = messageSource?.let {
-            findStringRecursive(
-                it,
-                setOf("pinned_message_id", "pinned_chat_message_id", "chat_message_id", "message_id", "uuid", "id")
-            )
-        } ?: if (allowRootFallback) findStringRecursive(
-            root,
-            setOf("pinned_message_id", "pinned_chat_message_id", "chat_message_id", "message_id", "uuid", "id")
-        ) else null
+        val id = extractPinnedMessageId(messageSource, nestedMessageObject)
+            ?: if (allowRootFallback) extractPinnedMessageId(root, null) else null
         val userId = messageSenderSource?.let { findStringRecursive(it, setOf("sender_id", "user_id", "creator_id", "author_id", "id")) }
         val userLogin = messageSenderSource?.let { findStringRecursive(it, setOf("sender_slug", "user_slug", "username_slug", "login", "slug")) }
         val userName = messageSenderSource?.let { findStringRecursive(it, setOf("sender_username", "display_name", "username", "user_name", "name")) }
@@ -347,12 +348,12 @@ object KickFeatureParsingUtils {
         if (normalizedEventName.contains("delete") || normalizedEventName.contains("remove") || normalizedEventName.contains("clear")) {
             return KickRepository.PinnedGiftUpdate(cleared = true)
         }
-        val messageObject = findObjectRecursive(root, setOf("message")) ?: (root as? JsonObject)
+        val messageObject = findObjectRecursive(root, PINNED_NESTED_MESSAGE_KEYS) ?: (root as? JsonObject)
         val senderObject = messageObject?.let { findObjectRecursive(it, setOf("sender", "user", "author")) }
         val pinnedByObject = findObjectRecursive(root, setOf("pinned_by", "pinnedby"))
         val content = extractPinnedMessageContent(messageObject ?: root)
             ?: extractReadableText(messageObject ?: root)
-        val messageId = findStringRecursive(messageObject ?: root, setOf("id", "message_id", "pinned_message_id"))
+        val messageId = extractPinnedMessageId(root, messageObject)
         val durationSeconds = findIntRecursive(root, setOf("duration", "duration_seconds", "pin_duration", "pinned_time_seconds"))
         if (content.isNullOrBlank() && messageId.isNullOrBlank()) {
             return null
@@ -704,6 +705,14 @@ object KickFeatureParsingUtils {
                 null
             }
         }
+    }
+
+    private fun extractPinnedMessageId(container: JsonElement?, messageObject: JsonObject?): String? {
+        if (messageObject != null) {
+            stringValue(messageObject, PINNED_MESSAGE_ID_KEYS)?.let { return it }
+        }
+        val containerObj = container as? JsonObject ?: return null
+        return stringValue(containerObj, PINNED_CONTAINER_ID_KEYS)
     }
 
     private fun isEmptyPinnedPayload(element: JsonElement?): Boolean {

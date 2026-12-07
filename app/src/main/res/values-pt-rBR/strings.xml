@@ -554,6 +554,8 @@
     <string name="has_redeemed">resgatou</string>
     <string name="close">Fechar</string>
     <string name="pinned_message_restore">Restaurar mensagem fixada</string>
+    <string name="remember_dismissed_pinned_messages">Lembrar mensagens fixadas dispensadas</string>
+    <string name="remember_dismissed_pinned_messages_summary">Manter ocultas as mensagens fixadas que você fechou ao reabrir uma transmissão. Novas mensagens fixadas continuarão aparecendo.</string>
     <string name="pinned_message_expand">Expandir mensagem fixada</string>
     <string name="pinned_message_collapse">Recolher mensagem fixada</string>
     <string name="pinned_gift_title_prefix">Enviado por </string>

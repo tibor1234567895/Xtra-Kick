@@ -3,17 +3,21 @@ package com.xtrakick.app.ui.chat
 import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
+import com.xtrakick.app.model.chat.PinnedGift
 import com.xtrakick.app.model.chat.Poll
 import com.xtrakick.app.model.chat.Prediction
+import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.prefs
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 
 /**
- * Persists user-dismissed and auto-hidden poll/prediction IDs across stream reopens,
- * minimize/resume refreshes, and app restarts.
+ * Persists user-dismissed and auto-hidden poll, prediction, and pinned message IDs
+ * across stream reopens, minimize/resume refreshes, and app restarts.
  */
 internal class ChatBannerDismissalStore(context: Context) {
+    private val appPrefs = context.prefs()
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -52,10 +56,51 @@ internal class ChatBannerDismissalStore(context: Context) {
         clearSupersededTitle(KEY_PREDICTIONS, prediction?.id, prediction?.title, channelScope)
     }
 
+    fun markPinnedGiftDismissed(pinnedGift: PinnedGift?, channelScope: String? = null) {
+        if (!appPrefs.getBoolean(AppConstants.CHAT_REMEMBER_DISMISSED_PINS, false)) return
+        val id = pinnedGiftLookupId(pinnedGift) ?: return
+        markRecord(
+            KEY_PINNED_GIFTS,
+            id,
+            null,
+            LEVEL_DISMISSED,
+            channelScope,
+            scopeIdByChannel = true,
+        )
+    }
+
+    fun isPinnedGiftDismissed(pinnedGift: PinnedGift, channelScope: String? = null): Boolean {
+        if (!appPrefs.getBoolean(AppConstants.CHAT_REMEMBER_DISMISSED_PINS, false)) return false
+        val id = pinnedGiftLookupId(pinnedGift) ?: return false
+        return lookupLevel(
+            KEY_PINNED_GIFTS,
+            id,
+            null,
+            channelScope,
+            scopeIdByChannel = true,
+        ) != null
+    }
+
+    fun clearPinnedGiftDismissed(pinnedGift: PinnedGift?, channelScope: String? = null) {
+        val id = pinnedGiftLookupId(pinnedGift) ?: return
+        val key = idRecordKey(id, channelScope, scopeByChannel = true)
+        synchronized(lock) {
+            val entries = LinkedHashMap(readRecords(KEY_PINNED_GIFTS))
+            if (entries.remove(key) != null) {
+                writeRecords(KEY_PINNED_GIFTS, entries)
+            }
+        }
+    }
+
+    private fun pinnedGiftLookupId(pinnedGift: PinnedGift?): String? {
+        val rawId = pinnedGift?.id?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return rawId.takeUnless { it.startsWith("kick-pinned:") }
+    }
+
     fun clear() {
         synchronized(lock) {
             rawCache.clear()
-            prefs.edit(commit = true) { clear() }
+            prefs.edit { clear() }
         }
     }
 
@@ -65,10 +110,11 @@ internal class ChatBannerDismissalStore(context: Context) {
         title: String?,
         level: Int,
         channelScope: String?,
+        scopeIdByChannel: Boolean = false,
     ) {
         val normalizedId = id?.trim()?.takeIf { it.isNotBlank() }
         val titleKey = scopedTitleKey(title, channelScope)
-        val idKey = normalizedId?.let { "id:$it" }
+        val idKey = normalizedId?.let { idRecordKey(it, channelScope, scopeIdByChannel) }
         if (idKey == null && titleKey == null) return
         val originId = normalizedId.orEmpty()
         synchronized(lock) {
@@ -98,6 +144,7 @@ internal class ChatBannerDismissalStore(context: Context) {
         id: String?,
         title: String?,
         channelScope: String?,
+        scopeIdByChannel: Boolean = false,
     ): Int? {
         val normalizedId = id?.trim()?.takeIf { it.isNotBlank() }
         val titleKey = scopedTitleKey(title, channelScope)
@@ -105,7 +152,7 @@ internal class ChatBannerDismissalStore(context: Context) {
         synchronized(lock) {
             val entries = readRecords(prefsKey)
             if (normalizedId != null) {
-                entries["id:$normalizedId"]?.let { return it.level }
+                entries[idRecordKey(normalizedId, channelScope, scopeIdByChannel)]?.let { return it.level }
                 // Only honor a title match for an ID-carrying entity if that title was dismissed without an ID.
                 return titleKey?.let { entries[it] }?.takeIf { it.originId.isEmpty() }?.level
             }
@@ -177,7 +224,16 @@ internal class ChatBannerDismissalStore(context: Context) {
         }
         val encoded = array.toString()
         rawCache[prefsKey] = encoded to entries
-        prefs.edit(commit = true) { putString(prefsKey, encoded) }
+        prefs.edit { putString(prefsKey, encoded) }
+    }
+
+    private fun idRecordKey(normalizedId: String, channelScope: String?, scopeByChannel: Boolean): String {
+        val scope = channelScope?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
+        return if (scopeByChannel && scope != null) {
+            "ch:$scope:id:$normalizedId"
+        } else {
+            "id:$normalizedId"
+        }
     }
 
     private fun scopedTitleKey(title: String?, channelScope: String?): String? {
@@ -190,12 +246,13 @@ internal class ChatBannerDismissalStore(context: Context) {
         private const val PREFS_NAME = "chat_banner_dismissals"
         private const val KEY_POLLS = "dismissed_polls"
         private const val KEY_PREDICTIONS = "hidden_predictions"
+        private const val KEY_PINNED_GIFTS = "dismissed_pinned_gifts"
         private const val FIELD_KEY = "k"
         private const val FIELD_LEVEL = "l"
         private const val FIELD_ORIGIN_ID = "oid"
         private const val MAX_ENTRIES = 100
         private val lock = Any()
-        private val rawCache = HashMap<String, Pair<String, LinkedHashMap<String, StoredRecord>>>(2)
+        private val rawCache = HashMap<String, Pair<String, LinkedHashMap<String, StoredRecord>>>(3)
 
         const val LEVEL_LOCKED = 1
         const val LEVEL_TERMINAL = 2

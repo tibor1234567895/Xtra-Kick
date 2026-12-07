@@ -468,11 +468,13 @@ class ChatViewModel @Inject constructor(
     }
 
     fun dismissPinnedGift() {
+        bannerDismissalStore.markPinnedGiftDismissed(pinnedGift.value, activeBannerChannelScope)
         pinnedGiftDismissed.value = true
     }
 
     fun restorePinnedGift() {
         pinnedGift.value?.let {
+            bannerDismissalStore.clearPinnedGiftDismissed(it, activeBannerChannelScope)
             pinnedGiftDismissed.value = false
         }
     }
@@ -494,12 +496,16 @@ class ChatViewModel @Inject constructor(
             return
         }
         val isReplacement = lastPinnedGiftId != nextPinnedGift.id
-        pinnedGift.value = nextPinnedGift
-        if (isReplacement) {
+        val persistedDismissed = bannerDismissalStore.isPinnedGiftDismissed(nextPinnedGift, activeBannerChannelScope)
+        if (persistedDismissed) {
+            pinnedGiftDismissed.value = true
+            pinnedGiftExpanded.value = false
+        } else if (isReplacement) {
             pinnedGiftDismissed.value = false
             pinnedGiftExpanded.value = false
         }
         lastPinnedGiftId = nextPinnedGift.id
+        pinnedGift.value = nextPinnedGift
     }
 
     fun dismissGiftTrain() {
@@ -4092,10 +4098,14 @@ class ChatViewModel @Inject constructor(
                 return
             }
             kickRepository.parsePinnedGiftUpdate(eventName, messageJson)?.let { update ->
-                if (update.cleared) {
-                    clearPinnedGift()
-                } else {
-                    updatePinnedGift(update.pinnedGift)
+                withContext(Dispatchers.Main.immediate) {
+                    if (sessionGeneration == chatSessionGeneration) {
+                        if (update.cleared) {
+                            clearPinnedGift()
+                        } else {
+                            updatePinnedGift(update.pinnedGift)
+                        }
+                    }
                 }
             }
             val shouldRefreshRoomState = kickRepository.shouldRefreshRoomStateFromRealtimeEvent(eventName, messageJson)

@@ -139,7 +139,10 @@ class IvsPlayerFragment : PlayerFragment() {
             val targetQuality = viewModel.previousQuality ?: viewModel.qualities.keys.firstOrNull { it != AUDIO_ONLY_QUALITY }
             changeQuality(targetQuality)
         }
-        if (player != null && viewModel.quality != null && viewModel.quality != AUTO_QUALITY && viewModel.quality != CHAT_ONLY_QUALITY && !backgroundSaverApplied) {
+        if (player != null &&
+            isVideoQuality(viewModel.quality) &&
+            !backgroundSaverApplied
+        ) {
             val lockQuality = isQualityLockEnabled()
             if (lockQuality && player?.isAutoQualityMode == true) {
                 changeQuality(viewModel.quality)
@@ -363,12 +366,7 @@ class IvsPlayerFragment : PlayerFragment() {
                         val nudgeTarget = pendingQualityNudge
                         if (nudgeTarget != null && (quality == nudgeTarget || quality.name == nudgeTarget.name)) {
                             cancelQualityNudge()
-                            playerDebugLog("IVS quality transition fulfilled: reached ${quality.name}, re-arming auto ceiling")
-                            runIvsOp("quality-nudge-rearm") {
-                                it.setAutoQualityMode(true)
-                                val autoMax = if (viewModel.quality == AUTO_QUALITY) null else nudgeTarget
-                                it.setAutoMaxQuality(autoMax)
-                            }
+                            finishQualityNudge("quality-nudge", nudgeTarget)
                         }
                         if (automaticQualityChangeInProgress) {
                             val key = qualitiesByKey.entries.find { it.value == quality }?.key
@@ -399,7 +397,9 @@ class IvsPlayerFragment : PlayerFragment() {
                 if (!recoveryInProgress) {
                     recoverEmptyIvsServiceIfNeeded()
                 }
-                if (player?.state == Player.State.READY || player?.state == Player.State.PLAYING || player?.state == Player.State.BUFFERING) {
+                val hasPlaybackState = player?.state == Player.State.READY ||
+                    player?.state == Player.State.PLAYING || player?.state == Player.State.BUFFERING
+                if (viewModel.started && hasPlaybackState) {
                     if (!viewModel.loaded.value) {
                         viewModel.loaded.value = true
                     }
@@ -494,6 +494,7 @@ class IvsPlayerFragment : PlayerFragment() {
         val ivsPlayer = player ?: return
         val availableQualities = ivsPlayer.qualities
             .sortedWith(compareByDescending<Quality> { it.height }.thenByDescending { it.framerate }.thenByDescending { it.bitrate })
+        if (availableQualities.isEmpty()) return
         qualitiesByKey.clear()
         maxLadderQuality = availableQualities.firstOrNull()
         val map = linkedMapOf<String, Pair<String, String?>>()
@@ -512,7 +513,6 @@ class IvsPlayerFragment : PlayerFragment() {
             map[key] = KickLivePlayback.qualityLabel(quality) to null
             if (quality.bitrate > 0) {
                 KickLivePlayback.recordBitrate(key, quality.bitrate)
-                if (key != baseKey) KickLivePlayback.recordBitrate(baseKey, quality.bitrate)
             }
         }
         map[AUDIO_ONLY_QUALITY] = getString(R.string.audio_only) to null
@@ -537,13 +537,17 @@ class IvsPlayerFragment : PlayerFragment() {
                 (isQualityLockEnabled() && viewModel.quality != AUTO_QUALITY)
             if (shouldApply) {
                 qualityAppliedForCurrentStream = true
-                changeQuality(viewModel.quality)
+                runAutomaticQualityChange {
+                    changeQuality(viewModel.quality)
+                }
             } else {
                 setQualityText()
             }
         } else if (!qualityAppliedForCurrentStream && viewModel.quality != null) {
             qualityAppliedForCurrentStream = true
-            changeQuality(viewModel.quality)
+            runAutomaticQualityChange {
+                changeQuality(viewModel.quality)
+            }
         }
     }
 
@@ -583,6 +587,7 @@ class IvsPlayerFragment : PlayerFragment() {
         binding.playerControls.position.text = null
         attachSurfaceIfAvailable()
         val preferredQuality = resolvePreferredQualityForCurrentNetwork()
+            ?: resolveConfiguredQualityPreference(networkMonitor.isCellular)
         val initialBitrate = KickLivePlayback.resolveInitialBitrate(preferredQuality)
         val isKickSource = requireArguments().getString(KEY_STREAM_SOURCE).let {
             it == null || it.equals(AppConstants.KICK, true)
@@ -1100,8 +1105,9 @@ class IvsPlayerFragment : PlayerFragment() {
                 } else {
                     val activeQuality = player?.quality
                     val isDifferent = activeQuality == null || activeQuality.name != targetQuality.name
+                    val canNudgeQuality = player?.state == Player.State.READY || player?.state == Player.State.PLAYING
 
-                    if (isDifferent && !wasAudioOnly && player?.state == Player.State.PLAYING) {
+                    if (isDifferent && !wasAudioOnly && canNudgeQuality) {
                         // Smooth adaptive transition: switches at buffer boundary without flushing,
                         // immediately sets ceiling, and re-arms ABR when target is reached.
                         nudgeQualityToTarget(targetQuality)
@@ -1201,6 +1207,7 @@ class IvsPlayerFragment : PlayerFragment() {
             return
         }
         super.startAudioOnly()
+        cancelQualityNudge()
         if (viewModel.quality != AUDIO_ONLY_QUALITY) {
             backgroundAudioTransitionRequested = true
             viewModel.restoreQuality = true
@@ -1230,6 +1237,7 @@ class IvsPlayerFragment : PlayerFragment() {
         if (shouldLock) {
             playerDebugLog("IVS quality hard-lock ($opName): setting ${target.name} (${target.bitrate} bps)")
             runIvsOp(opName) {
+                if (!it.isAutoQualityMode && it.quality == target) return@runIvsOp
                 it.setAutoQualityMode(false)
                 it.setQuality(target)
             }
@@ -1767,17 +1775,29 @@ class IvsPlayerFragment : PlayerFragment() {
         val runnable = Runnable {
             qualityNudgeSafetyRunnable = null
             if (pendingQualityNudge == targetQuality) {
-                playerDebugLog("IVS quality nudge safety timeout: re-arming auto ceiling for ${targetQuality.name}")
                 pendingQualityNudge = null
-                runIvsOp("quality-nudge-safety-timeout") {
-                    it.setAutoQualityMode(true)
-                    val autoMax = if (viewModel.quality == AUTO_QUALITY) null else targetQuality
-                    it.setAutoMaxQuality(autoMax)
-                }
+                finishQualityNudge("quality-nudge-safety", targetQuality)
             }
         }
         qualityNudgeSafetyRunnable = runnable
         view?.postDelayed(runnable, QUALITY_NUDGE_SAFETY_TIMEOUT_MS)
+    }
+
+    private fun finishQualityNudge(opPrefix: String, targetQuality: Quality) {
+        if (isQualityLockEnabled() && viewModel.quality != AUTO_QUALITY) {
+            playerDebugLog("IVS quality nudge finished ($opPrefix): locking quality to ${targetQuality.name}")
+            runIvsOp("$opPrefix-lock") {
+                it.setAutoQualityMode(false)
+                it.setQuality(targetQuality)
+            }
+        } else {
+            playerDebugLog("IVS quality nudge finished ($opPrefix): re-arming auto ceiling for ${targetQuality.name}")
+            runIvsOp("$opPrefix-rearm") {
+                it.setAutoQualityMode(true)
+                val autoMax = if (viewModel.quality == AUTO_QUALITY) null else targetQuality
+                it.setAutoMaxQuality(autoMax)
+            }
+        }
     }
 
     private fun cancelQualityNudge() {
