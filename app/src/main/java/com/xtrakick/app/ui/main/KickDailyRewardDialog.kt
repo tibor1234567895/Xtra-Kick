@@ -1457,7 +1457,7 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
             .appendQueryParameter("u", username)
             .build()
             .toString()
-        runCatching {
+        val _ = runCatching {
             startActivity(
                 Intent.createChooser(
                     Intent(Intent.ACTION_SEND).apply {

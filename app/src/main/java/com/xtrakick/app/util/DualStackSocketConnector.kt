@@ -77,7 +77,7 @@ object DualStackSocketConnector {
                 singleSocket.connect(InetSocketAddress(orderedCandidates[0], port), totalTimeoutMs)
                 return@withContext singleSocket
             } catch (e: Exception) {
-                runCatching { singleSocket.close() }
+                val _ = runCatching { singleSocket.close() }
                 throw e
             }
         }
@@ -154,11 +154,11 @@ object DualStackSocketConnector {
                             handleConnectionSuccess(host, addr)
                         } else {
                             activeSockets.remove(s)
-                            runCatching { s.close() }
+                            val _ = runCatching { s.close() }
                         }
                     } catch (e: Throwable) {
                         activeSockets.remove(s)
-                        runCatching { s.close() }
+                        val _ = runCatching { s.close() }
                         exceptions.add(e)
                         if (addr is Inet6Address) {
                             markIpv6Failure(host)
@@ -194,7 +194,7 @@ object DualStackSocketConnector {
             watcherJob.cancel()
             jobs.forEach { it.cancel() }
             for (s in activeSockets) {
-                runCatching { s.close() }
+                val _ = runCatching { s.close() }
             }
             resultSocket
         } catch (e: Throwable) {
@@ -202,7 +202,7 @@ object DualStackSocketConnector {
             watcherJob.cancel()
             jobs.forEach { it.cancel() }
             for (s in activeSockets) {
-                runCatching { s.close() }
+                val _ = runCatching { s.close() }
             }
             val lastEx = exceptions.lastOrNull()
             if (e is TimeoutCancellationException) {

@@ -188,7 +188,7 @@ class ChannelPagerViewModel @Inject constructor(
                         loadedStream.user?.channelId,
                         loadedStream.user?.channelLogin
                     )
-                    runCatching {
+                    val _ = runCatching {
                         _notificationsEnabled.value = notificationUsersRepository.isNotificationEnabled(candidateKeys)
                     }
                 }
@@ -252,7 +252,7 @@ class ChannelPagerViewModel @Inject constructor(
                 if (loadedUser != null) {
                     loadFallbackCreationDate(loadedUser.createdAt)
                     val candidateKeys = allCandidateKeys(loadedUser.channelId, loadedUser.channelLogin)
-                    runCatching {
+                    val _ = runCatching {
                         _notificationsEnabled.value = notificationUsersRepository.isNotificationEnabled(candidateKeys)
                     }
                 }

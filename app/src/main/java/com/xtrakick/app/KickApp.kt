@@ -182,18 +182,18 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         val previousUncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
-                runCatching { CrashReports.capture(this, throwable) }
-                runCatching {
+                val _ = runCatching { CrashReports.capture(this, throwable) }
+                val _ = runCatching {
                     DiagnosticLogger.updateAppState(WebSocketRuntime.isAppInForeground)
                     DiagnosticLogger.logCrash(throwable)
                 }
-                runCatching { UsagePing.noteCrash(this) }
+                val _ = runCatching { UsagePing.noteCrash(this) }
             } finally {
                 previousUncaughtExceptionHandler?.uncaughtException(thread, throwable)
                     ?: kotlin.system.exitProcess(10)
             }
         }
-        runCatching {
+        val _ = runCatching {
             val media3LogLevel = if (BuildConfig.DEBUG && prefs().getBoolean(AppConstants.DEBUG_PLAYER_BUFFER_LOGS, false)) {
                 androidx.media3.common.util.Log.LOG_LEVEL_INFO
             } else {
@@ -220,7 +220,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                     if (!userAgentWarmedUp) {
                         userAgentWarmedUp = true
                         android.os.Looper.myQueue().addIdleHandler {
-                            runCatching { WebSettings.getDefaultUserAgent(this@KickApp) }
+                            val _ = runCatching { WebSettings.getDefaultUserAgent(this@KickApp) }
                             false
                         }
                     }

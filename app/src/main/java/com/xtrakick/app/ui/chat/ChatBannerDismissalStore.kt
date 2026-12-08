@@ -189,7 +189,7 @@ internal class ChatBannerDismissalStore(context: Context) {
         val raw = prefs.getString(prefsKey, null) ?: return LinkedHashMap()
         rawCache[prefsKey]?.takeIf { it.first == raw }?.let { return it.second }
         val result = LinkedHashMap<String, StoredRecord>()
-        runCatching {
+        val _ = runCatching {
             val array = JSONArray(raw)
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i)

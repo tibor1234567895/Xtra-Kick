@@ -369,4 +369,17 @@ class KickLivePlaybackTest {
         assertTrue(KickLivePlayback.shouldApplyVideoTrackOverride(false, null, 2))
         assertTrue(KickLivePlayback.shouldApplyVideoTrackOverride(false, listOf(1), 2))
     }
+
+    @Test
+    fun isIvsStreamOfflineErrorRecognizesStreamEndMarkersAndExcludesGenericErrors() {
+        assertTrue(KickLivePlayback.isIvsStreamOfflineError(404, "ERROR", "Not found"))
+        assertTrue(KickLivePlayback.isIvsStreamOfflineError(0, "ERROR", "Failed to load playlist: HTTP 404"))
+        assertTrue(KickLivePlayback.isIvsStreamOfflineError(0, "ERROR", "ErrorNotAvailable"))
+        assertTrue(KickLivePlayback.isIvsStreamOfflineError(0, "ERROR_NOT_AVAILABLE", "Other"))
+        assertFalse(KickLivePlayback.isIvsStreamOfflineError(0, "ERROR", "Failed to load playlist"))
+        assertFalse(KickLivePlayback.isIvsStreamOfflineError(0, "ERROR", "Failed to load playlist: HTTP 503"))
+        assertFalse(KickLivePlayback.isIvsStreamOfflineError(0, "ERROR", "Error 404000 segment 14042"))
+        assertFalse(KickLivePlayback.isIvsStreamOfflineError(500, "NETWORK", "Connection reset"))
+        assertFalse(KickLivePlayback.isIvsStreamOfflineError(0, "DECODER", "Codec failure"))
+    }
 }

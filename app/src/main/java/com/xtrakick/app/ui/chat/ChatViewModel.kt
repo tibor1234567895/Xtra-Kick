@@ -259,7 +259,7 @@ class ChatViewModel @Inject constructor(
             while (recentDeletedMessageIds.size > 500) {
                 val it = recentDeletedMessageIds.iterator()
                 if (it.hasNext()) {
-                    it.next()
+                    val _ = it.next()
                     it.remove()
                 } else break
             }
@@ -750,7 +750,7 @@ class ChatViewModel @Inject constructor(
             // devices also filter this chat, like the official app. Failures
             // (logged out, offline) leave the local mutes in charge.
             if (kickRepository.hasKickAccountFollowCapability()) {
-                runCatching { kickAccountMutedUsersStore.refreshIfStale() }
+                val _ = runCatching { kickAccountMutedUsersStore.refreshIfStale() }
             }
         }
         viewModelScope.launch {
@@ -2861,7 +2861,7 @@ class ChatViewModel @Inject constructor(
                 if (kickMessageIds.size > 5000) {
                     kickMessageIds.iterator().apply {
                         if (hasNext()) {
-                            next()
+                            val _ = next()
                             remove()
                         }
                     }
@@ -2981,7 +2981,7 @@ class ChatViewModel @Inject constructor(
             while (kickMessageIds.size > 5000) {
                 kickMessageIds.iterator().apply {
                     if (hasNext()) {
-                        next()
+                        val _ = next()
                         remove()
                     }
                 }

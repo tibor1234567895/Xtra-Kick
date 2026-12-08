@@ -214,7 +214,7 @@ class MutedUsersDialog : BottomSheetDialogFragment() {
         }
 
         override fun getItemViewType(position: Int): Int {
-            return when (getItem(position)) {
+            return when (checkNotNull(getItem(position))) {
                 is MutedUserRow.Header -> TYPE_HEADER
                 is MutedUserRow.User -> TYPE_USER
             }
@@ -230,7 +230,7 @@ class MutedUsersDialog : BottomSheetDialogFragment() {
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            when (val item = getItem(position)) {
+            when (val item = getItem(position) ?: return) {
                 is MutedUserRow.Header -> (holder as HeaderViewHolder).bind(item)
                 is MutedUserRow.User -> (holder as UserViewHolder).bind(item)
             }

@@ -118,7 +118,7 @@ internal object OfflineChatFileReader {
                                                     while (reader.hasNext()) {
                                                         val message = readStringOrSkip(reader) { position += it }
                                                         if (message != null) {
-                                                            runCatching {
+                                                            val _ = runCatching {
                                                                 when {
                                                                     message.startsWith("{") -> {
                                                                         val root = JSONObject(message)

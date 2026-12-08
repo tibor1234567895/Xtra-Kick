@@ -50,7 +50,7 @@ object RouletteAnimationAssets {
                 if (file.isFile && file.length() > 0 && System.currentTimeMillis() - file.lastModified() < CACHE_TTL_MS) {
                     continue
                 }
-                runCatching { download(okHttpClient, url, file) }
+                val _ = runCatching { download(okHttpClient, url, file) }
             }
         }
     }

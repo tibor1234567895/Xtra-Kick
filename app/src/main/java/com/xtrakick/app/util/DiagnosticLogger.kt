@@ -286,7 +286,7 @@ object DiagnosticLogger {
     }
 
     private fun flushPendingWrites() {
-        runCatching { writeExecutor.submit {}.get() }
+        val _ = runCatching { writeExecutor.submit {}.get() }
     }
 
     fun clear(context: Context) {
@@ -408,7 +408,7 @@ object DiagnosticLogger {
         val callerThreadName = Thread.currentThread().name
         val task = Runnable {
             synchronized(this) {
-                runCatching {
+                val _ = runCatching {
                     val file = currentFile(context)
                     file.parentFile?.mkdirs()
                     rotateIfNeeded(context, file)

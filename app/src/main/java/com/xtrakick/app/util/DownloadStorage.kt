@@ -74,11 +74,11 @@ object DownloadStorage {
                 if (file.isFile) {
                     val target = File(canonical, file.name)
                     if (!target.exists()) {
-                        runCatching { file.renameTo(target) }
+                        val _ = runCatching { file.renameTo(target) }
                     }
                 }
             }
-            runCatching {
+            val _ = runCatching {
                 if (dupe.listFiles()?.isEmpty() == true) dupe.delete()
             }
         }
@@ -94,7 +94,7 @@ object DownloadStorage {
             ?: throw java.io.IOException("Cannot access shared storage root: $treeUri")
         val canonical = SafStorageUtils.getOrCreateDirectory(context, treeUri, canonicalName)
         val resolver = context.contentResolver
-        runCatching {
+        val _ = runCatching {
             rootDoc.listFiles()
                 .filter { it.isDirectory && it.name != canonicalName && it.name?.let { n -> isSameContainer(n, canonicalName) } == true }
                 .forEach { dupe ->
@@ -117,12 +117,12 @@ object DownloadStorage {
                                     file.delete()
                                 }.onFailure {
                                     // Only this attempt's new target is disposable; retain the source for retry.
-                                    destination?.let { runCatching { it.delete() } }
+                                    destination?.let { val _ = runCatching { it.delete() } }
                                 }
                             }
                         }
                     }
-                    runCatching {
+                    val _ = runCatching {
                         if (dupe.listFiles().isEmpty()) dupe.delete()
                     }
                 }
@@ -313,7 +313,7 @@ object DownloadStorage {
             if (root != null && self == root) return
             if (dir.name == ".downloads") return
         }
-        runCatching {
+        val _ = runCatching {
             if (dir.listFiles()?.isEmpty() == true) dir.delete()
         }
     }
@@ -414,7 +414,7 @@ object DownloadStorage {
     }
 
     fun writeInfoJsonToDir(dir: File, json: String) {
-        runCatching {
+        val _ = runCatching {
             if (!dir.exists()) dir.mkdirs()
             File(dir, INFO_FILE_NAME).writeText(json)
         }
@@ -458,7 +458,7 @@ object DownloadStorage {
         val publicRoot = runCatching { Environment.getExternalStorageDirectory().absolutePath }.getOrNull() ?: return
         if (!absolutePath.startsWith(publicRoot)) return
         if (absolutePath.contains("/Android/data/") || absolutePath.contains("/.downloads/")) return
-        runCatching {
+        val _ = runCatching {
             MediaScannerConnection.scanFile(context, arrayOf(absolutePath), arrayOf("video/mp4"), null)
         }
     }

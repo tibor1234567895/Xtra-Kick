@@ -66,21 +66,21 @@ class EmoteSectionAdapter(
     }
 
     fun getSpanSize(position: Int, spanCount: Int): Int {
-        return when (getItem(position)) {
+        return when (checkNotNull(getItem(position))) {
             is EmotePickerListItem.SectionHeader -> spanCount
             is EmotePickerListItem.EmoteEntry -> 1
         }
     }
 
     override fun getItemId(position: Int): Long {
-        return when (val item = getItem(position)) {
+        return when (val item = checkNotNull(getItem(position))) {
             is EmotePickerListItem.SectionHeader -> item.section.key.hashCode().toLong()
             is EmotePickerListItem.EmoteEntry -> (31L * item.sectionKey.hashCode()) + (item.emote.name?.hashCode()?.toLong() ?: item.indexInSection.toLong())
         }
     }
 
     override fun getItemViewType(position: Int): Int {
-        return when (getItem(position)) {
+        return when (checkNotNull(getItem(position))) {
             is EmotePickerListItem.SectionHeader -> VIEW_TYPE_HEADER
             is EmotePickerListItem.EmoteEntry -> VIEW_TYPE_EMOTE
         }
@@ -110,7 +110,7 @@ class EmoteSectionAdapter(
     }
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-        when (val item = getItem(position)) {
+        when (val item = getItem(position) ?: return) {
             is EmotePickerListItem.SectionHeader -> (holder as SectionHeaderViewHolder).bind(item.section)
             is EmotePickerListItem.EmoteEntry -> (holder as EmoteViewHolder).bind(item)
         }

@@ -261,7 +261,7 @@ class PlayerViewerListDialog : BottomSheetDialogFragment() {
         }
 
         override fun getItemViewType(position: Int): Int {
-            return when (getItem(position)) {
+            return when (checkNotNull(getItem(position))) {
                 is ViewerListItem.Header -> TYPE_HEADER
                 is ViewerListItem.UserItem -> TYPE_USER
             }
@@ -280,7 +280,7 @@ class PlayerViewerListDialog : BottomSheetDialogFragment() {
         }
 
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-            when (val item = getItem(position)) {
+            when (val item = getItem(position) ?: return) {
                 is ViewerListItem.Header -> (holder as HeaderViewHolder).bind(item)
                 is ViewerListItem.UserItem -> (holder as UserViewHolder).bind(item)
             }

@@ -85,7 +85,9 @@ class InstrumentationResultTest(unittest.TestCase):
             raise AssertionError(f"Unexpected read: {args}")
 
         with patch.object(emulator, "read", side_effect=fake_read), \
-                patch.object(emulator, "shell", return_value=result("16384\n")):
+                patch("emulator_test.time.sleep"), \
+                patch.object(emulator, "adb", return_value=result("")), \
+                patch.object(emulator, "shell", side_effect=[result("error: closed", return_code=1), result("16384\n")]):
             emulator.verify(37, 16384)
             self.assertEqual(emulator.configuration["device_page_size"], "16384")
 
@@ -123,6 +125,110 @@ class InstrumentationResultTest(unittest.TestCase):
             emulator.go_offline(cleanup)
         self.assertEqual(adb_calls.count(("root",)), 2)
         shell.assert_any_call("settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
+
+    def test_read_retries_transient_adb_disconnects_and_fails_fast_on_shell_errors(self):
+        emulator = Emulator("adb", "emulator-5554")
+        shell_responses = [
+            result("", return_code=255),
+            result("adb: device 'emulator-5554' not found", return_code=1),
+            result("0\n"),
+        ]
+        with patch("emulator_test.time.sleep"), \
+                patch.object(emulator, "shell", side_effect=shell_responses) as shell_mock, \
+                patch.object(emulator, "adb", side_effect=[subprocess.TimeoutExpired(["adb"], 30), result("")]) as adb_mock:
+            self.assertEqual(emulator.read("id", "-u"), "0")
+        self.assertEqual(shell_mock.call_count, 3)
+        self.assertEqual(adb_mock.call_args_list, [
+            (("wait-for-device",), {"timeout": 30}),
+            (("wait-for-device",), {"timeout": 30}),
+        ])
+
+        for failure in (result("Permission denied", return_code=1), result("", return_code=1)):
+            with patch("emulator_test.time.sleep"), \
+                    patch.object(emulator, "shell", return_value=failure) as shell_mock, \
+                    patch.object(emulator, "adb") as adb_mock:
+                with self.assertRaises(InfrastructureFailure):
+                    emulator.read("id", "-u")
+            self.assertEqual(shell_mock.call_count, 1)
+            adb_mock.assert_not_called()
+
+    def test_ensure_clean_rejects_persistent_adb_errors_and_allows_uninstalled_empty_output(self):
+        emulator = Emulator("adb", "emulator-5554")
+        with patch.object(emulator, "shell", return_value=result("", return_code=1)):
+            emulator.ensure_clean(APP_PACKAGE)
+
+        with patch("emulator_test.time.sleep"), \
+                patch.object(emulator, "adb", return_value=result("")), \
+                patch.object(emulator, "shell", return_value=result("error: closed", return_code=1)):
+            with self.assertRaisesRegex(InfrastructureFailure, "error: closed"):
+                emulator.ensure_clean(APP_PACKAGE)
+
+    def test_read_does_not_repeat_firewall_mutations_after_transport_failure_or_timeout(self):
+        emulator = Emulator("adb", "emulator-5554")
+        for failure in (result("error: closed", return_code=1), subprocess.TimeoutExpired(["adb"], 30)):
+            with patch.object(emulator, "shell", side_effect=[failure]) as shell_mock, \
+                    patch.object(emulator, "wait_for_device") as wait_mock:
+                with self.assertRaises((InfrastructureFailure, subprocess.TimeoutExpired)):
+                    emulator.read("iptables", "-w", "10", "-A", "XTRAKICK_QA", "-j", "REJECT")
+            self.assertEqual(shell_mock.call_count, 1)
+            wait_mock.assert_not_called()
+
+    def test_go_offline_retries_when_wait_for_device_or_uid_check_fails_on_first_attempt(self):
+        from contextlib import ExitStack
+        emulator = Emulator("adb", "emulator-5554")
+        uids = iter(["2000", InfrastructureFailure("closed"), "0"])
+
+        def fake_read(*args):
+            if args == ("id", "-u"):
+                value = next(uids)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            return "1"
+
+        adb_calls = []
+
+        def fake_adb(*args, timeout=30):
+            adb_calls.append(args)
+            if args == ("wait-for-device",) and timeout == 45 and adb_calls.count(("wait-for-device",)) == 1:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return result("restarting adbd as root")
+
+        with ExitStack() as cleanup, \
+                patch("emulator_test.time.sleep"), \
+                patch.object(emulator, "read", side_effect=fake_read), \
+                patch.object(emulator, "adb", side_effect=fake_adb), \
+                patch.object(emulator, "shell", return_value=result("")):
+            emulator.go_offline(cleanup)
+        self.assertEqual(adb_calls.count(("root",)), 3)
+
+    def test_go_offline_retries_until_adbd_restarts_as_root_and_rejects_unrootable_image(self):
+        from contextlib import ExitStack
+        emulator = Emulator("adb", "emulator-5554")
+        uids = iter(["2000", "2000", "0"])
+
+        def fake_read(*args):
+            if args == ("id", "-u"):
+                return next(uids)
+            if args[:2] == ("settings", "get"):
+                return "1"
+            return ""
+
+        with ExitStack() as cleanup, \
+                patch("emulator_test.time.sleep"), \
+                patch.object(emulator, "read", side_effect=fake_read), \
+                patch.object(emulator, "adb", return_value=result("restarting adbd as root")) as adb_mock, \
+                patch.object(emulator, "shell", return_value=result("")):
+            emulator.go_offline(cleanup)
+        self.assertEqual([call.args for call in adb_mock.call_args_list].count(("root",)), 2)
+
+        with ExitStack() as cleanup, \
+                patch("emulator_test.time.sleep"), \
+                patch.object(emulator, "read", return_value="2000"), \
+                patch.object(emulator, "adb", return_value=result("adbd cannot run as root in production builds")) as adb_mock:
+            with self.assertRaisesRegex(InfrastructureFailure, "rootable AOSP or Google APIs image"):
+                emulator.go_offline(cleanup)
+        self.assertEqual([call.args for call in adb_mock.call_args_list].count(("root",)), 3)
 
     def test_network_isolation_waits_for_firewall_lock_during_setup_and_cleanup(self):
         from contextlib import ExitStack
@@ -250,12 +356,38 @@ class InstrumentationResultTest(unittest.TestCase):
             emulator.install(Path("app.apk"), APP_PACKAGE, 123, cleanup)
         self.assertEqual(len([c for c in adb_calls if c[0] == "install"]), 3)
 
+        # Timeout after commit on attempt 0 + wait-for-device timeout -> attempt 1 gets ALREADY_EXISTS
+        # and accepts the already-installed matching versionCode.
+        adb_calls.clear()
+
+        def fake_timeout_then_exists(*args, timeout=30):
+            adb_calls.append(args)
+            if args[0] == "install":
+                if len([c for c in adb_calls if c[0] == "install"]) == 1:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                return result("Failure [INSTALL_FAILED_ALREADY_EXISTS]", return_code=1)
+            if args == ("wait-for-device",):
+                raise subprocess.TimeoutExpired(args, timeout)
+            return result("")
+
+        with ExitStack() as cleanup, \
+                patch("emulator_test.time.sleep"), \
+                patch.object(emulator, "adb", side_effect=fake_timeout_then_exists), \
+                patch.object(emulator, "read", return_value="versionCode=123"):
+            emulator.install(Path("app.apk"), APP_PACKAGE, 123, cleanup)
+        self.assertEqual(len([c for c in adb_calls if c[0] == "install"]), 2)
+
         adb_calls.clear()
         with ExitStack() as cleanup, \
                 patch.object(emulator, "adb", return_value=result("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]", return_code=1)) as adb_mock:
             with self.assertRaises(TestFailure):
                 emulator.install(Path("app.apk"), APP_PACKAGE, 123, cleanup)
         self.assertEqual(len([c for c in adb_mock.call_args_list if c.args[0] == "install"]), 1)
+
+        with ExitStack() as cleanup, \
+                patch.object(emulator, "adb", return_value=result("Failure [INSTALL_FAILED_ALREADY_EXISTS]", return_code=1)):
+            with self.assertRaises(TestFailure):
+                emulator.install(Path("app.apk"), APP_PACKAGE, 123, cleanup)
 
     def test_process_crash_and_missing_runner_have_distinct_outcomes(self):
         with self.assertRaises(TestFailure):

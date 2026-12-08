@@ -1,6 +1,7 @@
 package com.xtrakick.app.util
 
 import android.app.Application
+import android.os.Looper
 import com.xtrakick.app.BuildConfig
 import com.xtrakick.app.ui.player.KickLivePlayback
 import kotlinx.serialization.json.Json
@@ -16,6 +17,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowSystemClock
 import java.io.ByteArrayOutputStream
@@ -262,6 +264,137 @@ class UsagePingTest {
         val remaining = next.payload().getValue("pb").jsonObject
         assertFalse(original.getValue("id") == remaining.getValue("id"))
         assertEquals("1", remaining.getValue("count").jsonPrimitive.content)
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+    }
+
+    @Test
+    fun pendingPlaybackErrorCancelsWhenPlaybackRecoversWithinGraceWindow() {
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-a")
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
+        UsagePing.notePlaybackStarted(context, ivs, "stream-a")
+        assertTrue(Shadows.shadowOf(Looper.getMainLooper()).isIdle)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0))
+
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-b")
+        UsagePing.clearPendingPlaybackError(ivs)
+        assertTrue(Shadows.shadowOf(Looper.getMainLooper()).isIdle)
+
+        UsagePing.notePendingPlaybackError(context, exo, "vod-1")
+        UsagePing.resetInteractionForTests()
+        assertTrue(Shadows.shadowOf(Looper.getMainLooper()).isIdle)
+    }
+
+    @Test
+    fun switchingToDifferentStreamCommitsPreviousPendingErrorImmediatelyInsteadOfCancellingIt() {
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-a")
+        UsagePing.notePlaybackStarted(context, ivs, "stream-b")
+
+        assertTrue(Shadows.shadowOf(Looper.getMainLooper()).isIdle)
+        assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+        assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0))
+
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(6))
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-b")
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-c")
+        assertEquals(2, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        assertEquals(3, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+    }
+
+    @Test
+    fun terminalPlaybackErrorCancelsPendingCallbackAndRespectsPerEngineCooldownAndOptOut() {
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-a")
+        UsagePing.notePlaybackError(context, ivs)
+        assertTrue(Shadows.shadowOf(Looper.getMainLooper()).isIdle)
+        assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+
+        // Different engine within 5s cooldown is independent; second IVS within 5s is deduplicated.
+        UsagePing.notePlaybackError(context, ivs)
+        UsagePing.notePlaybackError(context, exo)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        assertEquals(2, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+        assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0))
+        assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0))
+
+        // Double pending burst keeps single delayed callback; opt-out during grace prevents recording.
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(6))
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-b")
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-b")
+        prefs.edit().putBoolean(AppConstants.USAGE_STATS_ENABLED, false).commit()
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        assertEquals(2, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+
+        prefs.edit().putBoolean(AppConstants.USAGE_STATS_ENABLED, true).commit()
+        ShadowSystemClock.advanceBy(Duration.ofSeconds(6))
+        UsagePing.notePendingPlaybackError(context, ivs, "stream-c")
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+        assertEquals(3, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+    }
+
+    @Test
+    fun playbackErrorCapAndAckZeroOutResidualEngineCounters() {
+        prefs.edit()
+            .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 100_000)
+            .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 99_999)
+            .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 1)
+            .commit()
+        UsagePing.notePlaybackError(context, exo)
+        assertEquals(100_000, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+        assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0))
+
+        // Simulate drifted residual engine count with remaining == 0 after ack.
+        prefs.edit()
+            .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 2)
+            .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 1)
+            .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 2)
+            .commit()
+        val conn = Connection(errorsAcknowledged = true)
+        UsagePing.sendOnce(context, "2026-12-08") { conn }
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0))
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0))
+    }
+
+    @Test
+    fun pendingPlaybackErrorCommitsWithEngineSplitAfterGraceWindow() {
+        UsagePing.notePendingPlaybackError(context, ivs)
+        UsagePing.notePendingPlaybackError(context, exo)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11))
+
+        assertEquals(2, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+        assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0))
+        assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0))
+
+        val conn = Connection(errorsAcknowledged = true)
+        UsagePing.sendOnce(context, "2026-12-08") { conn }
+        val pb = conn.payload().getValue("pb").jsonObject
+        assertEquals("2", pb.getValue("count").jsonPrimitive.content)
+        assertEquals("1", pb.getValue("ivs").jsonPrimitive.content)
+        assertEquals("1", pb.getValue("exo").jsonPrimitive.content)
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0))
+        assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0))
+    }
+
+    @Test
+    fun legacyThreePartPlaybackErrorBatchStillRestoresAndSends() {
+        val legacyId = "a".repeat(32)
+        prefs.edit()
+            .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 2)
+            .putString(AppConstants.USAGE_PLAYBACK_ERROR_BATCH, "2026-11-30|$legacyId|2")
+            .commit()
+
+        val conn = Connection(errorsAcknowledged = true)
+        UsagePing.sendOnce(context, "2026-12-08") { conn }
+        val pb = conn.payload().getValue("pb").jsonObject
+        assertEquals(legacyId, pb.getValue("id").jsonPrimitive.content)
+        assertEquals("2026-11-30", pb.getValue("date").jsonPrimitive.content)
+        assertEquals("2", pb.getValue("count").jsonPrimitive.content)
+        assertFalse(pb.containsKey("ivs"))
+        assertFalse(pb.containsKey("exo"))
         assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
     }
 

@@ -301,7 +301,7 @@ class SettingsActivity : BaseStateActivity() {
                         try {
                             startActivity(openByDefault)
                         } catch (_: ActivityNotFoundException) {
-                            runCatching {
+                            val _ = runCatching {
                                 startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri))
                             }
                         }
@@ -811,7 +811,7 @@ class SettingsActivity : BaseStateActivity() {
                     result.data?.clipData?.let { clipData ->
                         for (i in 0 until clipData.itemCount) {
                             clipData.getItemAt(i).uri?.let { uri ->
-                                runCatching {
+                                val _ = runCatching {
                                     requireContext().contentResolver.takePersistableUriPermission(
                                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                                     )
@@ -820,7 +820,7 @@ class SettingsActivity : BaseStateActivity() {
                             }
                         }
                     } ?: result.data?.data?.let { uri ->
-                        runCatching {
+                        val _ = runCatching {
                             requireContext().contentResolver.takePersistableUriPermission(
                                 uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                             )

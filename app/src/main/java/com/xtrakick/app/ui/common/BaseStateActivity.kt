@@ -9,7 +9,10 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.fragment.app.DialogFragment
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentManager
+import androidx.lifecycle.DEFAULT_ARGS_KEY
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.viewmodel.CreationExtras
+import androidx.lifecycle.viewmodel.MutableCreationExtras
 import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.UsagePing
 import com.xtrakick.app.util.callKeyEventGuardListener
@@ -22,6 +25,14 @@ import com.xtrakick.app.util.saveOversizedInstanceState
  * setPictureInPictureParams lifecycle crashes.
  */
 abstract class BaseStateActivity : AppCompatActivity() {
+    override val defaultViewModelCreationExtras: CreationExtras
+        get() = MutableCreationExtras(super.defaultViewModelCreationExtras).apply {
+            // Activity-scoped ViewModels do not consume Intent extras via SavedStateHandle.
+            // Replacing DEFAULT_ARGS_KEY avoids HiltViewModelFactory eagerly unparceling
+            // stale pre-update or external Parcelable extras during performLaunchActivity().
+            set(DEFAULT_ARGS_KEY, Bundle.EMPTY)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         savedInstanceState?.let { restoreOversizedInstanceState(this, it) }
         super.onCreate(savedInstanceState)

@@ -323,7 +323,7 @@ class DownloadsViewModel @Inject internal constructor(
 
                             oldPlaylist.segments.distinctBy { it.uri }.forEach { track ->
                                 if (PlaylistUtils.localAssetName(track.uri) in tracksToDelete) {
-                                    runCatching { DocumentsContract.deleteDocument(applicationContext.contentResolver, track.uri.toUri()) }
+                                    val _ = runCatching { DocumentsContract.deleteDocument(applicationContext.contentResolver, track.uri.toUri()) }
                                 }
                             }
 
@@ -338,7 +338,7 @@ class DownloadsViewModel @Inject internal constructor(
 
                             // Converted file lives inside the same container now — delete only
                             // the old playlist, keep the folder with mp4 + sidecars.
-                            runCatching {
+                            val _ = runCatching {
                                 DocumentsContract.deleteDocument(applicationContext.contentResolver, videoUrl.toUri())
                             }
                             succeeded = true
@@ -505,7 +505,7 @@ class DownloadsViewModel @Inject internal constructor(
                                     }
                                     val oldInfoFile = File(oldVideoDirectory, DownloadStorage.INFO_FILE_NAME).takeIf { it.exists() }
                                     if (oldInfoFile != null) {
-                                        runCatching {
+                                        val _ = runCatching {
                                             val infoUri = SafStorageUtils.getOrCreateFileInDir(dirDoc, DownloadStorage.INFO_FILE_NAME, "application/json")
                                             applicationContext.contentResolver.openOutputStream(infoUri, "wt")?.use { outputStream ->
                                                 oldInfoFile.inputStream().use { inputStream ->
@@ -549,7 +549,7 @@ class DownloadsViewModel @Inject internal constructor(
                                 }
                                 val oldInfoFile = oldFile.parentFile?.let { File(it, DownloadStorage.INFO_FILE_NAME) }?.takeIf { it.exists() }
                                 if (oldInfoFile != null) {
-                                    runCatching {
+                                    val _ = runCatching {
                                         val infoUri = SafStorageUtils.getOrCreateFileInDir(dirDoc, DownloadStorage.INFO_FILE_NAME, "application/json")
                                         applicationContext.contentResolver.openOutputStream(infoUri, "wt")?.use { outputStream ->
                                             oldInfoFile.inputStream().use { inputStream ->
@@ -674,7 +674,7 @@ class DownloadsViewModel @Inject internal constructor(
                                 if (oldChatUri != null && newChatFileUri != null) {
                                     copyFromSharedStorage(oldChatUri.toUri(), File(newChatFileUri))
                                 }
-                                runCatching {
+                                val _ = runCatching {
                                     val infoFileName = DownloadStorage.INFO_FILE_NAME
                                     val infoSource = "$oldVideoDirectoryUri%2F$infoFileName"
                                     runCatching {
@@ -699,15 +699,15 @@ class DownloadsViewModel @Inject internal constructor(
                                     downloadPath = path
                                 })
                                 tracksToDelete.forEach { name ->
-                                    runCatching {
+                                    val _ = runCatching {
                                         DocumentsContract.deleteDocument(applicationContext.contentResolver, "$oldVideoDirectoryUri%2F${Uri.encode(name)}".toUri())
                                     }
                                 }
-                                runCatching {
+                                val _ = runCatching {
                                     DocumentsContract.deleteDocument(applicationContext.contentResolver, videoUrl.toUri())
                                 }
                                 if (oldChatUri != null) {
-                                    runCatching {
+                                    val _ = runCatching {
                                         DocumentsContract.deleteDocument(applicationContext.contentResolver, oldChatUri.toUri())
                                     }
                                 }
@@ -723,7 +723,7 @@ class DownloadsViewModel @Inject internal constructor(
                             if (oldChatUri != null && newChatFileUri != null) {
                                 copyFromSharedStorage(oldChatUri.toUri(), File(newChatFileUri))
                             }
-                            runCatching {
+                            val _ = runCatching {
                                 val infoSource = "${videoUrl.substringBeforeLast("%2F")}%2F${DownloadStorage.INFO_FILE_NAME}"
                                 applicationContext.contentResolver.openInputStream(infoSource.toUri())?.use { inputStream ->
                                     FileOutputStream(newContainer.absolutePath + File.separator + DownloadStorage.INFO_FILE_NAME).use { outputStream ->
@@ -742,11 +742,11 @@ class DownloadsViewModel @Inject internal constructor(
                                 chatUrl = newChatFileUri
                                 downloadPath = path
                             })
-                            runCatching {
+                            val _ = runCatching {
                                 DocumentsContract.deleteDocument(applicationContext.contentResolver, videoUrl.toUri())
                             }
                             if (oldChatUri != null) {
-                                runCatching {
+                                val _ = runCatching {
                                     DocumentsContract.deleteDocument(applicationContext.contentResolver, oldChatUri.toUri())
                                 }
                             }

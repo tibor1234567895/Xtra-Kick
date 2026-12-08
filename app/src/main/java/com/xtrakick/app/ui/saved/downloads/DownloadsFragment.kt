@@ -387,7 +387,7 @@ class DownloadsFragment : PagedListFragment(), Scrollable {
             val file = File(urlStr)
             val target = if (file.isFile || file.exists()) file else file.parentFile ?: file
             val folder = target.takeIf { it.isDirectory } ?: target.parentFile ?: target
-            runCatching {
+            val _ = runCatching {
                 val folderIntent = Intent(Intent.ACTION_VIEW).setDataAndType(
                     android.net.Uri.fromFile(folder),
                     DocumentsContract.Document.MIME_TYPE_DIR

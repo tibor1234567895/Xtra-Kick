@@ -46,6 +46,8 @@ object AppConstants {
     const val USAGE_PLAYBACK_STARTS_UNREPORTED_IVS = "usage_playback_starts_unreported_ivs"
     const val USAGE_PLAYBACK_STARTS_UNREPORTED_EXO = "usage_playback_starts_unreported_exo"
     const val USAGE_PLAYBACK_ERRORS_UNREPORTED = "usage_playback_errors_unreported"
+    const val USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS = "usage_playback_errors_unreported_ivs"
+    const val USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO = "usage_playback_errors_unreported_exo"
     const val USAGE_PLAYBACK_ERROR_BATCH = "usage_playback_error_batch"
     const val USAGE_RECENT_CRASH_BUILDS = "usage_recent_crash_builds"
     const val FIRST_LAUNCH1 = "first_launch1"

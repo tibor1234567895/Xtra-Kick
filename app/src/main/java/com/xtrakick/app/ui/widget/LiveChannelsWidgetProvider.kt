@@ -162,7 +162,7 @@ class LiveChannelsWidgetProvider : AppWidgetProvider() {
             val appContext = context.applicationContext
             val targetIds = resolveWidgetIds(appContext, AppWidgetManager.INVALID_APPWIDGET_ID)
             if (targetIds.isEmpty()) {
-                runCatching { pendingResult?.finish() }
+                val _ = runCatching { pendingResult?.finish() }
                 return
             }
             synchronized(feedbackLock) {
@@ -249,7 +249,7 @@ class LiveChannelsWidgetProvider : AppWidgetProvider() {
         private fun finishPendingBroadcastLocked() {
             finishBroadcastRunnable?.let { mainHandler.removeCallbacks(it) }
             finishBroadcastRunnable = null
-            runCatching { pendingRefreshResult?.finish() }
+            val _ = runCatching { pendingRefreshResult?.finish() }
             pendingRefreshResult = null
         }
 

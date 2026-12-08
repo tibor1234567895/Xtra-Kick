@@ -75,6 +75,6 @@ internal object RewardClaimNotifier {
             setAutoCancel(true)
             setContentIntent(contentIntent)
         }.build()
-        runCatching { notificationManager.notify(notificationId, notification) }
+        val _ = runCatching { notificationManager.notify(notificationId, notification) }
     }
 }

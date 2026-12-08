@@ -86,7 +86,7 @@ class NotificationChannelsViewModel @Inject constructor(
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { notificationUsersRepository.migrateLegacyKeys() }
+            val _ = runCatching { notificationUsersRepository.migrateLegacyKeys() }
         }
         refresh()
     }
@@ -389,7 +389,7 @@ class NotificationChannelsViewModel @Inject constructor(
 
             val missingIds = unclaimedRows.map { it.channelId }.filterNot { userSummaryCache.containsKey(it) || notificationUsersRepository.getChannelMetadata(it) != null }
             if (missingIds.isNotEmpty()) {
-                runCatching {
+                val _ = runCatching {
                     val headers = cachedHeaders ?: runCatching {
                         kickRepository.getKickPublicApiHeadersWithRefresh(networkLibrary)
                     }.getOrElse { KickApiHelper.getKickPublicApiHeaders(context) }.also { cachedHeaders = it }

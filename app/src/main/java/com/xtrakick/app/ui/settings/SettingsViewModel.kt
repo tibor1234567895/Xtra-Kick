@@ -298,7 +298,7 @@ class SettingsViewModel @Inject constructor(
     fun deleteLeftoverFiles() {
         viewModelScope.launch(Dispatchers.IO) {
             var freed = 0L
-            runCatching {
+            val _ = runCatching {
                 leftoverEntries().forEach { entry ->
                     val size = entry.sizeRecursive()
                     if (entry.deleteRecursively()) freed += size
@@ -572,7 +572,7 @@ class SettingsViewModel @Inject constructor(
                 backupStatus.emit(applicationContext.getString(R.string.backup_success, 1))
             } catch (e: Exception) {
                 DiagnosticLogger.e("SettingsViewModel", "backupSettings failed", e)
-                runCatching {
+                val _ = runCatching {
                     backupStatus.emit(applicationContext.getString(R.string.backup_failed, e.message ?: "unknown"))
                 }
             }
@@ -600,7 +600,7 @@ class SettingsViewModel @Inject constructor(
             }
         } catch (_: Exception) { }
         // Fallback to display name.
-        runCatching {
+        val _ = runCatching {
             applicationContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val name = cursor.getString(0).lowercase()
@@ -705,7 +705,7 @@ class SettingsViewModel @Inject constructor(
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 DiagnosticLogger.e("SettingsViewModel", "restoreSettings failed", e)
-                runCatching {
+                val _ = runCatching {
                     restoreStatus.emit(applicationContext.getString(R.string.restore_failed,
                         applicationContext.getString(R.string.restore_invalid)))
                 }

@@ -492,7 +492,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
     private fun unbindPlaybackService() {
         playbackService?.detachMultiPovSession()
         serviceConnection?.let {
-            runCatching { requireContext().unbindService(it) }
+            val _ = runCatching { requireContext().unbindService(it) }
         }
         serviceConnection = null
         playbackService = null
@@ -1753,7 +1753,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         unregisterAdaptiveMonitors()
         context?.prefs()?.unregisterOnSharedPreferenceChangeListener(prefsListener)
         if (screenReceiverRegistered) {
-            runCatching { requireContext().unregisterReceiver(screenStateReceiver) }
+            val _ = runCatching { requireContext().unregisterReceiver(screenStateReceiver) }
             screenReceiverRegistered = false
         }
         unbindPlaybackService()
@@ -3437,7 +3437,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
             val powerManager = requireContext().getSystemService(Context.POWER_SERVICE) as PowerManager
             val listener = PowerManager.OnThermalStatusChangedListener { updateAdaptiveQuality() }
             thermalStatusListener = listener
-            runCatching {
+            val _ = runCatching {
                 powerManager.addThermalStatusListener(requireContext().mainExecutor, listener)
             }
         }
@@ -3446,7 +3446,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
     private fun unregisterAdaptiveMonitors() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val powerManager = requireContext().getSystemService(Context.POWER_SERVICE) as PowerManager
-            thermalStatusListener?.let { runCatching { powerManager.removeThermalStatusListener(it) } }
+            thermalStatusListener?.let { val _ = runCatching { powerManager.removeThermalStatusListener(it) } }
         }
         thermalStatusListener = null
     }

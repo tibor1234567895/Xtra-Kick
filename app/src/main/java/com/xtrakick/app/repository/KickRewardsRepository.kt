@@ -54,7 +54,7 @@ class KickRewardsRepository @Inject constructor(
     }
 
     fun updateChallengesFromRaw(rawJson: String) {
-        runCatching {
+        val _ = runCatching {
             val root = json.parseToJsonElement(rawJson)
             val challenges = KickRewardsParsing.parseChallenges(root)
             _dailyChallengesFlow.value = challenges

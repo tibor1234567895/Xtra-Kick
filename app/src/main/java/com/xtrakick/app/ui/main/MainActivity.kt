@@ -64,6 +64,7 @@ import com.xtrakick.app.KickApp
 import com.xtrakick.app.ui.following.KickFollowSync
 import com.xtrakick.app.util.AppUpdateDialogHelper
 import com.xtrakick.app.databinding.ActivityMainBinding
+import com.xtrakick.app.model.kick.KickChannelLivestream
 import com.xtrakick.app.model.ui.Clip
 import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.model.ui.Stream
@@ -123,6 +124,11 @@ class MainActivity : BaseStateActivity() {
         private const val TAG = "MainActivity"
         private const val EXTRA_INTENT_HANDLED = "com.xtrakick.app.EXTRA_INTENT_HANDLED"
         const val KEY_VIDEO = "video"
+        const val KEY_CHANNEL_ID = "stream_channel_id"
+        const val KEY_CHANNEL_LOGIN = "stream_channel_login"
+        const val KEY_CHANNEL_NAME = "channel_name"
+        const val KEY_STREAM_SOURCE = "stream_source"
+        const val KEY_OFFLINE_VIDEO_ID = "offline_video_id"
         const val KEY_AUDIO_ONLY = "key_audio_only"
         const val KEY_OPEN_CHAT = "key_open_chat"
 
@@ -133,6 +139,86 @@ class MainActivity : BaseStateActivity() {
         const val INTENT_START_AUDIO_ONLY = "com.xtrakick.app.START_AUDIO_ONLY"
         const val INTENT_PLAY_PAUSE_PLAYER = "com.xtrakick.app.PLAY_PAUSE_PLAYER"
         const val INTENT_MUTE_UNMUTE_PLAYER = "com.xtrakick.app.MUTE_UNMUTE_PLAYER"
+
+        private fun Intent.safeBooleanExtra(key: String, default: Boolean = false): Boolean =
+            runCatching { getBooleanExtra(key, default) }.getOrDefault(default)
+
+        private fun Intent.safeIntExtra(key: String, default: Int = 0): Int =
+            runCatching { getIntExtra(key, default) }.getOrDefault(default)
+
+        private fun Intent.safeStringExtra(key: String): String? =
+            runCatching { getStringExtra(key) }.getOrNull()
+
+        private fun <T> Intent.safeParcelableExtra(key: String, clazz: Class<T>): T? =
+            runCatching { IntentCompat.getParcelableExtra(this, key, clazz) }.getOrNull()
+
+        internal fun parseLiveNotificationStream(intent: Intent): Stream? =
+            intent.safeParcelableExtra(KEY_VIDEO, Stream::class.java)?.let { candidate ->
+                Stream(
+                    id = candidate.id,
+                    source = AppConstants.KICK,
+                    channelId = candidate.channelId,
+                    channelLogin = candidate.channelLogin,
+                    channelName = candidate.channelName,
+                    playbackUrl = null,
+                    gameId = candidate.gameId,
+                    gameSlug = candidate.gameSlug,
+                    gameName = candidate.gameName,
+                    title = candidate.title,
+                    viewerCount = candidate.viewerCount,
+                    startedAt = candidate.startedAt,
+                    thumbnailUrl = candidate.thumbnailUrl,
+                    profileImageUrl = candidate.profileImageUrl,
+                    tags = candidate.tags,
+                    user = candidate.user,
+                    eventTitle = candidate.eventTitle,
+                )
+            } ?: run {
+                val channelLogin = intent.safeStringExtra(KEY_CHANNEL_LOGIN)
+                    ?: intent.safeStringExtra("channel_login")
+                    ?: intent.safeStringExtra("channelLogin")
+                if (!channelLogin.isNullOrBlank()) {
+                    Stream(
+                        channelId = intent.safeStringExtra(KEY_CHANNEL_ID),
+                        channelLogin = channelLogin,
+                        channelName = intent.safeStringExtra(KEY_CHANNEL_NAME) ?: channelLogin,
+                        source = intent.safeStringExtra(KEY_STREAM_SOURCE) ?: AppConstants.KICK,
+                    )
+                } else {
+                    null
+                }
+            }
+
+        internal fun hydrateLiveNotificationStream(
+            stream: Stream,
+            canonicalChannelId: String?,
+            livestream: KickChannelLivestream?,
+        ): Stream {
+            val resolvedCategory = livestream?.category
+            return Stream(
+                id = livestream?.id?.toString()?.takeIf { it.isNotBlank() } ?: stream.id,
+                source = stream.source,
+                channelId = canonicalChannelId?.takeIf { it.isNotBlank() },
+                channelLogin = stream.channelLogin,
+                channelName = stream.channelName,
+                playbackUrl = stream.playbackUrl,
+                gameId = resolvedCategory?.id?.toString() ?: stream.gameId,
+                gameSlug = resolvedCategory?.slug?.takeIf { it.isNotBlank() } ?: stream.gameSlug,
+                gameName = resolvedCategory?.name?.takeIf { it.isNotBlank() } ?: stream.gameName,
+                title = livestream?.title?.takeIf { it.isNotBlank() } ?: stream.title,
+                viewerCount = livestream?.viewerCount ?: stream.viewerCount,
+                startedAt = livestream?.createdAt?.takeIf { it.isNotBlank() } ?: stream.startedAt,
+                thumbnailUrl = livestream?.thumbnail?.imageUrl?.takeIf { it.isNotBlank() } ?: stream.thumbnailUrl,
+                profileImageUrl = stream.profileImageUrl,
+                tags = livestream?.tags?.takeIf { it.isNotEmpty() } ?: stream.tags,
+                user = stream.user,
+                eventTitle = stream.eventTitle,
+            )
+        }
+
+        internal fun parseOfflineVideoId(intent: Intent): Int? =
+            intent.safeIntExtra(KEY_OFFLINE_VIDEO_ID, 0).takeIf { it > 0 }
+                ?: intent.safeParcelableExtra(KEY_VIDEO, OfflineVideo::class.java)?.id?.takeIf { it > 0 }
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -391,7 +477,7 @@ class MainActivity : BaseStateActivity() {
         }
         initNavigation()
         Looper.myQueue().addIdleHandler {
-            runCatching {
+            val _ = runCatching {
                 CookieManager.getInstance().setAcceptCookie(true)
             }
             false
@@ -861,7 +947,7 @@ class MainActivity : BaseStateActivity() {
     }
 
     private fun handleIntent(intent: Intent?) {
-        if (intent == null || intent.getBooleanExtra(EXTRA_INTENT_HANDLED, false)) {
+        if (intent == null || intent.safeBooleanExtra(EXTRA_INTENT_HANDLED, false)) {
             return
         }
         when (intent.action) {
@@ -869,7 +955,11 @@ class MainActivity : BaseStateActivity() {
             INTENT_LIVE_NOTIFICATION,
             INTENT_OPEN_DOWNLOADS_TAB,
             INTENT_OPEN_DOWNLOADED_VIDEO,
-            INTENT_OPEN_PLAYER -> intent.putExtra(EXTRA_INTENT_HANDLED, true)
+            INTENT_OPEN_PLAYER -> runCatching { intent.putExtra(EXTRA_INTENT_HANDLED, true) }.onFailure {
+                // On API < 33, mutating a bundle with a stale Parcelable triggers eager
+                // unparceling and throws BadParcelableException; scrub and mark handled.
+                intent.replaceExtras(Bundle().apply { putBoolean(EXTRA_INTENT_HANDLED, true) })
+            }
         }
         when (intent.action) {
             Intent.ACTION_VIEW -> {
@@ -935,73 +1025,37 @@ class MainActivity : BaseStateActivity() {
                 }
             }
             INTENT_LIVE_NOTIFICATION -> {
-                val stream = IntentCompat.getParcelableExtra(intent, KEY_VIDEO, Stream::class.java)?.let { candidate ->
-                    Stream(
-                        id = candidate.id,
-                        source = AppConstants.KICK,
-                        channelId = candidate.channelId,
-                        channelLogin = candidate.channelLogin,
-                        channelName = candidate.channelName,
-                        playbackUrl = null,
-                        gameId = candidate.gameId,
-                        gameSlug = candidate.gameSlug,
-                        gameName = candidate.gameName,
-                        title = candidate.title,
-                        viewerCount = candidate.viewerCount,
-                        startedAt = candidate.startedAt,
-                        thumbnailUrl = candidate.thumbnailUrl,
-                        profileImageUrl = candidate.profileImageUrl,
-                        tags = candidate.tags,
-                        user = candidate.user,
-                        eventTitle = candidate.eventTitle,
-                    )
-                } ?: run {
-                    val channelLogin = intent.getStringExtra("stream_channel_login")
-                        ?: intent.getStringExtra("channel_login")
-                        ?: intent.getStringExtra("channelLogin")
-                    if (!channelLogin.isNullOrBlank()) {
-                        Stream(
-                            channelLogin = channelLogin,
-                            channelName = intent.getStringExtra("channel_name") ?: channelLogin,
-                            source = AppConstants.KICK
-                        )
-                    } else null
-                }
+                val stream = parseLiveNotificationStream(intent)
                 if (stream != null) {
                     val login = stream.channelLogin?.trim()?.takeIf { it.isNotBlank() }
                     if (login != null) {
                         lifecycleScope.launch {
+                            val cachedChannel = kickRepository.getCachedChannel(login)
+                            var canonicalId = cachedChannel?.id?.toString()?.takeIf { it.isNotBlank() }
                             if (stream.profileImageUrl.isNullOrBlank()) {
-                                stream.profileImageUrl = kickRepository.getCachedChannel(login)?.user?.profileImage
+                                stream.profileImageUrl = cachedChannel?.user?.profileImage
                                     ?: runCatching {
-                                        localFollowChannelRepository.getFollow(stream.channelId, login)?.channelLogo
+                                        localFollowChannelRepository.getFollow(canonicalId, login)?.channelLogo
                                     }.getOrNull()?.takeIf { it.isNotBlank() }
                             }
-                            var canonicalId = stream.channelId
-                            val livestream = if (stream.profileImageUrl.isNullOrBlank()) {
+                            val livestream = if (stream.profileImageUrl.isNullOrBlank() || canonicalId.isNullOrBlank()) {
                                 val channel = runCatching { kickRepository.getChannel(login) }.getOrNull()
-                                channel?.id?.toString()?.let { canonicalId = it }
+                                channel?.id?.toString()?.takeIf { it.isNotBlank() }?.let { canonicalId = it }
                                 channel?.user?.profileImage?.takeIf { it.isNotBlank() }?.let { stream.profileImageUrl = it }
                                 channel?.livestream ?: runCatching { kickRepository.getChannelLivestream(login) }.getOrNull()
                             } else {
                                 runCatching { kickRepository.getChannelLivestream(login) }.getOrNull()
                             }
-                            stream.profileImageUrl?.takeIf { it.isNotBlank() }?.let { logo ->
-                                val existing = runCatching { localFollowChannelRepository.getFollow(canonicalId, login) }.getOrNull()
+                            val hydratedStream = hydrateLiveNotificationStream(stream, canonicalId, livestream)
+                            hydratedStream.profileImageUrl?.takeIf { it.isNotBlank() }?.let { logo ->
+                                val existing = runCatching { localFollowChannelRepository.getFollow(hydratedStream.channelId, login) }.getOrNull()
                                 if (existing != null && existing.channelLogo != logo) {
-                                    localFollowChannelRepository.upsertLocalFollow(canonicalId, login, stream.channelName, logo)
+                                    localFollowChannelRepository.upsertLocalFollow(hydratedStream.channelId, login, hydratedStream.channelName, logo)
                                 }
                             }
                             if (livestream != null) {
-                                livestream.id?.toString()?.takeIf { it.isNotBlank() }?.let { stream.id = it }
-                                stream.startedAt = livestream.createdAt?.takeIf { it.isNotBlank() } ?: stream.startedAt
-                                livestream.category?.let { category ->
-                                    stream.gameId = category.id?.toString() ?: stream.gameId
-                                    stream.gameSlug = category.slug?.takeIf { it.isNotBlank() } ?: stream.gameSlug
-                                    stream.gameName = category.name?.takeIf { it.isNotBlank() } ?: stream.gameName
-                                }
-                                val isAudioOnly = intent.getBooleanExtra(KEY_AUDIO_ONLY, false)
-                                startStream(stream)
+                                val isAudioOnly = intent.safeBooleanExtra(KEY_AUDIO_ONLY, false)
+                                startStream(hydratedStream)
                                 if (isAudioOnly) {
                                     playerFragment?.startAudioOnly()
                                 }
@@ -1010,10 +1064,10 @@ class MainActivity : BaseStateActivity() {
                                 playerFragment?.minimize()
                                 navController.navigate(
                                     ChannelPagerFragmentDirections.actionGlobalChannelPagerFragment(
-                                        channelId = stream.channelId,
+                                        channelId = hydratedStream.channelId,
                                         channelLogin = login,
-                                        channelName = stream.channelName,
-                                        channelLogo = stream.channelLogo,
+                                        channelName = hydratedStream.channelName,
+                                        channelLogo = hydratedStream.channelLogo,
                                     )
                                 )
                             }
@@ -1029,12 +1083,11 @@ class MainActivity : BaseStateActivity() {
                 }
             }
             INTENT_OPEN_DOWNLOADED_VIDEO -> {
-                IntentCompat.getParcelableExtra(intent, KEY_VIDEO, OfflineVideo::class.java)?.let { candidate ->
-                    if (candidate.id > 0) {
-                        lifecycleScope.launch {
-                            viewModel.getOfflineVideoById(candidate.id)?.let { verified ->
-                                startOfflineVideo(verified)
-                            }
+                val offlineVideoId = parseOfflineVideoId(intent)
+                if (offlineVideoId != null) {
+                    lifecycleScope.launch {
+                        viewModel.getOfflineVideoById(offlineVideoId)?.let { verified ->
+                            startOfflineVideo(verified)
                         }
                     }
                 }
@@ -1061,7 +1114,7 @@ class MainActivity : BaseStateActivity() {
         rewindPositionMs: Long? = null,
     ) {
         lifecycleScope.launch {
-            runCatching {
+            val _ = runCatching {
                 val startedAtMs = stream.startedAt?.takeUnless { it.isBlank() }
                     ?.let { KickApiHelper.parseIso8601DateUTC(it) }
                 shownNotificationsRepository.markStreamSessionShown(

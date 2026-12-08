@@ -2,6 +2,8 @@ package com.xtrakick.app.util
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -32,24 +34,38 @@ object UsagePing {
 
     private const val REQUEST_TIMEOUT_MS = 15_000L
     private const val PLAYBACK_ERROR_COOLDOWN_MS = 5_000L
+    internal const val PLAYBACK_ERROR_RECOVERY_GRACE_MS = 10_000L
     private const val MAX_RECENT_CRASH_BUILDS = 32
     private val ABI_REGEX = Regex("[A-Za-z0-9._-]{1,16}")
     private val LANG_REGEX = Regex("[a-z]{2,3}")
     private val BATCH_ID_REGEX = Regex("[0-9a-f]{32}")
 
-    private data class PlaybackErrorBatch(val date: String, val id: String, val count: Int)
+    private data class PlaybackErrorBatch(
+        val date: String,
+        val id: String,
+        val count: Int,
+        val ivs: Int = 0,
+        val exo: Int = 0,
+    )
+
+    private data class PendingPlaybackError(
+        val playbackId: String?,
+        val runnable: Runnable,
+    )
 
     private val dayFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
+    private val stateLock = Any()
+    private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
     private val inFlight = AtomicBoolean(false)
     private val hasUserInteracted = AtomicBoolean(false)
     private val random = SecureRandom()
     private val lastPlaybackIds = mutableMapOf<String, String>()
+    private val lastPlaybackErrorElapsedByEngine = mutableMapOf<String, Long>()
+    private val pendingPlaybackErrors = mutableMapOf<String, PendingPlaybackError>()
     @Volatile
     private var watchStartElapsedRealtime: Long? = null
     @Volatile
     private var retryAfterElapsedRealtime = 0L
-    @Volatile
-    private var lastPlaybackErrorElapsedRealtime = Long.MIN_VALUE
     private val isEmulatorDevice: Boolean by lazy { isLikelyEmulator() }
 
     fun noteUserInteraction(context: Context) {
@@ -60,7 +76,11 @@ object UsagePing {
     internal fun resetInteractionForTests() {
         hasUserInteracted.set(false)
         retryAfterElapsedRealtime = 0L
-        lastPlaybackErrorElapsedRealtime = Long.MIN_VALUE
+        synchronized(stateLock) {
+            pendingPlaybackErrors.values.forEach { mainHandler.removeCallbacks(it.runnable) }
+            pendingPlaybackErrors.clear()
+            lastPlaybackErrorElapsedByEngine.clear()
+        }
     }
 
     internal fun isLikelyEmulator(
@@ -146,19 +166,19 @@ object UsagePing {
             if (baseUrl.isEmpty() || !baseUrl.startsWith("https://")) return
             val seed = prefs.getString(AppConstants.USAGE_PING_SEED, null)?.takeIf { it.isNotBlank() } ?: run {
                 val generated = randomHex(16)
-                runCatching { prefs.edit().putString(AppConstants.USAGE_PING_SEED, generated).apply() }
+                val _ = runCatching { prefs.edit().putString(AppConstants.USAGE_PING_SEED, generated).apply() }
                 generated
             }
             val sessions = prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0).coerceIn(0, 100_000)
             val crashes = prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0).coerceIn(0, 10_000)
             val crashBuilds = recentCrashBuilds(prefs.getStringSet(AppConstants.USAGE_RECENT_CRASH_BUILDS, null), today)
             val playbackErrorBatch = pendingPlaybackErrorBatch(prefs, today)
-            val (playbackStartsIvs, playbackStartsExo) = synchronized(this) {
+            val (playbackStartsIvs, playbackStartsExo) = synchronized(stateLock) {
                 prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_IVS, 0).coerceIn(0, 100_000) to
                     prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_EXO, 0).coerceIn(0, 100_000)
             }
             val storedWatchMinutes = prefs.getInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, 0).coerceIn(0, 100_000)
-            val activeWatchMinutes = synchronized(this) {
+            val activeWatchMinutes = synchronized(stateLock) {
                 val start = watchStartElapsedRealtime
                 if (start != null) ((SystemClock.elapsedRealtime() - start) / 60_000L).toInt().coerceAtLeast(0) else 0
             }
@@ -193,7 +213,12 @@ object UsagePing {
                 if (playbackErrorBatch != null) {
                     append(",\"pb\":{\"id\":\"").append(playbackErrorBatch.id)
                     append("\",\"date\":\"").append(playbackErrorBatch.date)
-                    append("\",\"count\":").append(playbackErrorBatch.count).append('}')
+                    append("\",\"count\":").append(playbackErrorBatch.count)
+                    if (playbackErrorBatch.ivs > 0 || playbackErrorBatch.exo > 0) {
+                        append(",\"ivs\":").append(playbackErrorBatch.ivs)
+                        append(",\"exo\":").append(playbackErrorBatch.exo)
+                    }
+                    append('}')
                 }
                 if (crashes > 0) append(",\"c\":").append(crashes)
                 crashBuilds.joinTo(this, separator = ",", prefix = ",\"cb\":[", postfix = "]") { "\"${escapeJson(it)}\"" }
@@ -222,7 +247,7 @@ object UsagePing {
                     connection.getHeaderField("Retry-After")?.toLongOrNull()?.takeIf { it in 1..3600 }?.let { seconds ->
                         val delay = seconds * 1000L
                         retryAfterElapsedRealtime = SystemClock.elapsedRealtime() + delay
-                        Handler(Looper.getMainLooper()).postDelayed({ maybeSend(context) }, delay)
+                        mainHandler.postDelayed({ maybeSend(context) }, delay)
                     }
                     return
                 }
@@ -233,7 +258,7 @@ object UsagePing {
                     val reportedSessions = (prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0) - sessions).coerceAtLeast(0)
                     val reportedCrashes = (prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0) - crashes).coerceAtLeast(0)
                     if (connection.getHeaderField("X-Playback-Starts-Accepted") == "1") {
-                        synchronized(this) {
+                        synchronized(stateLock) {
                             val remainingIvs = (prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_IVS, 0) - playbackStartsIvs).coerceAtLeast(0)
                             val remainingExo = (prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_EXO, 0) - playbackStartsExo).coerceAtLeast(0)
                             prefs.edit()
@@ -249,16 +274,21 @@ object UsagePing {
                         .putInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, reportedMinutes)
                         .apply()
                     if (playbackErrorBatch != null && connection.getHeaderField("X-Playback-Errors-Accepted") == playbackErrorBatch.id) {
-                        synchronized(this) {
+                        synchronized(stateLock) {
                             val remaining = (prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0) - playbackErrorBatch.count).coerceAtLeast(0)
+                            val remainingIvs = (prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0) - playbackErrorBatch.ivs).coerceIn(0, remaining)
+                            val remainingExo = (prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0) - playbackErrorBatch.exo)
+                                .coerceIn(0, (remaining - remainingIvs).coerceAtLeast(0))
                             prefs.edit()
                                 .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, remaining)
+                                .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, remainingIvs)
+                                .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, remainingExo)
                                 .remove(AppConstants.USAGE_PLAYBACK_ERROR_BATCH)
                                 .apply()
                         }
                     }
                     // Advance active watch start anchor if playback was ongoing during ping
-                    synchronized(this) {
+                    synchronized(stateLock) {
                         if (watchStartElapsedRealtime != null) {
                             watchStartElapsedRealtime = SystemClock.elapsedRealtime()
                         }
@@ -275,7 +305,7 @@ object UsagePing {
     }
 
     fun noteSessionStarted(context: Context) {
-        runCatching {
+        val _ = runCatching {
             val prefs = context.applicationContext.prefs()
             prefs.edit()
                 .putInt(AppConstants.USAGE_SESSIONS_UNREPORTED, (prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0) + 1).coerceAtMost(100_000))
@@ -285,10 +315,23 @@ object UsagePing {
 
     fun notePlaybackStarted(context: Context, engine: String, playbackId: String?) {
         if (playbackId.isNullOrBlank()) return
+        var commitStaleFailed = false
+        synchronized(stateLock) {
+            val pending = pendingPlaybackErrors[engine]
+            if (pending != null) {
+                clearPendingPlaybackErrorLocked(engine)
+                if (pending.playbackId != null && pending.playbackId != playbackId) {
+                    commitStaleFailed = true
+                }
+            }
+        }
+        if (commitStaleFailed) {
+            notePlaybackErrorInternal(context, engine, clearPending = false)
+        }
         noteUserInteraction(context)
-        runCatching {
+        val _ = runCatching {
             val prefs = context.applicationContext.prefs()
-            synchronized(this) {
+            synchronized(stateLock) {
                 if (lastPlaybackIds[engine] == playbackId) return
                 lastPlaybackIds[engine] = playbackId
                 if (!prefs.getBoolean(AppConstants.USAGE_STATS_ENABLED, true)) return
@@ -305,45 +348,143 @@ object UsagePing {
     }
 
     fun notePlaybackEnded(engine: String) {
-        synchronized(this) { lastPlaybackIds.remove(engine) }
+        synchronized(stateLock) { lastPlaybackIds.remove(engine) }
     }
 
-    private fun pendingPlaybackErrorBatch(prefs: SharedPreferences, today: String): PlaybackErrorBatch? = synchronized(this) {
-        val count = prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0).coerceIn(0, 100_000)
-        if (count == 0) return null
-        val saved = prefs.getString(AppConstants.USAGE_PLAYBACK_ERROR_BATCH, null)?.split('|')
-        val restored = saved?.takeIf { it.size == 3 }?.let { (date, id, value) ->
-            val savedCount = value.toIntOrNull() ?: return@let null
-            if (savedCount !in 1..count || !BATCH_ID_REGEX.matches(id)) return@let null
-            if (runCatching { LocalDate.parse(date).toString() }.getOrNull() != date) return@let null
-            PlaybackErrorBatch(date, id, savedCount)
+    fun isNetworkAvailable(context: Context): Boolean = runCatching {
+        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return true
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }.getOrDefault(true)
+
+    private fun clearPendingPlaybackErrorLocked(engine: String) {
+        pendingPlaybackErrors.remove(engine)?.let { pending ->
+            mainHandler.removeCallbacks(pending.runnable)
         }
-        val batch = restored ?: PlaybackErrorBatch(today, randomHex(16), count)
-        // Persist the snapshot before sending so a lost response or app restart can replay it verbatim.
-        val durable = prefs.edit()
-            .putString(AppConstants.USAGE_PLAYBACK_ERROR_BATCH, "${batch.date}|${batch.id}|${batch.count}")
-            .commit()
-        batch.takeIf { durable }
     }
 
-    fun notePlaybackError(context: Context) {
-        runCatching {
+    fun clearPendingPlaybackError(engine: String) {
+        synchronized(stateLock) {
+            clearPendingPlaybackErrorLocked(engine)
+        }
+    }
+
+    fun notePendingPlaybackError(
+        context: Context,
+        engine: String,
+        playbackId: String? = null,
+        graceMs: Long = PLAYBACK_ERROR_RECOVERY_GRACE_MS,
+    ) {
+        val _ = runCatching {
+            val appContext = context.applicationContext
+            val normalizedId = playbackId?.takeIf { it.isNotBlank() }
+            var commitPrevious = false
+            synchronized(stateLock) {
+                val existing = pendingPlaybackErrors[engine]
+                if (existing != null) {
+                    if (existing.playbackId != null && normalizedId != null && existing.playbackId != normalizedId) {
+                        clearPendingPlaybackErrorLocked(engine)
+                        commitPrevious = true
+                    } else {
+                        return
+                    }
+                }
+                if (!appContext.prefs().getBoolean(AppConstants.USAGE_STATS_ENABLED, true)) return
+                lateinit var task: Runnable
+                task = Runnable {
+                    val shouldCommit = synchronized(stateLock) {
+                        if (pendingPlaybackErrors[engine]?.runnable === task) {
+                            pendingPlaybackErrors.remove(engine)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldCommit) {
+                        notePlaybackError(appContext, engine)
+                    }
+                }
+                pendingPlaybackErrors[engine] = PendingPlaybackError(normalizedId, task)
+                mainHandler.postDelayed(task, graceMs)
+            }
+            if (commitPrevious) {
+                notePlaybackErrorInternal(appContext, engine, clearPending = false)
+            }
+        }
+    }
+
+    private fun pendingPlaybackErrorBatch(prefs: SharedPreferences, today: String): PlaybackErrorBatch? {
+        val batch = synchronized(stateLock) {
+            val count = prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0).coerceIn(0, 100_000)
+            if (count == 0) return null
+            val ivsCount = prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0).coerceIn(0, count)
+            val exoCount = prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0)
+                .coerceIn(0, (count - ivsCount).coerceAtLeast(0))
+            val saved = prefs.getString(AppConstants.USAGE_PLAYBACK_ERROR_BATCH, null)?.split('|')
+            val restored = saved?.takeIf { it.size == 3 || it.size == 5 }?.let { parts ->
+                val (date, id, value) = parts
+                val savedCount = value.toIntOrNull() ?: return@let null
+                if (savedCount !in 1..count || !BATCH_ID_REGEX.matches(id)) return@let null
+                if (runCatching { LocalDate.parse(date).toString() }.getOrNull() != date) return@let null
+                if (parts.size == 5) {
+                    val savedIvs = parts[3].toIntOrNull() ?: return@let null
+                    val savedExo = parts[4].toIntOrNull() ?: return@let null
+                    if (savedIvs !in 0..ivsCount || savedExo !in 0..exoCount || savedIvs + savedExo > savedCount) {
+                        return@let null
+                    }
+                    PlaybackErrorBatch(date, id, savedCount, savedIvs, savedExo)
+                } else {
+                    PlaybackErrorBatch(date, id, savedCount)
+                }
+            }
+            restored ?: PlaybackErrorBatch(today, randomHex(16), count, ivsCount, exoCount)
+        }
+        // Persist outside stateLock so disk commit never stalls main-thread playback callbacks.
+        // sendOnce() is already serialized by inFlight.
+        val durable = prefs.edit()
+            .putString(
+                AppConstants.USAGE_PLAYBACK_ERROR_BATCH,
+                "${batch.date}|${batch.id}|${batch.count}|${batch.ivs}|${batch.exo}",
+            )
+            .commit()
+        return batch.takeIf { durable }
+    }
+
+    fun notePlaybackError(context: Context, engine: String? = null) {
+        notePlaybackErrorInternal(context, engine, clearPending = true)
+    }
+
+    private fun notePlaybackErrorInternal(context: Context, engine: String?, clearPending: Boolean) {
+        val _ = runCatching {
             val now = SystemClock.elapsedRealtime()
-            synchronized(this) {
-                if (lastPlaybackErrorElapsedRealtime != Long.MIN_VALUE &&
-                    now - lastPlaybackErrorElapsedRealtime < PLAYBACK_ERROR_COOLDOWN_MS
-                ) {
+            val cooldownKey = engine ?: "_any"
+            synchronized(stateLock) {
+                if (clearPending && engine != null) {
+                    clearPendingPlaybackErrorLocked(engine)
+                }
+                val last = lastPlaybackErrorElapsedByEngine[cooldownKey]
+                if (last != null && now - last < PLAYBACK_ERROR_COOLDOWN_MS) {
                     return
                 }
                 val prefs = context.applicationContext.prefs()
                 if (!prefs.getBoolean(AppConstants.USAGE_STATS_ENABLED, true)) return
-                lastPlaybackErrorElapsedRealtime = now
-                prefs.edit()
-                    .putInt(
-                        AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED,
-                        (prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0) + 1).coerceAtMost(100_000),
-                    )
-                    .apply()
+                lastPlaybackErrorElapsedByEngine[cooldownKey] = now
+                val currentTotal = prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0).coerceIn(0, 100_000)
+                if (currentTotal >= 100_000) return
+                val editor = prefs.edit()
+                    .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, currentTotal + 1)
+                val engineKey = when (engine) {
+                    KickLivePlayback.ENGINE_IVS -> AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS
+                    KickLivePlayback.ENGINE_EXO_ONLY -> AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO
+                    else -> null
+                }
+                if (engineKey != null) {
+                    val currentEngine = prefs.getInt(engineKey, 0).coerceIn(0, currentTotal)
+                    editor.putInt(engineKey, currentEngine + 1)
+                }
+                editor.apply()
             }
         }
     }
@@ -364,7 +505,7 @@ object UsagePing {
             .orEmpty()
 
     internal fun noteCrash(context: Context, now: Instant = Instant.now()) {
-        runCatching {
+        val _ = runCatching {
             val prefs = context.applicationContext.prefs()
             val current = prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0)
             val edit = prefs.edit()
@@ -388,7 +529,7 @@ object UsagePing {
     }
 
     fun noteWatchStarted() {
-        synchronized(this) {
+        synchronized(stateLock) {
             if (watchStartElapsedRealtime == null) {
                 watchStartElapsedRealtime = SystemClock.elapsedRealtime()
             }
@@ -396,13 +537,13 @@ object UsagePing {
     }
 
     fun noteWatchStopped(context: Context) {
-        val durationMs = synchronized(this) {
+        val durationMs = synchronized(stateLock) {
             val start = watchStartElapsedRealtime ?: return
             watchStartElapsedRealtime = null
             (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
         }
         if (durationMs >= 30_000L) { // Only track meaningful viewing (at least 30 seconds)
-            runCatching {
+            val _ = runCatching {
                 val prefs = context.applicationContext.prefs()
                 val currentMinutes = prefs.getInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, 0)
                 val addedMinutes = (durationMs / 60_000L).toInt().coerceAtLeast(1)

@@ -541,7 +541,7 @@ class PlaybackService : MediaSessionService() {
             (isCurrentItemLiveStream && (currentLivestreamId != null || currentStreamStartedAtMs > 0L))
         if (savePositionTimer == null && trackable) {
             savePositionTimer = Timer().apply {
-                scheduleAtFixedRate(30000, 30000) {
+                val _ = scheduleAtFixedRate(30000, 30000) {
                     mainHandler.post {
                         updateSavedPosition()
                     }
@@ -774,9 +774,7 @@ class PlaybackService : MediaSessionService() {
                     stopKickViewerWatch()
                     logPlayerError(error)
                     val httpCode = Media3ErrorUtils.httpResponseCode(error)
-                    if (httpCode != 404 && !Media3ErrorUtils.isBehindLiveWindowError(error)) {
-                        UsagePing.notePlaybackError(this@PlaybackService)
-                    }
+                    trackPlaybackError(error)
                     if (httpCode == 404 && videoId == null && offlineVideoId == null) {
                         DiagnosticLogger.w(TAG, "stream 404 terminal error in service, stopping playback")
                         savePosition()
@@ -1238,6 +1236,7 @@ class PlaybackService : MediaSessionService() {
                                 )))
                             }
                             STOP_PLAYBACK -> {
+                                UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_EXO_ONLY)
                                 UsagePing.notePlaybackEnded(KickLivePlayback.ENGINE_EXO_ONLY)
                                 DiagnosticLogger.i(TAG, "STOP_PLAYBACK custom command received")
                                 watchOwner.clearMetadata()
@@ -1362,7 +1361,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun reinitializeDynamicsProcessing(audioSessionId: Int) {
-        runCatching { dynamicsProcessing?.release() }
+        val _ = runCatching { dynamicsProcessing?.release() }
         dynamicsProcessing = createVoiceCompressorDynamicsProcessing(audioSessionId, TAG)
     }
 
@@ -1420,6 +1419,7 @@ class PlaybackService : MediaSessionService() {
                 return START_NOT_STICKY
             }
             DiagnosticLogger.i(TAG, "ACTION_STOP_PLAYBACK intent received, stopping service")
+            UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_EXO_ONLY)
             watchOwner.clearMetadata()
             clearActiveLiveChannel()
             savePosition()
@@ -1440,6 +1440,7 @@ class PlaybackService : MediaSessionService() {
             return
         }
         super.onTaskRemoved(rootIntent)
+        UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_EXO_ONLY)
         savePosition()
         clearAllTrackedPositions()
         clearActiveLiveChannel()
@@ -1483,6 +1484,21 @@ class PlaybackService : MediaSessionService() {
         }
         prefs().unregisterOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
         super.onDestroy()
+    }
+
+    internal fun trackPlaybackError(error: PlaybackException) {
+        val isExpectedError = Media3ErrorUtils.httpResponseCode(error) == 404 ||
+            Media3ErrorUtils.isBehindLiveWindowError(error)
+        if (isExpectedError || (offlineVideoId == null && !UsagePing.isNetworkAvailable(this))) {
+            UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_EXO_ONLY)
+            return
+        }
+        val retriesExhausted = background && backgroundPrepareRetryCount >= BACKGROUND_PREPARE_MAX_RETRIES
+        if (retriesExhausted) {
+            UsagePing.notePlaybackError(this, KickLivePlayback.ENGINE_EXO_ONLY)
+        } else {
+            UsagePing.notePendingPlaybackError(this, KickLivePlayback.ENGINE_EXO_ONLY, playbackUsageId)
+        }
     }
 
     private fun logPlayerError(error: PlaybackException) {

@@ -103,7 +103,7 @@ private val stagingSessionStartedAt = System.currentTimeMillis()
 internal fun clearStaleDownloadSegments(cacheDir: File, now: Long = System.currentTimeMillis()) {
     // Files created by this process can still be active after the age cutoff.
     val cutoff = minOf(now - STALE_STAGING_FILE_AGE_MS, stagingSessionStartedAt)
-    runCatching {
+    val _ = runCatching {
         cacheDir.listFiles { _, name -> name.startsWith(STAGING_FILE_PREFIX) && name.endsWith(STAGING_FILE_SUFFIX) }
             ?.filter { it.isFile && it.lastModified() in 1 until cutoff }
             ?.forEach { it.delete() }
@@ -206,7 +206,7 @@ class VideoDownloadWorker @AssistedInject constructor(
         val cronet = NetworkUtils.resolveCronetEngine(networkLibrary, cronetEngine)
         val sourceUrl = offlineVideo.sourceUrl!!
         if (isStopped) {
-            runCatching { offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_PENDING }) }
+            val _ = runCatching { offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_PENDING }) }
             return Result.failure()
         }
         val downloadPath = offlineVideo.downloadPath
@@ -671,7 +671,7 @@ class VideoDownloadWorker @AssistedInject constructor(
         val outputReady = DownloadStorage.isOutputIntact(context, offlineVideo.url)
         if ((offlineVideo.progress == offlineVideo.maxProgress || videoPhaseSkipped) && outputReady) {
             offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_DOWNLOADED })
-            runCatching {
+            val _ = runCatching {
                 val infoJson = DownloadStorage.buildInfoJson(offlineVideo, context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "unknown")
                 val urlStr = offlineVideo.url
                 if (!urlStr.isNullOrBlank()) {
@@ -681,7 +681,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                         val container = DownloadStorage.containerOfUrl(urlStr, offlineVideo.downloadPath)
                         val parentUri = runCatching { (container ?: offlineVideo.downloadPath)?.toUri() }.getOrNull()
                         if (parentUri != null && parentUri.scheme == ContentResolver.SCHEME_CONTENT) {
-                            runCatching {
+                            val _ = runCatching {
                                 val treeUri = offlineVideo.downloadPath!!.toUri()
                                 val target = DownloadStorage.findFileInDir(
                                     context, treeUri, parentUri, DownloadStorage.INFO_FILE_NAME
@@ -717,7 +717,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                         Intent(context, MainActivity::class.java).apply {
                             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                             action = MainActivity.INTENT_OPEN_DOWNLOADED_VIDEO
-                            putExtra(MainActivity.KEY_VIDEO, offlineVideo)
+                            putExtra(MainActivity.KEY_OFFLINE_VIDEO_ID, offlineVideo.id)
                         },
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                     )
@@ -747,7 +747,7 @@ class VideoDownloadWorker @AssistedInject constructor(
         } catch (e: Throwable) {
             Log.e("VideoDownloadWorker", "Video download failed: ${e.message}", e)
             DiagnosticLogger.e("VideoDownloadWorker", "Video download failed: ${e.message}", e)
-            runCatching {
+            val _ = runCatching {
                 // A run that failed before the video phase touched anything (e.g. an
                 // expired source playlist during a chat repair) must not downgrade a
                 // completed row: with all segments counted and the output intact,
@@ -957,7 +957,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                         // Prefetch channel metadata and badge catalog so subscriber, founder,
                         // and channel-specific badges resolve their image URLs properly.
                         channelLogin?.takeIf { it.isNotBlank() }?.let { login ->
-                            runCatching {
+                            val _ = runCatching {
                                 val channel = kickRepository.getChannel(login, prefetchBadgeCatalog = false)
                                 kickRepository.cacheKickBadgeUrls(channel)
                                 kickRepository.prefetchKickBadgeCatalog(channel)

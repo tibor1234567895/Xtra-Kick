@@ -59,7 +59,7 @@ class CollectiblesAdapter(
         }
     }
 
-    override fun getItemViewType(position: Int): Int = when (getItem(position)) {
+    override fun getItemViewType(position: Int): Int = when (checkNotNull(getItem(position))) {
         is CollectiblesListItem.Overview -> TYPE_OVERVIEW
         is CollectiblesListItem.Header -> TYPE_HEADER
         is CollectiblesListItem.Card -> TYPE_CARD
@@ -84,7 +84,7 @@ class CollectiblesAdapter(
     }
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
-        when (val item = getItem(position)) {
+        when (val item = getItem(position) ?: return) {
             is CollectiblesListItem.Overview -> (holder as OverviewViewHolder).bind(item)
             is CollectiblesListItem.Header -> (holder as HeaderViewHolder).bind(item)
             is CollectiblesListItem.Card -> (holder as CardViewHolder).bind(item.collectible)

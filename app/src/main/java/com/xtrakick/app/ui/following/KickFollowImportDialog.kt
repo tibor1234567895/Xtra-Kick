@@ -162,7 +162,7 @@ class KickFollowImportDialog : DialogFragment() {
                     debugLogW("import webview renderer process gone didCrash=${detail?.didCrash()}")
                     _binding?.webView?.let { webView ->
                         (webView.parent as? ViewGroup)?.removeView(webView)
-                        runCatching { webView.destroy() }
+                        val _ = runCatching { webView.destroy() }
                     }
                     context?.let {
                         Toast.makeText(it, R.string.connection_error, Toast.LENGTH_SHORT).show()

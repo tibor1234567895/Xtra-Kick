@@ -234,7 +234,7 @@ internal class OptimisticChatTracker(
         while (recentReconciledServerIds.size > MAX_RECENT_RECONCILED_IDS) {
             val iterator = recentReconciledServerIds.iterator()
             if (iterator.hasNext()) {
-                iterator.next()
+                val _ = iterator.next()
                 iterator.remove()
             } else {
                 break

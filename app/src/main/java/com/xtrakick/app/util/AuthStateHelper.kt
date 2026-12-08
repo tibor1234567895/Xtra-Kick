@@ -113,7 +113,7 @@ object AuthStateHelper {
     /** Flushes the WebView jar after login and reports whether Kick issued a session bearer. */
     fun captureKickWebsiteSession(): Boolean {
         val cookieManager = CookieManager.getInstance()
-        runCatching { cookieManager.flush() }
+        val _ = runCatching { cookieManager.flush() }
         val cookieHeader = sequenceOf("https://kick.com", "https://web.kick.com")
             .mapNotNull { url -> runCatching { cookieManager.getCookie(url) }.getOrNull() }
             .firstOrNull { header -> extractKickSessionToken(header) != null }
@@ -191,13 +191,13 @@ object AuthStateHelper {
      * use the WebView cookie jar, so clearing all of it is safe here.
      */
     fun clearWebViewSession() {
-        runCatching {
+        val _ = runCatching {
             CookieManager.getInstance().apply {
                 removeAllCookies(null)
                 flush()
             }
         }
-        runCatching {
+        val _ = runCatching {
             WebStorage.getInstance().deleteAllData()
         }
     }

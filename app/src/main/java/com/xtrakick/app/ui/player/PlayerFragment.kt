@@ -3072,7 +3072,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         }
         val effectiveSlug = KickApiHelper.resolveEffectiveCategorySlug(gameSlug, gameName)
         val sanitizedId = KickApiHelper.sanitizeGameId(gameId, effectiveSlug)
-        runCatching {
+        val _ = runCatching {
             requireArguments().apply {
                 sanitizedId?.takeIf { it.isNotBlank() }?.let { putString(KEY_GAME_ID, it) }
                 effectiveSlug?.takeIf { it.isNotBlank() }?.let { putString(KEY_GAME_SLUG, it) }

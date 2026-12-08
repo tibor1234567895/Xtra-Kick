@@ -11,6 +11,7 @@ import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.net.Uri
+import android.os.BadParcelableException
 import android.os.Build
 import android.os.Bundle
 import android.os.Looper
@@ -21,8 +22,13 @@ import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.core.content.IntentCompat
 import androidx.fragment.app.DialogFragment
+import androidx.lifecycle.DEFAULT_ARGS_KEY
+import androidx.lifecycle.SavedStateHandle
 import androidx.preference.PreferenceManager
 import com.xtrakick.app.R
+import com.xtrakick.app.model.kick.KickCategory
+import com.xtrakick.app.model.kick.KickChannelLivestream
+import com.xtrakick.app.model.kick.KickThumbnail
 import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.model.ui.Stream
 import com.xtrakick.app.ui.common.BaseStateActivity
@@ -304,6 +310,98 @@ class MainActivityIntentTest {
         assertEquals(12_000L, video?.lastWatchPosition)
     }
 
+    @Test
+    @Config(sdk = [28, 33])
+    fun baseStateActivityCreationExtrasIgnoreCorruptParcelableIntentExtras() {
+        val corruptIntent = corruptStreamParcelableIntent(MainActivity.INTENT_LIVE_NOTIFICATION)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            assertThrows(BadParcelableException::class.java) {
+                SavedStateHandle.createHandle(null, corruptIntent.extras)
+            }
+        }
+
+        val activity = Robolectric.buildActivity(TestBaseStateActivity::class.java, corruptIntent).setup().get()
+        val args = activity.defaultViewModelCreationExtras[DEFAULT_ARGS_KEY]
+        assertEquals(Bundle.EMPTY, args)
+        SavedStateHandle.createHandle(null, args)
+    }
+
+    @Test
+    @Config(sdk = [28, 33])
+    fun staleParcelableIntentExtrasDoNotCrashHandleIntent() {
+        val liveIntent = corruptStreamParcelableIntent(MainActivity.INTENT_LIVE_NOTIFICATION) {
+            putString(MainActivity.KEY_CHANNEL_LOGIN, "channel")
+        }
+        handleIntent(liveIntent)
+        assertTrue(liveIntent.getBooleanExtra("com.xtrakick.app.EXTRA_INTENT_HANDLED", false))
+
+        val offlineIntent = corruptStreamParcelableIntent(MainActivity.INTENT_OPEN_DOWNLOADED_VIDEO) {
+            putInt(MainActivity.KEY_OFFLINE_VIDEO_ID, 0)
+        }
+        handleIntent(offlineIntent)
+        assertTrue(offlineIntent.getBooleanExtra("com.xtrakick.app.EXTRA_INTENT_HANDLED", false))
+    }
+
+    @Test fun downloadedVideoIntentAcceptsPrimitiveOfflineVideoId() {
+        val primitiveIntent = Intent(MainActivity.INTENT_OPEN_DOWNLOADED_VIDEO)
+            .putExtra(MainActivity.KEY_OFFLINE_VIDEO_ID, 42)
+        assertEquals(42, MainActivity.parseOfflineVideoId(primitiveIntent))
+
+        val legacyIntent = Intent(MainActivity.INTENT_OPEN_DOWNLOADED_VIDEO)
+            .putExtra(MainActivity.KEY_VIDEO, OfflineVideo(url = "/storage/a.mp4", name = "VOD").apply { id = 99 })
+        assertEquals(99, MainActivity.parseOfflineVideoId(legacyIntent))
+
+        val zeroIntent = Intent(MainActivity.INTENT_OPEN_DOWNLOADED_VIDEO)
+            .putExtra(MainActivity.KEY_OFFLINE_VIDEO_ID, 0)
+        assertNull(MainActivity.parseOfflineVideoId(zeroIntent))
+        handleIntent(zeroIntent)
+    }
+
+    @Test fun liveNotificationHydrationPopulatesStreamMetadataAndCanonicalChannelId() {
+        val intent = Intent(MainActivity.INTENT_LIVE_NOTIFICATION)
+            .putExtra(MainActivity.KEY_CHANNEL_LOGIN, "streamer")
+            .putExtra(MainActivity.KEY_CHANNEL_NAME, "Streamer")
+            .putExtra(MainActivity.KEY_CHANNEL_ID, "1267209")
+        val stream = MainActivity.parseLiveNotificationStream(intent)
+        assertNotNull(stream)
+
+        val livestream = KickChannelLivestream(
+            id = 125354542L,
+            createdAt = "2026-12-08T10:00:00Z",
+            title = "Ranked grind",
+            viewerCount = 4321,
+            thumbnail = KickThumbnail(url = "https://images.example/thumb.jpg"),
+            category = KickCategory(id = 15L, name = "Just Chatting", slug = "just-chatting"),
+            tags = listOf("English", "Competitive"),
+        )
+        val hydrated = MainActivity.hydrateLiveNotificationStream(stream!!, canonicalChannelId = "1225149", livestream = livestream)
+
+        assertEquals("1225149", hydrated.channelId)
+        assertEquals("125354542", hydrated.id)
+        assertEquals("Ranked grind", hydrated.title)
+        assertEquals(4321, hydrated.viewerCount)
+        assertEquals("https://images.example/thumb.jpg", hydrated.thumbnailUrl)
+        assertEquals("2026-12-08T10:00:00Z", hydrated.startedAt)
+        assertEquals("15", hydrated.gameId)
+        assertEquals("Just Chatting", hydrated.gameName)
+        assertEquals("just-chatting", hydrated.gameSlug)
+        assertEquals(listOf("English", "Competitive"), hydrated.tags)
+    }
+
+    @Test fun liveNotificationHydrationDoesNotReuseUnverifiedBroadcasterId() {
+        val stream = Stream(
+            channelId = "1267209",
+            channelLogin = "streamer",
+            profileImageUrl = "https://images.example/avatar.jpg",
+        )
+
+        val hydrated = MainActivity.hydrateLiveNotificationStream(stream, canonicalChannelId = null, livestream = null)
+
+        assertNull(hydrated.channelId)
+        assertEquals(stream.channelLogin, hydrated.channelLogin)
+        assertEquals(stream.profileImageUrl, hydrated.profileImageUrl)
+    }
+
     @Test fun mediaButtonReceiverReadsAndroid13KeyEventsSafely() {
         val context = RuntimeEnvironment.getApplication()
         MediaButtonReceiver().onReceive(context, roundTrip(Intent(Intent.ACTION_MEDIA_BUTTON).putExtra(
@@ -405,6 +503,60 @@ class MainActivityIntentTest {
             Intent.CREATOR.createFromParcel(parcel).apply { setExtrasClassLoader(Stream::class.java.classLoader) }
         } finally {
             parcel.recycle()
+        }
+    }
+
+    private fun corruptStreamParcelableIntent(
+        action: String,
+        configureExtras: Bundle.() -> Unit = {},
+    ): Intent {
+        val sourceName = Stream::class.java.name
+        val replacementName = sourceName.dropLast(6) + "Stale0"
+        val sourceIntent = Intent(action).apply {
+            putExtras(Bundle().apply {
+                configureExtras()
+                putParcelable(MainActivity.KEY_VIDEO, Stream(channelLogin = "channel"))
+            })
+        }
+        val parcel = Parcel.obtain()
+        val bytes = try {
+            sourceIntent.writeToParcel(parcel, 0)
+            parcel.marshall()
+        } finally {
+            parcel.recycle()
+        }
+        var replaced = false
+        for (charset in listOf(Charsets.UTF_16LE, Charsets.UTF_8)) {
+            val needle = sourceName.toByteArray(charset)
+            val replacement = replacementName.toByteArray(charset)
+            var index = 0
+            while (index <= bytes.size - needle.size) {
+                var match = true
+                for (offset in needle.indices) {
+                    if (bytes[index + offset] != needle[offset]) {
+                        match = false
+                        break
+                    }
+                }
+                if (match) {
+                    System.arraycopy(replacement, 0, bytes, index, replacement.size)
+                    replaced = true
+                    index += needle.size
+                } else {
+                    index++
+                }
+            }
+        }
+        assertTrue("Expected parcel bytes to contain $sourceName", replaced)
+        val corruptParcel = Parcel.obtain()
+        return try {
+            corruptParcel.unmarshall(bytes, 0, bytes.size)
+            corruptParcel.setDataPosition(0)
+            Intent.CREATOR.createFromParcel(corruptParcel).apply {
+                setExtrasClassLoader(Stream::class.java.classLoader)
+            }
+        } finally {
+            corruptParcel.recycle()
         }
     }
 

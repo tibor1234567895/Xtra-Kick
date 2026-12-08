@@ -27,6 +27,15 @@ NATIVE_LIBRARIES = {"lib/x86_64/libplayercore.so", "lib/x86_64/libglide-webp.so"
 APP_PATTERN = re.compile(r"(?<![\w.])" + re.escape(APP_PACKAGE) + r"(?=[\s:/,\]]|$)")
 LOG_LIMIT = 64 * 1024
 PNG_LIMIT = 2 * 1024 * 1024
+TRANSIENT_ADB_ERROR = re.compile(
+    r"(?:error:\s*closed|device\s+(?:'[^']+'\s+)?not\s+found|device\s+offline|protocol\s+fault|connection\s+reset)",
+    re.IGNORECASE,
+)
+
+
+def is_transient_adb_failure(result):
+    output = decoded(result.stdout).strip()
+    return bool(TRANSIENT_ADB_ERROR.search(output) or (result.returncode == 255 and not output))
 
 
 class InfrastructureFailure(Exception):
@@ -216,8 +225,33 @@ class Emulator:
     def shell(self, *args, timeout=30):
         return self.adb("shell", shlex.join(map(str, args)), timeout=timeout)
 
+    def wait_for_device(self, timeout=30):
+        try:
+            return self.adb("wait-for-device", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return subprocess.CompletedProcess(
+                [*self.command, "wait-for-device"], 124, b"ADB wait-for-device timed out."
+            )
+
+    def shell_with_retry(self, *args, timeout=30):
+        for attempt in range(3):
+            try:
+                result = self.shell(*args, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if attempt == 2:
+                    raise
+            else:
+                if result.returncode == 0 or attempt == 2 or not is_transient_adb_failure(result):
+                    return result
+            time.sleep(2)
+            self.wait_for_device(timeout=30)
+
     def read(self, *args, timeout=30):
-        return checked(self.shell(*args, timeout=timeout), " ".join(map(str, args)))
+        # A transport failure can arrive after a mutation committed (e.g. iptables -A).
+        # Only repeat queries; replaying writes can duplicate rules or mask failures.
+        query = args[0] in {"getprop", "id", "grep", "date", "dumpsys", "logcat"}
+        command = self.shell_with_retry if query else self.shell
+        return checked(command(*args, timeout=timeout), " ".join(map(str, args)))
 
     def verify(self, api, page_size):
         self.configuration = {
@@ -234,7 +268,7 @@ class Emulator:
             raise InfrastructureFailure("Emulator primary ABI must be x86_64.")
         # Prefer getconf PAGE_SIZE so emulated 16 KB x86_64 images (google_apis_ps16k) report 16384
         # rather than the underlying 4 KB x86_64 kernel page size; fall back to smaps on API 26-28.
-        page_result = self.shell("getconf", "PAGE_SIZE")
+        page_result = self.shell_with_retry("getconf", "PAGE_SIZE")
         raw_page = decoded(page_result.stdout).strip()
         if page_result.returncode == 0 and raw_page.isdecimal():
             self.configuration["device_page_size"] = raw_page
@@ -261,19 +295,40 @@ class Emulator:
     def go_offline(self, cleanup):
         if self.read("id", "-u") != "0":
             last_error = None
+            not_rootable = False
             for attempt in range(3):
-                root = self.adb("root")
-                if root.returncode == 0:
-                    checked(self.adb("wait-for-device", timeout=45), "Reconnecting after adb root")
-                    break
-                last_error = decoded(root.stdout).strip()
+                try:
+                    root = self.adb("root")
+                except subprocess.TimeoutExpired:
+                    not_rootable = False
+                    last_error = "ADB timed out switching adbd to root."
+                else:
+                    if root.returncode == 0:
+                        wait = self.wait_for_device(timeout=45)
+                        if wait.returncode == 0:
+                            try:
+                                uid = self.read("id", "-u")
+                            except (InfrastructureFailure, subprocess.TimeoutExpired) as error:
+                                not_rootable = False
+                                last_error = str(error)
+                            else:
+                                if uid == "0":
+                                    break
+                                not_rootable = True
+                                last_error = None
+                        else:
+                            not_rootable = False
+                            last_error = decoded(wait.stdout).strip()
+                    else:
+                        not_rootable = False
+                        last_error = decoded(root.stdout).strip()
                 if attempt < 2:
                     time.sleep(2)
-                    self.adb("wait-for-device", timeout=30)
+                    self.wait_for_device(timeout=30)
             else:
+                if not_rootable:
+                    raise InfrastructureFailure("A rootable AOSP or Google APIs image is required for network isolation.")
                 raise InfrastructureFailure(f"Rooting disposable emulator failed: {redacted(last_error or '')[:500]}")
-            if self.read("id", "-u") != "0":
-                raise InfrastructureFailure("A rootable AOSP or Google APIs image is required for network isolation.")
             cleanup.callback(self.cleanup, self.adb, "unroot")
         # Suppress Android's first-time fullscreen "Viewing full screen / GOT IT" overlay.
         self.shell("settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
@@ -294,8 +349,11 @@ class Emulator:
         self.configuration["network"] = "Wi-Fi and cellular disabled, non-loopback egress rejected"
 
     def ensure_clean(self, package):
-        path = self.shell("pm", "path", package)
-        if "package:" in decoded(path.stdout):
+        path = self.shell_with_retry("pm", "path", package)
+        output = decoded(path.stdout)
+        if path.returncode != 0 and is_transient_adb_failure(path):
+            raise InfrastructureFailure(f"pm path {package} failed: {redacted(output)[:500]}")
+        if "package:" in output:
             raise InfrastructureFailure(f"{package} is already installed. Use a clean disposable emulator.")
 
     def install(self, path, package, version, cleanup, replace=False):
@@ -309,19 +367,23 @@ class Emulator:
             except subprocess.TimeoutExpired:
                 if attempt < 2:
                     time.sleep(3)
-                    self.adb("wait-for-device", timeout=30)
+                    self.wait_for_device(timeout=30)
                     continue
                 self.results.append(("install " + path.name, "ADB install timed out."))
                 raise InfrastructureFailure(f"ADB timed out installing {path.name}.")
             output = decoded(result.stdout)
             if not result.returncode and "Success" in output.splitlines():
                 break
+            if "INSTALL_FAILED_ALREADY_EXISTS" in output and attempt > 0 and not replace:
+                info = self.read("dumpsys", "package", package)
+                if re.search(rf"\bversionCode={version}\b", info):
+                    break
             if "INSTALL_FAILED_" in output and "INSUFFICIENT_STORAGE" not in output:
                 self.results.append(("install " + path.name, output))
                 raise TestFailure(f"Android rejected {path.name}.")
             if attempt < 2:
                 time.sleep(3)
-                self.adb("wait-for-device", timeout=30)
+                self.wait_for_device(timeout=30)
                 continue
             self.results.append(("install " + path.name, output))
             raise InfrastructureFailure(f"ADB could not install {path.name}.")

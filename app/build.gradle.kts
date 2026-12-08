@@ -345,6 +345,8 @@ dependencies {
 
     implementation(libs.hilt)
     ksp(libs.hilt.compiler)
+    // Hilt's processor must read metadata emitted by the selected Kotlin compiler.
+    ksp(libs.kotlin.metadata.jvm)
     implementation(libs.hilt.work)
     ksp(libs.hilt.extension.compiler)
 

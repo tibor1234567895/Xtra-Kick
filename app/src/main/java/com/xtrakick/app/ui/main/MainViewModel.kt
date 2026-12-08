@@ -86,20 +86,20 @@ class MainViewModel @Inject constructor(
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { fcmSyncManager.get().syncSubscriptions() }
+            val _ = runCatching { fcmSyncManager.get().syncSubscriptions() }
         }
         // Warm the account muted-users list at app launch so account-level mutes
         // (e.g. made on the web) are already filtering before any chat connects.
         viewModelScope.launch {
             if (kickRepository.hasKickAccountFollowCapability()) {
-                runCatching { kickAccountMutedUsersStore.refreshIfStale() }
+                val _ = runCatching { kickAccountMutedUsersStore.refreshIfStale() }
             }
         }
     }
 
     fun syncFcmSubscriptions() {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching { fcmSyncManager.get().syncSubscriptions() }
+            val _ = runCatching { fcmSyncManager.get().syncSubscriptions() }
         }
     }
 

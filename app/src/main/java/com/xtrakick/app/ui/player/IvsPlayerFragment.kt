@@ -35,6 +35,7 @@ import com.xtrakick.app.util.getAlertDialogBuilder
 import java.util.Locale
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.NetworkMonitor
+import com.xtrakick.app.util.UsagePing
 import com.xtrakick.app.util.prefs
 
 @OptIn(UnstableApi::class)
@@ -1397,6 +1398,7 @@ class IvsPlayerFragment : PlayerFragment() {
 
     override fun close() {
         super.close()
+        UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
         if (isAdded && (viewModel.quality == CHAT_ONLY_QUALITY || playbackService == null)) {
             savePosition()
         }
@@ -1578,22 +1580,18 @@ class IvsPlayerFragment : PlayerFragment() {
         networkLossGraceRunnable = null
     }
 
-    private fun isStreamOfflineError(exception: PlayerException): Boolean {
-        val msg = exception.errorMessage.orEmpty()
-        val errorType = exception.errorType.name
-        return exception.code == 404 ||
-            msg.contains("404") ||
-            msg.contains("ErrorNotAvailable", ignoreCase = true) ||
-            msg.contains("Failed to load playlist", ignoreCase = true) ||
-            errorType.contains("MasterPlaylist", ignoreCase = true) ||
-            errorType.contains("ErrorNotAvailable", ignoreCase = true) ||
-            errorType.contains("NOT_AVAILABLE", ignoreCase = true)
-    }
+    private fun isStreamOfflineError(exception: PlayerException): Boolean =
+        KickLivePlayback.isIvsStreamOfflineError(
+            code = exception.code,
+            errorTypeName = exception.errorType.name,
+            errorMessage = exception.errorMessage,
+        )
 
     private fun handleIvsStreamOffline() {
         if (!isAdded) return
         recoveryInProgress = false
         sameUrlRetryAttempted = false
+        UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
         playbackService?.stopPlayback()
         if (!reloadIvsLiveStreamWithFreshUrl("offline check")) {
             // A playlist load failure while offline is a connection loss, not the stream ending.
@@ -1635,6 +1633,11 @@ class IvsPlayerFragment : PlayerFragment() {
         sameUrlRetryAttempted = false
         playbackService?.stopPlayback()
         val isOffline = networkMonitor.networkType.value == NetworkMonitor.NetworkType.NONE
+        if (isOffline) {
+            UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
+        } else {
+            context?.let { UsagePing.notePlaybackError(it, KickLivePlayback.ENGINE_IVS) }
+        }
         showOfflineOverlay(if (isOffline) R.string.no_connection else R.string.stream_ended)
     }
 

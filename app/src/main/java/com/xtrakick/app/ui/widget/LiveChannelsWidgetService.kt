@@ -156,10 +156,10 @@ class LiveChannelsRemoteViewsFactory(
 
         val fillInIntent = Intent().apply {
             action = MainActivity.INTENT_LIVE_NOTIFICATION
-            putExtra(MainActivity.KEY_VIDEO, stream)
-            putExtra("stream_channel_login", stream.channelLogin)
-            putExtra("channel_name", stream.channelName)
-            putExtra("stream_source", stream.source ?: AppConstants.KICK)
+            putExtra(MainActivity.KEY_CHANNEL_LOGIN, stream.channelLogin)
+            putExtra(MainActivity.KEY_CHANNEL_ID, stream.channelId)
+            putExtra(MainActivity.KEY_CHANNEL_NAME, stream.channelName)
+            putExtra(MainActivity.KEY_STREAM_SOURCE, stream.source ?: AppConstants.KICK)
         }
         views.setOnClickFillInIntent(R.id.widgetItemContainer, fillInIntent)
 

@@ -50,7 +50,7 @@ object CrashReports {
 
     fun capture(context: Context, throwable: Throwable) {
         if (BuildConfig.DEBUG || !enabled(context)) return
-        runCatching {
+        val _ = runCatching {
             val processAbis = if (Process.is64Bit()) setOf("arm64-v8a", "x86_64") else setOf("armeabi-v7a", "x86")
             val abi = Build.SUPPORTED_ABIS.firstOrNull { it in processAbis } ?: "unknown"
             val liveEnginePreference = when (context.prefs().getString(AppConstants.PLAYER_KICK_LIVE_ENGINE, KickLivePlayback.ENGINE_IVS)) {

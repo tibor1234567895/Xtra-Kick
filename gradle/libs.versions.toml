@@ -13,10 +13,10 @@ documentfile = "1.1.0"
 fragment = "1.9.1"
 glide = "5.0.10"
 glide-webpdecoder = "2.8.5.0.9"
-hilt = "2.60.1"
+hilt = "2.61"
 hilt-extensions = "1.4.0"
-kotlin = "2.4.21"
-ksp = "2.3.14"
+kotlin = "2.5.0"
+ksp = "2.3.15"
 lifecycle = "2.11.0"
 markwon = "4.6.2"
 material = "1.14.0"
@@ -60,6 +60,7 @@ hilt = { module = "com.google.dagger:hilt-android", version.ref = "hilt" }
 hilt-compiler = { module = "com.google.dagger:hilt-compiler", version.ref = "hilt" }
 hilt-extension-compiler = { module = "androidx.hilt:hilt-compiler", version.ref = "hilt-extensions" }
 hilt-work = { module = "androidx.hilt:hilt-work", version.ref = "hilt-extensions" }
+kotlin-metadata-jvm = { module = "org.jetbrains.kotlin:kotlin-metadata-jvm", version.ref = "kotlin" }
 lifecycle-viewmodel = { module = "androidx.lifecycle:lifecycle-viewmodel", version.ref = "lifecycle" }
 markwon-core = { module = "io.noties.markwon:core", version.ref = "markwon" }
 markwon-linkify = { module = "io.noties.markwon:linkify", version.ref = "markwon" }

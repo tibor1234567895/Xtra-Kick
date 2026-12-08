@@ -48,6 +48,7 @@ import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.KickApiHelper
+import com.xtrakick.app.util.UsagePing
 import com.xtrakick.app.util.getAlertDialogBuilder
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
@@ -158,7 +159,7 @@ class Media3Fragment : PlayerFragment() {
 
     override fun onStart() {
         super.onStart()
-        screenOffResumeFuture?.let { runCatching { MediaController.releaseFuture(it) } }
+        screenOffResumeFuture?.let { val _ = runCatching { MediaController.releaseFuture(it) } }
         screenOffResumeFuture = null
 
         surfaceHolderCallback?.let { binding.playerSurface.holder.removeCallback(it) }
@@ -518,6 +519,7 @@ class Media3Fragment : PlayerFragment() {
                                                     }
                                                 }
                                                 responseCode == 403 -> {
+                                                    UsagePing.notePlaybackError(context, KickLivePlayback.ENGINE_EXO_ONLY)
                                                     Toast.makeText(context, R.string.player_error, Toast.LENGTH_LONG).show()
                                                 }
                                                 else -> {
@@ -564,7 +566,8 @@ class Media3Fragment : PlayerFragment() {
                                                     playVideo(true, player?.currentPosition)
                                                 }
                                                 responseCode == 403 -> {
-                                                    Toast.makeText(context, R.string.video_subscribers_only, Toast.LENGTH_LONG).show()
+                                                    UsagePing.notePlaybackError(context, KickLivePlayback.ENGINE_EXO_ONLY)
+                                                    Toast.makeText(context, R.string.player_error, Toast.LENGTH_LONG).show()
                                                 }
                                                 else -> {
                                                     Toast.makeText(context, R.string.player_error, Toast.LENGTH_SHORT).show()
@@ -588,7 +591,7 @@ class Media3Fragment : PlayerFragment() {
                             // the player idle with a frozen screen.
                             viewLifecycleOwner.lifecycleScope.launch {
                                 delay(1500L)
-                                runCatching { player?.prepare() }
+                                val _ = runCatching { player?.prepare() }
                             }
                         }
                     }
@@ -1505,6 +1508,7 @@ class Media3Fragment : PlayerFragment() {
 
     override fun close() {
         super.close()
+        UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_EXO_ONLY)
         clearFreezeFrame()
         if (videoType != STREAM || viewModel.quality == CHAT_ONLY_QUALITY || player?.isConnected != true) {
             savePosition()
@@ -1626,7 +1630,7 @@ class Media3Fragment : PlayerFragment() {
                 appContext,
                 SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
             ).buildAsync()
-            screenOffResumeFuture?.let { runCatching { MediaController.releaseFuture(it) } }
+            screenOffResumeFuture?.let { val _ = runCatching { MediaController.releaseFuture(it) } }
             screenOffResumeFuture = future
             future.addListener({
                 try {
@@ -1642,7 +1646,7 @@ class Media3Fragment : PlayerFragment() {
                                 }.build()
                         }
                         controller.playWhenReady = true
-                        runCatching { controller.prepare() }
+                        val _ = runCatching { controller.prepare() }
                         viewModel.resume = false
                     }
                 } catch (_: Exception) {
@@ -1657,7 +1661,7 @@ class Media3Fragment : PlayerFragment() {
         surfaceHolderCallback?.let { bindingOrNull?.playerSurface?.holder?.removeCallback(it) }
         surfaceHolderCallback = null
         super.onDestroyView()
-        screenOffResumeFuture?.let { runCatching { MediaController.releaseFuture(it) } }
+        screenOffResumeFuture?.let { val _ = runCatching { MediaController.releaseFuture(it) } }
         screenOffResumeFuture = null
         player?.let {
             if (it.isConnected) {

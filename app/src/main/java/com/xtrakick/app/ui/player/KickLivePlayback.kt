@@ -11,6 +11,7 @@ import kotlin.math.roundToInt
 object KickLivePlayback {
     const val ENGINE_EXO_ONLY = "exo_only"
     const val ENGINE_IVS = "ivs_kick_live"
+    private val HTTP_404_REGEX = Regex("""\b404\b""")
 
     fun shouldUseIvs(streamSource: String?, enginePreference: String?, forceStandardEngine: Boolean): Boolean {
         return !forceStandardEngine &&
@@ -321,6 +322,16 @@ object KickLivePlayback {
         targetIndex: Int,
     ): Boolean {
         return isVideoDisabled || currentOverrideTrackIndices != listOf(targetIndex)
+    }
+
+    fun isIvsStreamOfflineError(code: Int, errorTypeName: String?, errorMessage: String?): Boolean {
+        val msg = errorMessage.orEmpty()
+        val errorType = errorTypeName.orEmpty()
+        return code == 404 ||
+            HTTP_404_REGEX.containsMatchIn(msg) ||
+            msg.contains("ErrorNotAvailable", ignoreCase = true) ||
+            errorType.contains("ErrorNotAvailable", ignoreCase = true) ||
+            errorType.contains("NOT_AVAILABLE", ignoreCase = true)
     }
 
     @androidx.annotation.VisibleForTesting

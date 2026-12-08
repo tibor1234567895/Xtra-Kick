@@ -337,7 +337,7 @@ class StreamDownloadWorker @AssistedInject constructor(
         } catch (e: Throwable) {
             Log.e("StreamDownloadWorker", "Stream download failed: ${e.message}", e)
             DiagnosticLogger.e("StreamDownloadWorker", "Stream download failed: ${e.message}", e)
-            runCatching {
+            val _ = runCatching {
                 offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_PENDING })
             }
             return Result.failure()
@@ -468,7 +468,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                         val filesDir = context.filesDir.path
                         File(filesDir, "thumbnails").mkdirs()
                         val filePath = filesDir + File.separator + "thumbnails" + File.separator + streamId
-                        runCatching {
+                        val _ = runCatching {
                             val (status, bytes) = NetworkUtils.fetchBytesRaw(
                                 httpEngine = httpEngine,
                                 cronetEngine = cronetEngine,

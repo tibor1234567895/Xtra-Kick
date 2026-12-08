@@ -37,7 +37,7 @@ object BatteryOptimizationHelper {
             .setMessage(R.string.battery_optimization_message)
             .setNegativeButton(R.string.battery_optimization_later, null)
             .setPositiveButton(R.string.battery_optimization_open_settings) { _, _ ->
-                runCatching {
+                val _ = runCatching {
                     context.startActivity(
                         Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

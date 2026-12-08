@@ -240,9 +240,9 @@ class LoginActivity : BaseStateActivity() {
 
     private fun disposeLoginWebView(webView: WebView) {
         loginWebView = null
-        runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
-        runCatching { webView.stopLoading() }
-        runCatching { webView.destroy() }
+        val _ = runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+        val _ = runCatching { webView.stopLoading() }
+        val _ = runCatching { webView.destroy() }
     }
 
     private fun revealWebView(webView: WebView) {

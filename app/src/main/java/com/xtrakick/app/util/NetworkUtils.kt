@@ -63,7 +63,7 @@ object NetworkUtils {
         val callback = object : Continuation<T> {
             override val context = EmptyCoroutineContext
             override fun resumeWith(result: Result<T>) {
-                result.fold(deferred::complete, deferred::completeExceptionally)
+                val _ = result.fold(deferred::complete, deferred::completeExceptionally)
             }
         }
         ensureActive()

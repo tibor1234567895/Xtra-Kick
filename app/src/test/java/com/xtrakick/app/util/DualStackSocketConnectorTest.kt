@@ -1,5 +1,6 @@
 package com.xtrakick.app.util
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -14,6 +15,7 @@ import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketAddress
 import java.net.SocketException
+import java.util.concurrent.CopyOnWriteArrayList
 
 class DualStackSocketConnectorTest {
 
@@ -127,7 +129,9 @@ class DualStackSocketConnectorTest {
     @Test
     fun happyEyeballsFallsBackToIpv4WhenIpv6Hangs() = runBlocking {
         val candidates = listOf(ipv6Public1, ipv4Public1)
-        val socketsCreated = mutableListOf<TestSocket>()
+        val socketsCreated = CopyOnWriteArrayList<TestSocket>()
+        val ipv6Started = CompletableDeferred<Unit>()
+        val ipv6Closed = CompletableDeferred<Unit>()
 
         val winner = DualStackSocketConnector.connect(
             host = "realtime.us-east-1.platform.kick.com",
@@ -137,13 +141,12 @@ class DualStackSocketConnectorTest {
             addressResolver = { candidates },
             hasRoutableIpv6Provider = { true },
             socketFactory = {
-                val s = TestSocket { target ->
+                val s = TestSocket(onCloseHook = { ipv6Closed.complete(Unit) }) { target ->
                     if (target == ipv6Public1) {
-                        // Simulate hanging IPv6 (like GlassWire dropping SYN packets)
-                        delay(2000L)
+                        ipv6Started.complete(Unit)
+                        ipv6Closed.await()
                     } else {
-                        // Fast IPv4 connection
-                        delay(10L)
+                        ipv6Started.await()
                     }
                 }
                 socketsCreated.add(s)
@@ -220,6 +223,7 @@ class DualStackSocketConnectorTest {
     }
 
     private class TestSocket(
+        private val onCloseHook: () -> Unit = {},
         private val onConnectHook: suspend (InetAddress) -> Unit = {}
     ) : Socket() {
         var connectedAddress: InetAddress? = null
@@ -250,6 +254,7 @@ class DualStackSocketConnectorTest {
                 closed = true
                 connected = false
             }
+            onCloseHook()
         }
     }
 }

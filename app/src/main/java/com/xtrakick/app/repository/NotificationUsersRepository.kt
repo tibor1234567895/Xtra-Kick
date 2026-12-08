@@ -80,7 +80,7 @@ class NotificationUsersRepository @Inject constructor(
         metadataCache[trimmedId] = meta
         metadataCache[lowerLogin] = meta
         val prefs = metadataPrefs ?: return
-        runCatching {
+        val _ = runCatching {
             val json = JSONObject().apply {
                 put("id", trimmedId)
                 put("login", trimmedLogin)
@@ -156,7 +156,7 @@ class NotificationUsersRepository @Inject constructor(
 
         notificationUsersDao.insert(NotificationUser(canonicalId))
         if (syncFcm) {
-            runCatching { fcmSyncManager.get().syncSubscriptions() }
+            val _ = runCatching { fcmSyncManager.get().syncSubscriptions() }
         }
         canonicalId
     }
@@ -222,7 +222,7 @@ class NotificationUsersRepository @Inject constructor(
             notificationUsersDao.insertList(missing.map { NotificationUser(it) })
         }
         if (syncFcm) {
-            runCatching { fcmSyncManager.get().syncSubscriptions() }
+            val _ = runCatching { fcmSyncManager.get().syncSubscriptions() }
         }
         missing.size
     }
@@ -256,7 +256,7 @@ class NotificationUsersRepository @Inject constructor(
         val users = channelIds.map { NotificationUser(it) }
         notificationUsersDao.replaceAll(users)
         if (syncFcm) {
-            runCatching { fcmSyncManager.get().syncSubscriptions() }
+            val _ = runCatching { fcmSyncManager.get().syncSubscriptions() }
         }
     }
 
@@ -431,7 +431,7 @@ class NotificationUsersRepository @Inject constructor(
         context?.prefs()?.edit()?.putBoolean(AppConstants.NOTIFICATION_KEYS_MIGRATED, true)?.apply()
 
         if (changed) {
-            runCatching { fcmSyncManager.get().syncSubscriptions() }
+            val _ = runCatching { fcmSyncManager.get().syncSubscriptions() }
         }
     }
 

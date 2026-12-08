@@ -205,7 +205,7 @@ class DebugSettingsFragment : MaterialPreferenceFragment() {
         val cronet = app?.isCronetAvailable() == true
         findPreference<ListPreference>(AppConstants.NETWORK_LIBRARY)?.apply {
             setOnPreferenceChangeListener { _, _ ->
-                runCatching {
+                val _ = runCatching {
                     @OptIn(coil3.annotation.DelicateCoilApi::class)
                     coil3.SingletonImageLoader.reset()
                 }

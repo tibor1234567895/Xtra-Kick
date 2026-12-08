@@ -24,7 +24,7 @@ class ChatAnimatedFrameSchedulerTest {
                     override fun add(element: View): Boolean = error("Read-only test keys")
                 }
         }
-        assertThrows(NoSuchElementException::class.java) { dirtyViews.keys.toList() }
+        assertThrows(NoSuchElementException::class.java) { val _ = dirtyViews.keys.toList() }
 
         invalidationRunnable(dirtyViews).run()
 

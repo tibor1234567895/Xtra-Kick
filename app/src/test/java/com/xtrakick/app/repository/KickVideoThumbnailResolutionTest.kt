@@ -222,6 +222,7 @@ class KickVideoThumbnailResolutionTest {
 
     @After
     fun tearDown() {
+        repository.cancelBackgroundScopesForTests()
         executor.shutdownNow()
     }
 
@@ -277,7 +278,10 @@ class KickVideoThumbnailResolutionTest {
         assertFalse(requests.any { it.url.host == "web.kick.com" })
 
         val video = repository.getChannelVideosPage("xqc", limit = 5)!!.videos.single { it.id == "140270814" }
-        assertTrue(video.thumbnailUrl.orEmpty().startsWith("https://web.kick.com/api/v1/videos/"))
+        assertTrue(
+            "thumbnail=${video.thumbnailUrl}, requests=${requests.map { it.url.encodedPath }}",
+            video.thumbnailUrl.orEmpty().startsWith("https://web.kick.com/api/v1/videos/"),
+        )
     }
 
     @Test

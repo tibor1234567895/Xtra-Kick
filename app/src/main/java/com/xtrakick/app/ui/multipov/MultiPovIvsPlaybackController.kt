@@ -145,7 +145,7 @@ class MultiPovIvsPlaybackController(
         if (!shouldCrossfade) {
             focusAnimator?.cancel()
             players.forEach { (slotKey, player) ->
-                runCatching { player.setVolume(if (slotKey == focusedKey) volumeFor(slotKey) else 0f) }
+                val _ = runCatching { player.setVolume(if (slotKey == focusedKey) volumeFor(slotKey) else 0f) }
             }
             syncDynamicsProcessing()
             return
@@ -162,12 +162,12 @@ class MultiPovIvsPlaybackController(
             interpolator = DecelerateInterpolator()
             addUpdateListener { anim ->
                 val t = anim.animatedValue as Float
-                runCatching { fromPlayer.setVolume(startFrom * (1f - t)) }
-                runCatching { toPlayer.setVolume(startTo + (targetVol - startTo) * t) }
+                val _ = runCatching { fromPlayer.setVolume(startFrom * (1f - t)) }
+                val _ = runCatching { toPlayer.setVolume(startTo + (targetVol - startTo) * t) }
             }
             doOnEnd {
                 players.forEach { (slotKey, player) ->
-                    runCatching { player.setVolume(if (slotKey == focusedKey) volumeFor(slotKey) else 0f) }
+                    val _ = runCatching { player.setVolume(if (slotKey == focusedKey) volumeFor(slotKey) else 0f) }
                 }
                 syncDynamicsProcessing()
             }
@@ -179,7 +179,7 @@ class MultiPovIvsPlaybackController(
         surfaces[key] = textureView
         if (!textureView.isAvailable) {
             surfaceTextures[key]?.let { retained ->
-                runCatching { textureView.setSurfaceTexture(retained) }
+                val _ = runCatching { textureView.setSurfaceTexture(retained) }
             }
         }
         if (aspectFrame != null) {
@@ -216,7 +216,7 @@ class MultiPovIvsPlaybackController(
         detachTextureSurface(key)
         // Tile is gone for good: drop refs so the framework releases the
         // texture when the view detaches.
-        ivsSurfaces.remove(key)?.let { runCatching { it.release() } }
+        ivsSurfaces.remove(key)?.let { val _ = runCatching { it.release() } }
         surfaceTextures.remove(key)
         surfaceNulled.remove(key)
         aspectFrames.remove(key)
@@ -232,11 +232,11 @@ class MultiPovIvsPlaybackController(
             if (currentUrls[key] == url) {
                 if (focused) focusedKey = key
                 if (focusAnimator?.isRunning != true) {
-                    runCatching { existing.setVolume(if (focused) volumeFor(key) else 0f) }
+                    val _ = runCatching { existing.setVolume(if (focused) volumeFor(key) else 0f) }
                 }
                 applyQualityCap(existing, focused = focused, key = key)
                 if (!sessionPaused && key !in errored && key !in userPaused) {
-                    runCatching { existing.play() }
+                    val _ = runCatching { existing.play() }
                     playRequested.add(key)
                 }
                 if (focused) {
@@ -258,7 +258,7 @@ class MultiPovIvsPlaybackController(
                 if (initialBitrate > 0) {
                     setAutoInitialBitrate(initialBitrate)
                 }
-                runCatching { setVolume(if (focused) volumeFor(key) else 0f) }
+                val _ = runCatching { setVolume(if (focused) volumeFor(key) else 0f) }
             }
             players[key] = player
             currentUrls[key] = url
@@ -271,11 +271,11 @@ class MultiPovIvsPlaybackController(
             surfaces[key]?.let { attachTextureSurface(key, it) }
             onLoadState(key, MultiPovLoadState.Loading)
             if (!sessionPaused && key !in userPaused) {
-                runCatching { player.load(Uri.parse(url)) }
-                runCatching { player.play() }
+                val _ = runCatching { player.load(Uri.parse(url)) }
+                val _ = runCatching { player.play() }
                 playRequested.add(key)
             } else {
-                runCatching { player.load(Uri.parse(url)) }
+                val _ = runCatching { player.load(Uri.parse(url)) }
             }
         } catch (e: Exception) {
             onLoadState(key, MultiPovLoadState.Error(e.message ?: "Failed to start player"))
@@ -396,7 +396,7 @@ class MultiPovIvsPlaybackController(
         return if (key in userPaused || key !in playRequested) {
             userPaused.remove(key)
             errored.remove(key)
-            runCatching { player.play() }
+            val _ = runCatching { player.play() }
             playRequested.add(key)
             true
         } else {
@@ -409,7 +409,7 @@ class MultiPovIvsPlaybackController(
                 isUserInitiated = true,
                 engine = "AmazonIVS",
             )
-            runCatching { player.pause() }
+            val _ = runCatching { player.pause() }
             false
         }
     }
@@ -427,7 +427,7 @@ class MultiPovIvsPlaybackController(
                 isUserInitiated = true,
                 engine = "AmazonIVS",
             )
-            runCatching { player.pause() }
+            val _ = runCatching { player.pause() }
         } else {
             userPaused.remove(key)
             errored.remove(key)
@@ -436,7 +436,7 @@ class MultiPovIvsPlaybackController(
                 resumeAll()
                 return
             }
-            runCatching { player.play() }
+            val _ = runCatching { player.play() }
             playRequested.add(key)
         }
     }
@@ -448,13 +448,13 @@ class MultiPovIvsPlaybackController(
         val v = volume.coerceIn(0f, 1f)
         volumes[key] = v
         if (key == focusedKey) {
-            players[key]?.let { runCatching { it.setVolume(v) } }
+            players[key]?.let { val _ = runCatching { it.setVolume(v) } }
         }
     }
 
     fun seekToLive(key: String?) {
         val player = key?.let { players[it] } ?: return
-        runCatching {
+        val _ = runCatching {
             player.setRebufferToLive(true)
             val duration = player.duration
             if (duration > 0L) {
@@ -513,7 +513,7 @@ class MultiPovIvsPlaybackController(
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
     private fun reinitializeDynamicsProcessing(audioSessionId: Int) {
         releaseDynamicsProcessing()
-        runCatching {
+        val _ = runCatching {
             dynamicsProcessing = DynamicsProcessing(0, audioSessionId, null).apply {
                 for (channelIdx in 0 until channelCount) {
                     for (bandIdx in 0 until getMbcByChannelIndex(channelIdx).bandCount) {
@@ -539,7 +539,7 @@ class MultiPovIvsPlaybackController(
     }
 
     private fun releaseDynamicsProcessing() {
-        runCatching { dynamicsProcessing?.release() }
+        val _ = runCatching { dynamicsProcessing?.release() }
         dynamicsProcessing = null
         dynamicsProcessingAudioSessionId = null
     }
@@ -555,7 +555,7 @@ class MultiPovIvsPlaybackController(
         players.forEach { (key, player) ->
             if (key != focusedKey) {
                 playRequested.remove(key)
-                runCatching { player.pause() }
+                val _ = runCatching { player.pause() }
             }
         }
     }
@@ -564,7 +564,7 @@ class MultiPovIvsPlaybackController(
         if (sessionPaused) return
         players.forEach { (key, player) ->
             if (key != focusedKey && key !in errored && key !in userPaused) {
-                runCatching { player.play() }
+                val _ = runCatching { player.play() }
                 playRequested.add(key)
             }
         }
@@ -580,14 +580,14 @@ class MultiPovIvsPlaybackController(
             engine = "AmazonIVS",
         )
         playRequested.clear()
-        players.values.forEach { runCatching { it.pause() } }
+        players.values.forEach { val _ = runCatching { it.pause() } }
     }
 
     fun resumeAll() {
         if (sessionPaused) return
         players.forEach { (key, player) ->
             if (key !in errored && key !in userPaused) {
-                runCatching { player.play() }
+                val _ = runCatching { player.play() }
                 playRequested.add(key)
             }
         }
@@ -598,17 +598,17 @@ class MultiPovIvsPlaybackController(
         detachTextureSurface(key)
         surfaceNulled.remove(key)
         players.remove(key)?.let { player ->
-            runCatching { player.setSurface(null) }
+            val _ = runCatching { player.setSurface(null) }
             // Release off the main thread; IVS release can block briefly.
-            Thread({ runCatching { player.release() } }, "MultiPovIvsRelease").start()
+            Thread({ val _ = runCatching { player.release() } }, "MultiPovIvsRelease").start()
         }
-        ivsSurfaces.remove(key)?.let { runCatching { it.release() } }
+        ivsSurfaces.remove(key)?.let { val _ = runCatching { it.release() } }
         surfaceTextures.remove(key)?.let { texture ->
             // Retained textures are ours to free, but never under a live attached
             // view — that one releases via the framework path at next detach.
             val view = surfaces[key]
             if (view == null || !view.isAttachedToWindow) {
-                runCatching { texture.release() }
+                val _ = runCatching { texture.release() }
             }
         }
         currentUrls.remove(key)
@@ -634,7 +634,7 @@ class MultiPovIvsPlaybackController(
         playerListeners.clear()
         surfaces.clear()
         aspectFrames.clear()
-        ivsSurfaces.values.forEach { runCatching { it.release() } }
+        ivsSurfaces.values.forEach { val _ = runCatching { it.release() } }
         ivsSurfaces.clear()
         surfaceTextures.clear()
         surfaceNulled.clear()
@@ -662,7 +662,7 @@ class MultiPovIvsPlaybackController(
     private fun assertFocusVolume(key: String, player: Player) {
         // Don't fight an in-flight crossfade — its doOnEnd re-asserts for all.
         if (focusAnimator?.isRunning == true) return
-        runCatching { player.setVolume(if (key == focusedKey) volumeFor(key) else 0f) }
+        val _ = runCatching { player.setVolume(if (key == focusedKey) volumeFor(key) else 0f) }
     }
 
     /**
@@ -681,7 +681,7 @@ class MultiPovIvsPlaybackController(
 
     internal fun reattachNulledSurface(key: String, player: Player) {
         if (surfaceNulled.remove(key)) {
-            ivsSurfaces[key]?.let { surface -> runCatching { player.setSurface(surface) } }
+            ivsSurfaces[key]?.let { surface -> val _ = runCatching { player.setSurface(surface) } }
         }
     }
 
@@ -693,7 +693,7 @@ class MultiPovIvsPlaybackController(
             // Reparent re-attach: the retained texture is still live — swap it
             // back over the empty framework-created one.
             if (runCatching { textureView.setSurfaceTexture(retained) }.isSuccess) {
-                runCatching { surfaceTexture.release() }
+                val _ = runCatching { surfaceTexture.release() }
                 reattachNulledSurface(key, player)
                 return
             }
@@ -705,7 +705,7 @@ class MultiPovIvsPlaybackController(
         }
         detachTextureSurface(key)
         // Superseded by a new texture: drop the old Surface object outright.
-        ivsSurfaces.remove(key)?.let { runCatching { it.release() } }
+        ivsSurfaces.remove(key)?.let { val _ = runCatching { it.release() } }
         surfaceTextures.remove(key)
         surfaceNulled.remove(key)
         try {
@@ -719,7 +719,7 @@ class MultiPovIvsPlaybackController(
 
     private fun detachTextureSurface(key: String) {
         players[key]?.let { player ->
-            runCatching { player.setSurface(null) }
+            val _ = runCatching { player.setSurface(null) }
         }
         // Keep the Surface object: it may still be reusable. Superseded/released
         // entries are dropped by the swap path, detachSurface and releasePlayer.
@@ -739,7 +739,7 @@ class MultiPovIvsPlaybackController(
 
     /** Resume auto quality, capped at [target] only when the slot has a ceiling. */
     private fun resumeAutoQuality(player: Player, focused: Boolean, target: Quality) {
-        runCatching {
+        val _ = runCatching {
             player.setAutoQualityMode(true)
             player.setAutoMaxQuality(if (capHeightForSlot(focused = focused) == null) null else target)
         }
@@ -748,7 +748,7 @@ class MultiPovIvsPlaybackController(
     private fun nudgeQualityToTarget(key: String, player: Player, targetQuality: Quality) {
         cancelQualityNudge(key)
         pendingNudges[key] = targetQuality
-        runCatching { player.setQuality(targetQuality) }
+        val _ = runCatching { player.setQuality(targetQuality) }
         val runnable = Runnable {
             nudgeSafetyRunnables.remove(key)
             if (pendingNudges.remove(key) == targetQuality && players[key] === player) {

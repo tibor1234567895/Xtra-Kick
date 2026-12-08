@@ -106,6 +106,7 @@ import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineScope
@@ -379,14 +380,14 @@ class KickRepository @Inject constructor(
 
     init {
         badgeCacheScope.launch {
-            runCatching { restoreKickBadgeCacheFromDisk() }
+            val _ = runCatching { restoreKickBadgeCacheFromDisk() }
             badgeCacheRestoreBarrier.complete(Unit)
             // must run after the restore: the scrape's TTL check reads the persisted
             // refresh timestamps, and racing the restore made every cold start rescrape
-            runCatching { maybeRefreshKickBadgeCatalogOnAppOpenInBackground() }
+            val _ = runCatching { maybeRefreshKickBadgeCatalogOnAppOpenInBackground() }
         }
         stageAssetPrefetchScope.launch {
-            runCatching { RouletteAnimationAssets.ensureDailyAnimationAssetsCached(context, okHttpClient) }
+            val _ = runCatching { RouletteAnimationAssets.ensureDailyAnimationAssetsCached(context, okHttpClient) }
         }
     }
 
@@ -1222,7 +1223,7 @@ class KickRepository @Inject constructor(
                     val chId = channel.id?.toString() ?: (channel.userId ?: channel.user?.id)?.toString()
                     if (chId != null) {
                         livestreamPrefetchScope.launch {
-                            runCatching { getChannelEventTitle(chId) }
+                            val _ = runCatching { getChannelEventTitle(chId) }
                         }
                     }
                 }
@@ -3325,7 +3326,7 @@ class KickRepository @Inject constructor(
             .distinct()
             .forEach { channelSlug ->
                 livestreamPrefetchScope.launch {
-                    runCatching {
+                    val _ = runCatching {
                         getChannelLivestream(channelSlug, forceRefresh = forceRefresh)
                     }
                 }
@@ -6199,7 +6200,7 @@ class KickRepository @Inject constructor(
         val normalizedSlug = channelSlug.trim().lowercase(Locale.ROOT)
         if (normalizedSlug.isBlank() || getCachedLivePlayback(normalizedSlug) != null) return
         badgeCacheScope.launch {
-            runCatching {
+            val _ = runCatching {
                 getPlaybackUrl(normalizedSlug, forceRefresh = false)
             }
         }
@@ -7521,9 +7522,15 @@ class KickRepository @Inject constructor(
     private fun getKickCookieHeader(): String? {
         val cookieManager = websiteCookieManager() ?: return null
         val headers = sequenceOf("https://kick.com", "https://web.kick.com")
-            .mapNotNull { url -> cookieManager.getCookie(url)?.takeIf { it.isNotBlank() } }
+            .mapNotNull { url -> runCatching { cookieManager.getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() } }
             .toList()
         return AuthStateHelper.selectKickWebsiteCookieHeader(*headers.toTypedArray())
+    }
+
+    internal fun cancelBackgroundScopesForTests() {
+        badgeCacheScope.cancel()
+        livestreamPrefetchScope.cancel()
+        stageAssetPrefetchScope.cancel()
     }
 
     private fun websiteCookieManager(): CookieManager? = try {

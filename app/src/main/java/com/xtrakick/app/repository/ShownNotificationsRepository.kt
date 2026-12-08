@@ -358,7 +358,10 @@ class ShownNotificationsRepository @Inject constructor(
                         Intent(context, MainActivity::class.java).apply {
                             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                             action = MainActivity.INTENT_LIVE_NOTIFICATION
-                            putExtra(MainActivity.KEY_VIDEO, stream)
+                            putExtra(MainActivity.KEY_CHANNEL_LOGIN, stream.channelLogin)
+                            putExtra(MainActivity.KEY_CHANNEL_ID, stream.channelId)
+                            putExtra(MainActivity.KEY_CHANNEL_NAME, stream.channelName)
+                            putExtra(MainActivity.KEY_STREAM_SOURCE, stream.source ?: AppConstants.KICK)
                         },
                         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                     )

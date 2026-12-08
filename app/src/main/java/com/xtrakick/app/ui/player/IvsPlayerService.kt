@@ -820,8 +820,20 @@ class IvsPlayerService : Service() {
 
                 override fun onError(exception: PlayerException) {
                     if (multiPovDelegate == null) stopKickViewerWatch()
-                    if (exception.code != 404) {
-                        UsagePing.notePlaybackError(this@IvsPlayerService)
+                    val isStreamOffline = KickLivePlayback.isIvsStreamOfflineError(
+                        exception.code,
+                        exception.errorType.name,
+                        exception.errorMessage,
+                    )
+                    if (isStreamOffline || !UsagePing.isNetworkAvailable(this@IvsPlayerService)) {
+                        UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
+                    } else {
+                        val willRetry = boundClients > 0 || (playbackRequested && !currentUrl.isNullOrBlank() && retryCount < 2)
+                        if (willRetry) {
+                            UsagePing.notePendingPlaybackError(this@IvsPlayerService, KickLivePlayback.ENGINE_IVS, playbackUsageId)
+                        } else {
+                            UsagePing.notePlaybackError(this@IvsPlayerService, KickLivePlayback.ENGINE_IVS)
+                        }
                     }
                     DiagnosticLogger.logPause(
                         callingContext = this@IvsPlayerService,
@@ -1066,7 +1078,7 @@ class IvsPlayerService : Service() {
                 }
             }
             becomingNoisyReceiver = receiver
-            runCatching {
+            val _ = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     registerReceiver(receiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_NOT_EXPORTED)
                 } else {
@@ -1846,7 +1858,7 @@ class IvsPlayerService : Service() {
     }
 
     private fun stopAfterUnrestorableForegroundStart() {
-        runCatching {
+        val _ = runCatching {
             val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(this, getString(R.string.notification_playback_channel_id))
             } else {
@@ -1893,6 +1905,7 @@ class IvsPlayerService : Service() {
         }
         if (intent.action == ACTION_STOP_PLAYBACK) {
             DiagnosticLogger.i(TAG, "ACTION_STOP_PLAYBACK intent received, stopping service")
+            UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
             stopPlayback()
             return START_NOT_STICKY
         }
@@ -2062,6 +2075,7 @@ class IvsPlayerService : Service() {
         if (multiPovDelegate != null) {
             detachMultiPovSession()
         } else {
+            UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
             stopPlayback()
         }
     }
@@ -2103,7 +2117,7 @@ class IvsPlayerService : Service() {
     }
 
     private fun releaseDynamicsProcessing() {
-        runCatching { dynamicsProcessing?.release() }
+        val _ = runCatching { dynamicsProcessing?.release() }
         dynamicsProcessing = null
         dynamicsProcessingAudioSessionId = null
     }
@@ -2118,7 +2132,7 @@ class IvsPlayerService : Service() {
         isRunning = false
         UsagePing.notePlaybackEnded(KickLivePlayback.ENGINE_IVS)
         UsagePing.noteWatchStopped(this)
-        becomingNoisyReceiver?.let { runCatching { unregisterReceiver(it) } }
+        becomingNoisyReceiver?.let { val _ = runCatching { unregisterReceiver(it) } }
         becomingNoisyReceiver = null
         ioScope.cancel()
         watchOwner.release()
@@ -2138,7 +2152,7 @@ class IvsPlayerService : Service() {
         playerHandler.removeCallbacksAndMessages(null)
         val doomed = player
         player = null
-        servicePlayerListener?.let { listener -> runCatching { doomed?.removeListener(listener) } }
+        servicePlayerListener?.let { listener -> val _ = runCatching { doomed?.removeListener(listener) } }
         servicePlayerListener = null
         doomed?.let(::releasePlayer)
         releasePlaybackLocks()
@@ -2150,7 +2164,7 @@ class IvsPlayerService : Service() {
 
     private fun releasePlayer(target: Player) {
         val deadline = SystemClock.uptimeMillis() + SAFE_RELEASE_WAIT_MS
-        runCatching {
+        val _ = runCatching {
             if (target.state == Player.State.PLAYING || target.state == Player.State.BUFFERING) target.pause()
         }
         playerHandler.post(object : Runnable {
@@ -2162,9 +2176,9 @@ class IvsPlayerService : Service() {
                     playerHandler.postDelayed(this, SAFE_RELEASE_POLL_MS)
                     return
                 }
-                runCatching { target.setSurface(null) }
+                val _ = runCatching { target.setSurface(null) }
                 evictPreloadedSources()
-                runCatching { target.release() }
+                val _ = runCatching { target.release() }
             }
         })
     }
@@ -2255,6 +2269,6 @@ internal fun createVoiceCompressorDynamicsProcessing(audioSessionId: Int, tag: S
         }
     }.onFailure { error ->
         DiagnosticLogger.w(tag, "DynamicsProcessing initialization failed", error)
-        runCatching { created?.release() }
+        val _ = runCatching { created?.release() }
     }.getOrNull()
 }

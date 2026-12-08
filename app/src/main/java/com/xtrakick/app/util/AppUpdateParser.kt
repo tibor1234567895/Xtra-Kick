@@ -141,7 +141,7 @@ internal suspend fun fetchAppUpdateText(okHttpClient: OkHttpClient, url: String)
         if (response.isSuccessful) {
             response.body.string()
         } else {
-            runCatching {
+            val _ = runCatching {
                 DiagnosticLogger.w("AppUpdate", "Update metadata request failed: HTTP ${response.code} (${response.request.url.host})")
             }
             null

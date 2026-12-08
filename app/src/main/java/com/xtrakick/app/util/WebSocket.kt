@@ -65,7 +65,7 @@ class WebSocket(
             try {
                 awaitCancellation()
             } finally {
-                runCatching { socket?.close() }
+                val _ = runCatching { socket?.close() }
             }
         }
         try {
@@ -88,14 +88,14 @@ class WebSocket(
                                 try {
                                     writeControlFrame(OPCODE_PING, byteArrayOf())
                                 } catch (_: Exception) {
-                                    runCatching { socket?.close() }
+                                    val _ = runCatching { socket?.close() }
                                     return@launch
                                 }
                                 val gotPong = withTimeoutOrNull(PONG_TIMEOUT_MS) {
                                     pongChannel.receive()
                                 } != null
                                 if (!gotPong) {
-                                    runCatching { socket?.close() }
+                                    val _ = runCatching { socket?.close() }
                                     return@launch
                                 }
                             }
@@ -185,7 +185,7 @@ class WebSocket(
             transport
         }
 
-        runCatching { finalSocket.tcpNoDelay = true }
+        val _ = runCatching { finalSocket.tcpNoDelay = true }
         val bufferedInput = BufferedInputStream(finalSocket.inputStream, 8192)
         inputStream = bufferedInput
         dataInputStream = DataInputStream(bufferedInput)

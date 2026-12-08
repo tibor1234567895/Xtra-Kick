@@ -573,7 +573,7 @@ class ChatLoadingTest {
         ).apply { isAccessible = true }
         suspend fun receiveMessage(id: String) {
             val message = ChatMessage(id = id, userId = "43", userLogin = "tester", message = "hello")
-            suspendCoroutineUninterceptedOrReturn<Any> { cont ->
+            val _ = suspendCoroutineUninterceptedOrReturn<Any> { cont ->
                 receive.invoke(viewModel, listOf(message), null, false, false, cont)
             }
         }
@@ -1623,7 +1623,7 @@ class ChatLoadingTest {
             color = "#4CFF75",
             badges = listOf(com.xtrakick.app.model.chat.Badge(setId = "kick:subscriber", version = "1", url1x = "https://example.com/sub.png")),
         )
-        suspendCoroutineUninterceptedOrReturn<Any> { cont ->
+        val _ = suspendCoroutineUninterceptedOrReturn<Any> { cont ->
             receive.invoke(viewModel, listOf(ownEcho), null, false, false, cont)
         }
         assertEquals("43|#4CFF75", context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null))
@@ -1808,7 +1808,7 @@ class ChatLoadingTest {
                 systemMsg = "tester subscribed",
             ),
         )
-        suspendCoroutineUninterceptedOrReturn<Any> { cont ->
+        val _ = suspendCoroutineUninterceptedOrReturn<Any> { cont ->
             receive.invoke(viewModel, nonChatEvents, null, false, false, cont)
         }
 
@@ -1883,7 +1883,7 @@ class ChatLoadingTest {
             }
         }
         val loadJob = launch(Dispatchers.IO) {
-            runCatching { viewModel.loadKickChatIdentity("42", "test") }
+            val _ = runCatching { viewModel.loadKickChatIdentity("42", "test") }
         }
         awaitMainUntil { requests.count { it.url.encodedPath == "/api/v2/channels/42/users/43/identity" && it.method == "GET" } >= 2 }
         com.xtrakick.app.util.AuthStateHelper.clearKickAuth(context)

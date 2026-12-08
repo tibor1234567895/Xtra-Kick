@@ -2,12 +2,16 @@ package com.xtrakick.app.ui.player
 
 import android.app.Application
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.os.SystemClock
 import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
@@ -15,6 +19,8 @@ import androidx.media3.session.CommandButton
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionCommands
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
 import androidx.room.Room
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -24,6 +30,9 @@ import com.xtrakick.app.repository.KickOfficialApiClient
 import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.repository.KickRewardsRepository
 import com.xtrakick.app.repository.PlayerRepository
+import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.UsagePing
+import com.xtrakick.app.util.prefs
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -40,14 +49,75 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
 import org.robolectric.util.ReflectionHelpers
+import java.time.Duration
 import java.util.concurrent.Executors
 
 @OptIn(UnstableApi::class)
 @Config(application = Application::class)
 @RunWith(RobolectricTestRunner::class)
 class PlaybackServiceSafetyTest {
+    @Test fun vodForbiddenErrorsCountOnlyWhenRecoveryFails() {
+        val context = RuntimeEnvironment.getApplication()
+        val prefs = context.prefs()
+        val engine = KickLivePlayback.ENGINE_EXO_ONLY
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val capabilities = ShadowNetworkCapabilities.newInstance()
+        Shadows.shadowOf(capabilities).addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        Shadows.shadowOf(capabilities).addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        Shadows.shadowOf(connectivity).setNetworkCapabilities(connectivity.activeNetwork, capabilities)
+        assertTrue(UsagePing.isNetworkAvailable(context))
+        val looper = Shadows.shadowOf(Looper.getMainLooper())
+        fun error(code: Int) = PlaybackException(
+            "HTTP $code",
+            HttpDataSource.InvalidResponseCodeException(
+                code, "Rejected", null, emptyMap(),
+                DataSpec(Uri.parse("https://stream.kick.com/vod/master.m3u8")), byteArrayOf(),
+            ),
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+        )
+        try {
+            for (id in listOf("142429626", "01a214cb-42f8-75cd-b00f-f083ea893dfd")) {
+                prefs.edit().clear().commit()
+                UsagePing.resetInteractionForTests()
+                UsagePing.notePlaybackEnded(engine)
+                val service = Robolectric.buildService(PlaybackService::class.java).get()
+                ReflectionHelpers.setField(service, "videoId", id.toLongOrNull())
+                ReflectionHelpers.setField(service, "currentVideoIdString", id)
+                ReflectionHelpers.setField(service, "playbackUsageId", "vod:$id")
+
+                service.trackPlaybackError(error(403))
+                looper.idleFor(Duration.ofSeconds(5))
+                UsagePing.notePlaybackStarted(context, engine, "vod:$id")
+                looper.idleFor(Duration.ofSeconds(11))
+                assertEquals(0, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+
+                service.trackPlaybackError(error(403))
+                looper.idleFor(Duration.ofSeconds(11))
+                assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0))
+
+                service.trackPlaybackError(error(403))
+                service.trackPlaybackError(error(404))
+                looper.idleFor(Duration.ofSeconds(11))
+                assertEquals(1, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+
+                ReflectionHelpers.setField(service, "background", true)
+                ReflectionHelpers.setField(service, "backgroundPrepareRetryCount", Int.MAX_VALUE)
+                service.trackPlaybackError(error(403))
+                assertEquals(2, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0))
+                looper.idleFor(Duration.ofSeconds(11))
+                assertEquals(2, prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0))
+            }
+        } finally {
+            UsagePing.resetInteractionForTests()
+            UsagePing.notePlaybackEnded(engine)
+            prefs.edit().clear().commit()
+        }
+    }
+
     @Test fun restorePastTheRecordingEndIsCorrectedEvenWithoutAReadyEvent() {
         val service = Robolectric.buildService(PlaybackService::class.java).get()
         val seeks = mutableListOf<Long>()

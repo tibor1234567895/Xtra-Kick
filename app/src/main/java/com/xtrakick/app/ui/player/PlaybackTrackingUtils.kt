@@ -26,7 +26,7 @@ object PlaybackTrackingUtils {
         } catch (_: Exception) {
         }
         scope.launch {
-            runCatching {
+            val _ = runCatching {
                 shownNotificationsRepository.markStreamSessionShown(
                     channelId = channelId,
                     channelLogin = channelLogin,

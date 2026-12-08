@@ -171,10 +171,10 @@ private suspend fun commitApkUpdateSession(context: Context, apk: File) {
             session.commit(PendingIntent.getBroadcast(context, sessionId, callback, pendingIntentFlags).intentSender)
         }
     } catch (error: CancellationException) {
-        runCatching { installer.abandonSession(sessionId) }
+        val _ = runCatching { installer.abandonSession(sessionId) }
         throw error
     } catch (error: Exception) {
-        runCatching { installer.abandonSession(sessionId) }
+        val _ = runCatching { installer.abandonSession(sessionId) }
         throw UpdateInstallException("Could not commit package installer session", error)
     }
 }
@@ -247,7 +247,7 @@ class AppUpdateResultReceiver : BroadcastReceiver() {
                 pendingInstallConfirmation.value = PendingInstallConfirmation(sessionId, Intent(confirmation))
                 return
             }
-            runCatching { context.packageManager.packageInstaller.abandonSession(sessionId) }
+            val _ = runCatching { context.packageManager.packageInstaller.abandonSession(sessionId) }
             DiagnosticLogger.e(
                 "AppUpdate",
                 "Rejected install confirmation: session=$sessionId action=${confirmation?.action} " +

@@ -57,7 +57,7 @@ class NetworkMonitor @Inject constructor(
                 }
             }
         }
-        runCatching {
+        val _ = runCatching {
             val active = connectivityManager.activeNetwork
             if (active != null) {
                 currentNetwork = active
