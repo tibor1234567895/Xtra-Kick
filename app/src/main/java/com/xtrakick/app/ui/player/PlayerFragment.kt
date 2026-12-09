@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.view.animation.Animation
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.view.animation.RotateAnimation
 import android.annotation.SuppressLint
 import android.app.KeyguardManager
@@ -138,6 +139,34 @@ internal fun shouldArmHoldToSpeed(
 ): Boolean = isMaximized && available && !isVideoZoomed && !zoomGestureActive &&
     !offlineOverlayVisible && !scrubbing
 
+internal const val CHAT_STATUS_BAR_SWIPE_ZONE_DP = 24f
+
+internal fun shouldCancelChatForStatusBarSwipe(
+    downX: Float,
+    downY: Float,
+    currentX: Float,
+    currentY: Float,
+    touchSlop: Float,
+): Boolean {
+    val dy = currentY - downY
+    if (dy <= touchSlop) return false
+    val dx = abs(currentX - downX)
+    return dy > dx
+}
+
+internal fun shouldDisarmChatStatusBarSwipe(
+    downX: Float,
+    downY: Float,
+    currentX: Float,
+    currentY: Float,
+    touchSlop: Float,
+): Boolean {
+    val dy = currentY - downY
+    if (dy < -touchSlop) return true
+    val dx = abs(currentX - downX)
+    return dx > touchSlop && dx >= dy
+}
+
 internal fun formatHoldToSpeedLabel(factor: Float): String {
     val text = if (factor % 1f == 0f) factor.toInt().toString() else factor.toString()
     return "${text}x"
@@ -204,7 +233,11 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     private var startTranslationX = 0f
     private var startTranslationY = 0f
     private var statusBarSwipe = false
-    private var chatStatusBarSwipe = false
+    private var chatStatusBarSwipeCandidate = false
+    private var chatStatusBarSwipeCancelled = false
+    private var chatStatusBarSwipePointerId = MotionEvent.INVALID_POINTER_ID
+    private var chatStatusBarSwipeDownX = 0f
+    private var chatStatusBarSwipeDownY = 0f
     private var isAnimating = false
     private var moveAnimation: ViewPropertyAnimator? = null
     protected var useController = true
@@ -1478,24 +1511,95 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 }
                 true
             }
+            val chatStatusBarSwipeZonePx = TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP,
+                CHAT_STATUS_BAR_SWIPE_ZONE_DP,
+                resources.displayMetrics
+            )
+            fun disarmChatStatusBarSwipe() {
+                chatStatusBarSwipeCandidate = false
+                chatStatusBarSwipePointerId = MotionEvent.INVALID_POINTER_ID
+            }
             chatTouchView.setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
-                        chatStatusBarSwipe = !isPortrait && event.y <= 100
+                        chatStatusBarSwipeCandidate = !isPortrait && event.y <= chatStatusBarSwipeZonePx
+                        chatStatusBarSwipeCancelled = false
+                        chatStatusBarSwipePointerId = if (chatStatusBarSwipeCandidate) {
+                            event.getPointerId(0)
+                        } else {
+                            MotionEvent.INVALID_POINTER_ID
+                        }
+                        chatStatusBarSwipeDownX = event.x
+                        chatStatusBarSwipeDownY = event.y
                         chatLinearLayout.dispatchTouchEvent(event)
                     }
-                    MotionEvent.ACTION_MOVE -> {
-                        if (chatStatusBarSwipe) {
-                            chatLinearLayout.dispatchTouchEvent(
-                                MotionEvent.obtain(event).apply {
-                                    action = MotionEvent.ACTION_CANCEL
-                                }
-                            )
-                        } else {
+                    MotionEvent.ACTION_POINTER_DOWN -> {
+                        // System status-bar pull is single-finger; never cancel a multi-touch gesture.
+                        disarmChatStatusBarSwipe()
+                        if (!chatStatusBarSwipeCancelled) {
                             chatLinearLayout.dispatchTouchEvent(event)
                         }
                     }
-                    else -> chatLinearLayout.dispatchTouchEvent(event)
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!chatStatusBarSwipeCancelled) {
+                            val pointerIndex = if (chatStatusBarSwipeCandidate) {
+                                event.findPointerIndex(chatStatusBarSwipePointerId)
+                            } else {
+                                -1
+                            }
+                            if (chatStatusBarSwipeCandidate && pointerIndex < 0) {
+                                disarmChatStatusBarSwipe()
+                                chatLinearLayout.dispatchTouchEvent(event)
+                            } else if (
+                                chatStatusBarSwipeCandidate &&
+                                shouldCancelChatForStatusBarSwipe(
+                                    downX = chatStatusBarSwipeDownX,
+                                    downY = chatStatusBarSwipeDownY,
+                                    currentX = event.getX(pointerIndex),
+                                    currentY = event.getY(pointerIndex),
+                                    touchSlop = touchSlop.toFloat(),
+                                )
+                            ) {
+                                chatStatusBarSwipeCancelled = true
+                                val cancelEvent = MotionEvent.obtain(event).apply {
+                                    action = MotionEvent.ACTION_CANCEL
+                                }
+                                try {
+                                    chatLinearLayout.dispatchTouchEvent(cancelEvent)
+                                } finally {
+                                    cancelEvent.recycle()
+                                }
+                            } else {
+                                if (
+                                    chatStatusBarSwipeCandidate &&
+                                    shouldDisarmChatStatusBarSwipe(
+                                        downX = chatStatusBarSwipeDownX,
+                                        downY = chatStatusBarSwipeDownY,
+                                        currentX = event.getX(pointerIndex),
+                                        currentY = event.getY(pointerIndex),
+                                        touchSlop = touchSlop.toFloat(),
+                                    )
+                                ) {
+                                    disarmChatStatusBarSwipe()
+                                }
+                                chatLinearLayout.dispatchTouchEvent(event)
+                            }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        val wasCancelled = chatStatusBarSwipeCancelled
+                        disarmChatStatusBarSwipe()
+                        chatStatusBarSwipeCancelled = false
+                        if (!wasCancelled) {
+                            chatLinearLayout.dispatchTouchEvent(event)
+                        }
+                    }
+                    else -> {
+                        if (!chatStatusBarSwipeCancelled) {
+                            chatLinearLayout.dispatchTouchEvent(event)
+                        }
+                    }
                 }
                 true
             }
@@ -2584,8 +2688,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     private fun startFollowSpin(view: View) {
         view.clearAnimation()
-        val spin = RotateAnimation(0f, 720f, RotateAnimation.RELATIVE_TO_SELF, 0.5f, RotateAnimation.RELATIVE_TO_SELF, 0.5f)
+        val spin = RotateAnimation(0f, -360f, RotateAnimation.RELATIVE_TO_SELF, 0.5f, RotateAnimation.RELATIVE_TO_SELF, 0.5f)
         spin.duration = 1000L
+        spin.interpolator = LinearInterpolator()
         spin.repeatCount = Animation.INFINITE
         view.startAnimation(spin)
     }

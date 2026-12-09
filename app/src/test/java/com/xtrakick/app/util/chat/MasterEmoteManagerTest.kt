@@ -218,4 +218,96 @@ class MasterEmoteManagerTest {
 
         assertFalse(ran)
     }
+
+    @Test
+    fun stopIdleNowHaltsUnsubscribedMastersImmediatelyWithoutStoppingActiveOnes() {
+        val idleKey = ChatAdapterUtils.ChatImageKey(source = "https://example.com/idle.webp", targetHeight = 32, isEmote = false, isAnimated = true)
+        val activeKey = ChatAdapterUtils.ChatImageKey(source = "https://example.com/active.webp", targetHeight = 32, isEmote = true, isAnimated = true)
+        val idleMaster = MasterEmoteManager.getOrCreateMaster(idleKey, FakeAnimatedDrawable(), 32, 15)
+        val activeMaster = MasterEmoteManager.getOrCreateMaster(activeKey, FakeAnimatedDrawable(), 32, 15)
+        val view = View(RuntimeEnvironment.getApplication())
+
+        idleMaster.subscribe(view)
+        activeMaster.subscribe(view)
+        idleMaster.unsubscribe(view)
+        assertTrue(idleMaster.isRunning)
+
+        MasterEmoteManager.stopIdleNow()
+
+        assertFalse(idleMaster.isRunning)
+        assertTrue(activeMaster.isRunning)
+    }
+
+    @Test
+    fun subscribedProxyRestartsAfterActiveMasterIsEvicted() {
+        val key = ChatAdapterUtils.ChatImageKey("first", 24, true, true)
+        val drawable = FakeAnimatedDrawable()
+        val master = MasterEmoteManager.getOrCreateMaster(key, drawable, 24, 15)
+        val proxy = ProxyEmoteDrawable(master, View(RuntimeEnvironment.getApplication()))
+        proxy.start()
+
+        repeat(100) { index ->
+            MasterEmoteManager.getOrCreateMaster(key.copy(source = "other-$index"), FakeAnimatedDrawable(), 24, 15)
+        }
+        assertNull(MasterEmoteManager.getMaster(key))
+        assertFalse(proxy.isRunning)
+
+        proxy.start()
+        proxy.start()
+        assertTrue(proxy.isRunning)
+        assertSame(master, drawable.callback)
+        proxy.stop()
+        MasterEmoteManager.stopIdleNow()
+        assertEquals(0, master.activeSubscriberCount)
+        assertFalse(master.isRunning)
+    }
+
+    @Test
+    fun staleProxyStopDoesNotUnsubscribeAnotherProxyAfterRelease() {
+        val key = ChatAdapterUtils.ChatImageKey("shared", 24, true, true)
+        val master = MasterEmoteManager.getOrCreateMaster(key, FakeAnimatedDrawable(), 24, 15)
+        val view = View(RuntimeEnvironment.getApplication())
+        val staleProxy = ProxyEmoteDrawable(master, view)
+        staleProxy.start()
+        MasterEmoteManager.clear()
+
+        val currentProxy = ProxyEmoteDrawable(master, view)
+        currentProxy.start()
+        staleProxy.stop()
+        assertEquals(1, master.activeSubscriberCount)
+        assertTrue(currentProxy.isRunning)
+
+        staleProxy.start()
+        currentProxy.stop()
+        assertEquals(1, master.activeSubscriberCount)
+        staleProxy.stop()
+        MasterEmoteManager.stopIdleNow()
+        assertEquals(0, master.activeSubscriberCount)
+        assertFalse(master.isRunning)
+    }
+
+    @Test
+    fun repeatedProxyStartIsIdempotentSoSingleStopAllowsImmediateIdleHalt() {
+        val key = ChatAdapterUtils.ChatImageKey(source = "https://example.com/idempotent.webp", targetHeight = 32, isEmote = true, isAnimated = true)
+        val master = MasterEmoteManager.getOrCreateMaster(key, FakeAnimatedDrawable(), 32, 15)
+        val view = View(RuntimeEnvironment.getApplication())
+        val proxy = ProxyEmoteDrawable(master, view)
+
+        // Calling start() multiple times (e.g. attach + onStart unfreeze) must not double-subscribe.
+        proxy.start()
+        proxy.start()
+        proxy.start()
+        assertEquals(1, master.activeSubscriberCount)
+        assertTrue(master.isRunning)
+
+        // Single stop() (e.g. onStop freeze) drops activeSubscriberCount to 0 and stopIdleNow halts immediately.
+        proxy.stop()
+        assertEquals(0, master.activeSubscriberCount)
+        MasterEmoteManager.stopIdleNow()
+        assertFalse(master.isRunning)
+
+        // Redundant stop() is a safe no-op.
+        proxy.stop()
+        assertEquals(0, master.activeSubscriberCount)
+    }
 }

@@ -22,6 +22,29 @@ class NamePaintImageSpan(
     private var maskCanvas: Canvas? = null
     private val maskPaint = Paint()
     private val maskMode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    private var cachedMaskWidth = -1
+    private var cachedMaskHeight = -1
+    private var cachedYOffset = Float.NaN
+    private var cachedBgColor: Int? = null
+    private var cachedTextSize = Float.NaN
+    private var cachedPaintColor = 0
+    private var cachedTypeface: android.graphics.Typeface? = null
+    private var cachedPaintFlags = 0
+    private var maskDirty = true
+
+    private fun matchesCachedMask(
+        maskWidth: Int,
+        maskHeight: Int,
+        yOffset: Float,
+        paint: Paint,
+    ): Boolean {
+        if (maskDirty || maskBitmap == null) return false
+        val geometryMatches = cachedMaskWidth == maskWidth && cachedMaskHeight == maskHeight && cachedYOffset == yOffset
+        val colorMatches = cachedBgColor == backgroundColor && cachedPaintColor == paint.color
+        val fontMatches = cachedTextSize == paint.textSize && cachedTypeface == paint.typeface &&
+            cachedPaintFlags == paint.flags
+        return geometryMatches && colorMatches && fontMatches
+    }
 
     override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
         if (fm != null) {
@@ -70,31 +93,43 @@ class NamePaintImageSpan(
         drawable.draw(canvas)
         val maskWidth = max(fullWidth - xOffset, 1)
         val maskHeight = max(fullHeight - top, 1)
-        if (maskBitmap?.width != maskWidth || maskBitmap?.height != maskHeight) {
-            maskBitmap = Bitmap.createBitmap(maskWidth, maskHeight, Bitmap.Config.ARGB_8888)
-            maskCanvas = Canvas(requireNotNull(maskBitmap))
-        }
-        val maskBitmap = requireNotNull(maskBitmap)
-        val maskCanvas = requireNotNull(maskCanvas)
-        maskBitmap.eraseColor(android.graphics.Color.TRANSPARENT)
-        maskPaint.set(paint)
-        maskPaint.style = Paint.Style.FILL
-        maskPaint.color = bottomBackgroundColor
-        maskCanvas.drawPaint(maskPaint)
-        backgroundColor?.let {
-            maskPaint.color = it
-            maskCanvas.drawPaint(maskPaint)
-        }
-        maskPaint.color = paint.color
         val yOffset = y.toFloat() - top
-        shadows?.forEach {
-            maskPaint.setShadowLayer(it.radius, it.xOffset, it.yOffset, it.color)
-            maskCanvas.drawText(name, 0f, yOffset, maskPaint)
+        if (!matchesCachedMask(maskWidth, maskHeight, yOffset, paint)) {
+            if (maskBitmap?.width != maskWidth || maskBitmap?.height != maskHeight) {
+                maskBitmap = Bitmap.createBitmap(maskWidth, maskHeight, Bitmap.Config.ARGB_8888)
+                maskCanvas = Canvas(requireNotNull(maskBitmap))
+            }
+            val bitmap = requireNotNull(maskBitmap)
+            val mCanvas = requireNotNull(maskCanvas)
+            bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+            maskPaint.set(paint)
+            maskPaint.alpha = 255
+            maskPaint.style = Paint.Style.FILL
+            maskPaint.color = bottomBackgroundColor
+            mCanvas.drawPaint(maskPaint)
+            backgroundColor?.let {
+                maskPaint.color = it
+                mCanvas.drawPaint(maskPaint)
+            }
+            maskPaint.color = paint.color
+            shadows?.forEach {
+                maskPaint.setShadowLayer(it.radius, it.xOffset, it.yOffset, it.color)
+                mCanvas.drawText(name, 0f, yOffset, maskPaint)
+            }
+            maskPaint.clearShadowLayer()
+            maskPaint.xfermode = maskMode
+            maskPaint.alpha = 0
+            mCanvas.drawText(name, 0f, yOffset, maskPaint)
+            cachedMaskWidth = maskWidth
+            cachedMaskHeight = maskHeight
+            cachedYOffset = yOffset
+            cachedBgColor = backgroundColor
+            cachedTextSize = paint.textSize
+            cachedPaintColor = paint.color
+            cachedTypeface = paint.typeface
+            cachedPaintFlags = paint.flags
+            maskDirty = false
         }
-        maskPaint.clearShadowLayer()
-        maskPaint.xfermode = maskMode
-        maskPaint.alpha = 0
-        maskCanvas.drawText(name, 0f, yOffset, maskPaint)
-        canvas.drawBitmap(maskBitmap, xOffset.toFloat(), top.toFloat(), paint)
+        canvas.drawBitmap(requireNotNull(maskBitmap), xOffset.toFloat(), top.toFloat(), paint)
     }
 }

@@ -8,7 +8,6 @@ import android.net.http.HttpEngine
 import android.os.Build
 import android.os.ext.SdkExtensions
 import android.webkit.CookieManager
-import android.webkit.WebSettings
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.hilt.work.HiltWorkerFactory
 import androidx.work.Configuration
@@ -89,8 +88,15 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         lateinit var INSTANCE: Application
         var showUnexpectedLogoutNoticeThisProcess = false
         private const val IMAGE_REQUEST_TIMEOUT_MS = 30_000L
+        private const val THUMBNAIL_HEADER_CACHE_TTL_MS = 15_000L
         internal const val IMAGE_NETWORK_MAX_CONCURRENCY = 12
         internal const val IMAGE_MAX_IN_MEMORY_BYTES = 8 * 1024 * 1024
+
+        internal fun invalidateKickImageHeaderCacheIfInitialized() {
+            if (::INSTANCE.isInitialized) {
+                (INSTANCE as? KickApp)?.invalidateKickImageHeaderCache()
+            }
+        }
 
         @Suppress("DEPRECATION")
         internal fun resolveTrimAction(level: Int): TrimAction = when {
@@ -210,20 +216,12 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         }
         CrashReports.maybeSend(this, delayMillis = 15_000L)
         var startedActivities = 0
-        var userAgentWarmedUp = false
         registerActivityLifecycleCallbacks(
             object : ActivityLifecycleCallbacks {
                 override fun onActivityStarted(activity: android.app.Activity) {
                     startedActivities += 1
                     WebSocketRuntime.isAppInForeground = startedActivities > 0
                     DiagnosticLogger.updateAppState(WebSocketRuntime.isAppInForeground)
-                    if (!userAgentWarmedUp) {
-                        userAgentWarmedUp = true
-                        android.os.Looper.myQueue().addIdleHandler {
-                            val _ = runCatching { WebSettings.getDefaultUserAgent(this@KickApp) }
-                            false
-                        }
-                    }
                     if (startedActivities == 1) {
                         UsagePing.noteSessionStarted(activity)
                         CrashReports.maybeSend(activity.applicationContext, delayMillis = 3_000L)
@@ -315,33 +313,65 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         createdImageLoader?.memoryCache?.clear()
     }
 
-    private fun kickStreamThumbnailHeaders(): Map<String, String> {
-        val cookies = linkedSetOf<String>()
-        fun collectCookies(url: String) {
-            CookieManager.getInstance()
-                .getCookie(url)
-                ?.split(';')
-                ?.map { it.trim() }
-                ?.filter { it.isNotBlank() }
-                ?.forEach(cookies::add)
+    private data class CachedThumbnailHeaders(
+        val headers: Map<String, String>,
+        val fetchedAtMs: Long,
+    )
+
+    private val thumbnailHeadersLock = Any()
+    @Volatile
+    private var cachedThumbnailHeaders: CachedThumbnailHeaders? = null
+
+    internal fun invalidateKickImageHeaderCache() {
+        synchronized(thumbnailHeadersLock) {
+            cachedThumbnailHeaders = null
         }
-        collectCookies("https://kick.com")
-        collectCookies("https://stream.kick.com")
-        val cookieHeader = cookies.joinToString("; ")
-        val sessionToken = AuthStateHelper.extractKickSessionToken(cookieHeader)
-        val authCookie = cookies.firstOrNull { it.startsWith("auth-token=", ignoreCase = true) }
-            ?.substringAfter('=', "")
-            ?.takeIf { it.isNotBlank() }
-        return buildMap {
-            put("Referer", "https://kick.com/")
-            put("Origin", "https://kick.com")
-            put("User-Agent", "Mozilla/5.0 (Android) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36")
-            if (cookies.isNotEmpty()) {
-                put("Cookie", cookieHeader)
+    }
+
+    internal fun kickStreamThumbnailHeaders(nowMs: Long = android.os.SystemClock.elapsedRealtime()): Map<String, String> {
+        cachedThumbnailHeaders?.let { cached ->
+            if (nowMs - cached.fetchedAtMs in 0 until THUMBNAIL_HEADER_CACHE_TTL_MS) {
+                return cached.headers
             }
-            sessionToken?.let { put("Authorization", "Bearer $it") }
-                ?: authCookie?.let { put("Authorization", "Bearer $it") }
-                ?: AuthStateHelper.getKickBearerToken(this@KickApp)?.let { put("Authorization", it) }
+        }
+        synchronized(thumbnailHeadersLock) {
+            cachedThumbnailHeaders?.let { cached ->
+                if (nowMs - cached.fetchedAtMs in 0 until THUMBNAIL_HEADER_CACHE_TTL_MS) {
+                    return cached.headers
+                }
+            }
+            val cookies = linkedSetOf<String>()
+            // Avoid initializing Chromium's CookieManager for logged-out guest users.
+            if (AuthStateHelper.isKickLoggedIn(this@KickApp)) {
+                fun collectCookies(url: String) {
+                    runCatching { CookieManager.getInstance().getCookie(url) }
+                        .getOrNull()
+                        ?.split(';')
+                        ?.map { it.trim() }
+                        ?.filter { it.isNotBlank() }
+                        ?.forEach(cookies::add)
+                }
+                collectCookies("https://kick.com")
+                collectCookies("https://stream.kick.com")
+            }
+            val cookieHeader = cookies.joinToString("; ")
+            val sessionToken = AuthStateHelper.extractKickSessionToken(cookieHeader)
+            val authCookie = cookies.firstOrNull { it.startsWith("auth-token=", ignoreCase = true) }
+                ?.substringAfter('=', "")
+                ?.takeIf { it.isNotBlank() }
+            val resolved = buildMap {
+                put("Referer", "https://kick.com/")
+                put("Origin", "https://kick.com")
+                put("User-Agent", "Mozilla/5.0 (Android) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36")
+                if (cookies.isNotEmpty()) {
+                    put("Cookie", cookieHeader)
+                }
+                sessionToken?.let { put("Authorization", "Bearer $it") }
+                    ?: authCookie?.let { put("Authorization", "Bearer $it") }
+                    ?: AuthStateHelper.getKickBearerToken(this@KickApp)?.let { put("Authorization", it) }
+            }
+            cachedThumbnailHeaders = CachedThumbnailHeaders(resolved, nowMs)
+            return resolved
         }
     }
 

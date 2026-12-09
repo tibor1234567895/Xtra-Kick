@@ -16,6 +16,7 @@ object AuthStateHelper {
     val authStateChanged: SharedFlow<Boolean> = _authStateChanged.asSharedFlow()
 
     fun notifyAuthStateChanged(isLoggedIn: Boolean) {
+        com.xtrakick.app.KickApp.invalidateKickImageHeaderCacheIfInitialized()
         _authStateChanged.tryEmit(isLoggedIn)
     }
 
@@ -114,6 +115,7 @@ object AuthStateHelper {
     fun captureKickWebsiteSession(): Boolean {
         val cookieManager = CookieManager.getInstance()
         val _ = runCatching { cookieManager.flush() }
+        com.xtrakick.app.KickApp.invalidateKickImageHeaderCacheIfInitialized()
         val cookieHeader = sequenceOf("https://kick.com", "https://web.kick.com")
             .mapNotNull { url -> runCatching { cookieManager.getCookie(url) }.getOrNull() }
             .firstOrNull { header -> extractKickSessionToken(header) != null }
@@ -191,9 +193,12 @@ object AuthStateHelper {
      * use the WebView cookie jar, so clearing all of it is safe here.
      */
     fun clearWebViewSession() {
+        com.xtrakick.app.KickApp.invalidateKickImageHeaderCacheIfInitialized()
         val _ = runCatching {
             CookieManager.getInstance().apply {
-                removeAllCookies(null)
+                removeAllCookies {
+                    com.xtrakick.app.KickApp.invalidateKickImageHeaderCacheIfInitialized()
+                }
                 flush()
             }
         }

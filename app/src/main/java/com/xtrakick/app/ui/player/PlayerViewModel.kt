@@ -599,7 +599,6 @@ class PlayerViewModel @Inject constructor(
     }
 
     fun isFollowingChannel(userId: String?, channelId: String?, channelLogin: String?, setting: Int, networkLibrary: String?, kickWebHeaders: Map<String, String>, kickPublicApiHeaders: Map<String, String>, force: Boolean = false) {
-        followActions.prepare()
         if (!channelLogin.isNullOrBlank() && channelLogin != followStateLogin) {
             followStateLogin = channelLogin
             followStateJob?.cancel()

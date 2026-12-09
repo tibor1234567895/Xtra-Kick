@@ -933,9 +933,15 @@ class IvsPlayerFragment : PlayerFragment() {
             }
             root.removeCallbacks(updateProgressAction)
             if (ivsPlayer?.state == Player.State.PLAYING || ivsPlayer?.state == Player.State.BUFFERING) {
-                root.postDelayed(updateProgressAction, 500L)
+                val pollDelayMs = if (needsFastProgressPoll(root.isVisible)) 500L else 1000L
+                root.postDelayed(updateProgressAction, pollDelayMs)
             }
         }
+    }
+
+    private fun needsFastProgressPoll(controlsVisible: Boolean): Boolean {
+        return controlsVisible || viewModel.isLiveRewound || isCatchingUp ||
+            downscaleRecoveryTicks > 0 || audioTransitionWatchdog.isArmed()
     }
 
     override fun getVideoStats(): VideoStatsInfo? {

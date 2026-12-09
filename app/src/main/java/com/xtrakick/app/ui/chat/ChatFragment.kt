@@ -217,6 +217,16 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     private var skipNextResumeRewardsRefresh = false
     private var scrollToBottomQueued = false
     private var pendingScrollToBottomPosition: Int? = null
+    private var panelAnimationsFrozen = false
+    private var lifecycleAnimationsFrozen = false
+    private var lastAppliedAnimationsFrozen: Boolean? = null
+    private var lastRenderedChatMs = 0L
+    private var renderBufferedScheduled = false
+    private var hasPendingBufferedRender = false
+    private val renderBufferedRunnable = Runnable {
+        renderBufferedScheduled = false
+        renderBufferedMessages()
+    }
     private val chatPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key in LIVE_CHAT_RENDER_SETTING_KEYS) {
             refreshLiveChatRenderSettings()
@@ -229,6 +239,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             )
             AppConstants.CHAT_IMAGE_QUALITY -> refreshQuickEmotes()
             AppConstants.CHAT_DISABLE_GIFT_TRAIN_BANNER -> viewModel.dismissGiftTrain()
+            AppConstants.CHAT_DISABLE_PINNED_MESSAGES -> pinnedGiftUiHelper.renderPinnedGift()
             AppConstants.CHAT_SHOW_CHANNEL_POINTS_BUTTON -> renderChannelPointsButton()
         }
     }
@@ -543,9 +554,31 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         }
     }
 
+    private fun scheduleRenderBufferedMessages() {
+        val binding = _binding ?: return
+        val now = SystemClock.uptimeMillis()
+        val elapsed = now - lastRenderedChatMs
+        if (elapsed >= CHAT_RENDER_COALESCE_MS) {
+            if (renderBufferedScheduled) {
+                binding.recyclerView.removeCallbacks(renderBufferedRunnable)
+                renderBufferedScheduled = false
+            }
+            renderBufferedMessages()
+        } else if (!renderBufferedScheduled) {
+            renderBufferedScheduled = true
+            binding.recyclerView.postDelayed(renderBufferedRunnable, CHAT_RENDER_COALESCE_MS - elapsed)
+        }
+    }
+
     private fun renderBufferedMessages() {
         val binding = _binding ?: return
         val adapter = adapter ?: return
+        if (renderBufferedScheduled) {
+            binding.recyclerView.removeCallbacks(renderBufferedRunnable)
+            renderBufferedScheduled = false
+        }
+        hasPendingBufferedRender = false
+        lastRenderedChatMs = SystemClock.uptimeMillis()
         val snapshot = synchronized(viewModel.chatMessages) { viewModel.chatMessages.toList() }
         adapter.submitList(snapshot) {
             val active = _binding === binding && this.adapter === adapter && adapter.itemCount > 0 && !isChatTouched
@@ -2560,7 +2593,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.newMessage.collect { result ->
-                                renderBufferedMessages()
+                                scheduleRenderBufferedMessages()
                                 messageDialog?.newMessage(result.first)
                                 replyDialog?.newMessage(result.first)
                             }
@@ -2687,6 +2720,15 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     )
                 }
             }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        lifecycleAnimationsFrozen = false
+        applyAnimationFreezeState()
+        if (hasPendingBufferedRender) {
+            renderBufferedMessages()
         }
     }
 
@@ -2908,16 +2950,36 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
 
     /** Stops animated emote decoding while the chat panel is invisible. */
     fun freezeEmoteAnimations() {
-        adapter?.animationsFrozen = true
-        inputEmoteRenderer?.setAnimationsFrozen(true)
-        _binding?.let { EmoteImageLoader.freezeAll(it.root) }
+        panelAnimationsFrozen = true
+        applyAnimationFreezeState()
     }
 
     /** Resumes emote animations after [freezeEmoteAnimations]. */
     fun unfreezeEmoteAnimations() {
-        adapter?.animationsFrozen = false
-        _binding?.let { EmoteImageLoader.unfreezeAll(it.root) }
-        updateInputEmoteFreeze()
+        panelAnimationsFrozen = false
+        applyAnimationFreezeState()
+    }
+
+    private fun applyAnimationFreezeState() {
+        val frozen = panelAnimationsFrozen || lifecycleAnimationsFrozen
+        adapter?.animationsFrozen = frozen
+        if (lastAppliedAnimationsFrozen == frozen) return
+        lastAppliedAnimationsFrozen = frozen
+        if (frozen) {
+            inputEmoteRenderer?.setAnimationsFrozen(true)
+            _binding?.let { EmoteImageLoader.freezeAll(it.root) }
+            ChatAdapterUtils.stopIdleMasterEmotesNow()
+        } else {
+            val animateEmotes = context?.prefs()?.getBoolean(AppConstants.ANIMATED_EMOTES, true) ?: true
+            _binding?.let {
+                EmoteImageLoader.unfreezeAll(
+                    it.root,
+                    animateTextSpans = animateEmotes,
+                    animateImageViews = animateEmotes,
+                )
+            }
+            updateInputEmoteFreeze()
+        }
     }
 
     fun seekTo(position: Long) {
@@ -2937,29 +2999,32 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         viewModel.setLiveLatency(ms)
         val ctx = context ?: return
         val b = _binding ?: return
-        val delayMs = when (ctx.prefs().getString(AppConstants.CHAT_DELAY_MODE, "0")) {
+        val delayMode = ctx.prefs().getString(AppConstants.CHAT_DELAY_MODE, "0")
+        val delayMs = when (delayMode) {
             "1" -> ms
             "2" -> ctx.prefs().getInt(AppConstants.CHAT_DELAY_CUSTOM_SECS, 5) * 1000L
             else -> 0L
         }
         if (delayMs > 0L) {
-            b.chatDelayText.text = ctx.getString(R.string.chat_delay_indicator, "%.0f".format(delayMs / 1000.0))
+            val formatted = ctx.getString(R.string.chat_delay_indicator, "%.0f".format(delayMs / 1000.0))
+            if (b.chatDelayText.text?.toString() != formatted) {
+                b.chatDelayText.text = formatted
+            }
             delayBadgeActive = true
-            featureDebugLog("delayBadge active mode=${ctx.prefs().getString(AppConstants.CHAT_DELAY_MODE, "0")} delayMs=$delayMs text=${b.chatDelayText.text}")
             if (!delayBadgeFirstShown) {
+                featureDebugLog("delayBadge active mode=$delayMode delayMs=$delayMs text=$formatted")
                 delayBadgeFirstShown = true
                 flashDelayBadge()
             }
         } else {
             val wasActive = delayBadgeActive || b.chatDelayText.visibility != View.GONE
+            if (!wasActive) return
             delayBadgeActive = false
             delayBadgeFirstShown = false
             b.chatDelayText.removeCallbacks(hideDelayBadgeRunnable)
-            if (wasActive) {
-                b.chatDelayText.visibility = View.GONE
-                updateHeaderBadgeLayout()
-            }
-            featureDebugLog("delayBadge inactive mode=${ctx.prefs().getString(AppConstants.CHAT_DELAY_MODE, "0")}")
+            b.chatDelayText.visibility = View.GONE
+            updateHeaderBadgeLayout()
+            featureDebugLog("delayBadge inactive mode=$delayMode")
         }
     }
 
@@ -2987,7 +3052,12 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
             suppressQuickEmotesReorder = false
             hideAutoComplete()
             binding.emoteMenu.visibility = View.VISIBLE
-            EmoteImageLoader.unfreezeAll(binding.emoteMenu)
+            val animateEmotes = context?.prefs()?.getBoolean(AppConstants.ANIMATED_EMOTES, true) ?: true
+            EmoteImageLoader.unfreezeAll(
+                binding.emoteMenu,
+                animateTextSpans = animateEmotes,
+                animateImageViews = animateEmotes,
+            )
         } else {
             EmoteImageLoader.freezeAll(binding.emoteMenu)
             binding.emoteMenu.visibility = View.GONE
@@ -3474,7 +3544,13 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
 
     override fun onStop() {
         super.onStop()
-        inputEmoteRenderer?.setAnimationsFrozen(true)
+        if (renderBufferedScheduled) {
+            _binding?.recyclerView?.removeCallbacks(renderBufferedRunnable)
+            renderBufferedScheduled = false
+            hasPendingBufferedRender = true
+        }
+        lifecycleAnimationsFrozen = true
+        applyAnimationFreezeState()
         // Battery optimization: always disconnect live chat when fragment not visible.
         // onResume will re-establish via resumeLive(). Previously kept socket alive
         // when PLAYER_KEEP_CHAT_OPEN was true, holding radio even with no visible chat.
@@ -3505,6 +3581,10 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         emoteSectionAdapter = null
         pickerWarmupJob?.cancel()
         pickerWarmupJob = null
+        _binding?.recyclerView?.removeCallbacks(renderBufferedRunnable)
+        renderBufferedScheduled = false
+        hasPendingBufferedRender = false
+        lastAppliedAnimationsFrozen = null
         _binding?.recyclerView?.adapter = null
         adapter = null
         ChatAdapterUtils.trimMemory()
@@ -3609,6 +3689,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
 
     companion object {
         private const val FEATURE_LOG_TAG = "KickChatUi"
+        private const val CHAT_RENDER_COALESCE_MS = 80L
         private const val HEADER_BADGE_FLASH_DURATION_MS = 6500L
         private const val HEADER_BADGE_HORIZONTAL_MARGIN_DP = 8
         private const val HEADER_BADGE_MIN_WIDTH_DP = 96

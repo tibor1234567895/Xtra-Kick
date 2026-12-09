@@ -17,7 +17,6 @@ import android.view.View
 import android.widget.TextView
 import androidx.core.text.util.LinkifyCompat
 import androidx.core.view.isGone
-import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import coil3.imageLoader
@@ -62,8 +61,10 @@ class ChatPinnedGiftUiHelper(
         attachedTitleView?.removeOnLayoutChangeListener(titleLayoutChangeListener)
         attachedTitleView = null
         getBinding()?.let { b ->
+            ChatAdapterUtils.stopSpanAnimations(b.pinnedGiftTitle.text)
             b.pinnedGiftTitle.scrollTo(0, 0)
             b.pinnedGiftText.scrollTo(0, 0)
+            b.pinnedGiftTitle.text = null
             ChatAdapterUtils.clearImageBinding(b.pinnedGiftTitle)
         }
         pinnedGiftUiState = PinnedGiftUiState()
@@ -362,19 +363,31 @@ class ChatPinnedGiftUiHelper(
         updatePinnedGiftExpandUi(showExpand = showExpand, expanded = expanded)
     }
 
+    internal data class PinnedBannerVisibility(
+        val showBanner: Boolean,
+        val showRestoreChip: Boolean,
+    )
+
     fun renderPinnedGift() {
         val binding = getBinding() ?: return
+        ChatAdapterUtils.stopSpanAnimations(binding.pinnedGiftTitle.text)
         ChatAdapterUtils.beginImageBinding(binding.pinnedGiftTitle)
+        val disablePinned = context.prefs().getBoolean(AppConstants.CHAT_DISABLE_PINNED_MESSAGES, false)
         val pinnedGift = viewModel.pinnedGift.value
         val dismissed = viewModel.pinnedGiftDismissed.value
-        binding.pinnedGiftRestore.isVisible = pinnedGift != null && dismissed
+        val visibility = resolvePinnedBannerVisibility(
+            disablePinned = disablePinned,
+            hasPinned = pinnedGift != null,
+            dismissed = dismissed,
+        )
+        binding.pinnedGiftRestore.isVisible = visibility.showRestoreChip
         onHeaderBadgesLayoutNeeded()
-        if (pinnedGift == null) {
+        if (disablePinned || pinnedGift == null) {
             resetPinnedGiftUiState()
             binding.pinnedGiftLayout.isGone = true
             return
         }
-        if (dismissed) {
+        if (!visibility.showBanner) {
             binding.pinnedGiftLayout.isGone = true
             return
         }
@@ -489,7 +502,7 @@ class ChatPinnedGiftUiHelper(
 
     private fun updatePinnedGiftExpandUi(showExpand: Boolean, expanded: Boolean) {
         val binding = getBinding() ?: return
-        binding.pinnedGiftExpand.isInvisible = !showExpand
+        binding.pinnedGiftExpand.isVisible = showExpand
         binding.pinnedGiftExpand.isEnabled = showExpand
         binding.pinnedGiftExpand.rotation = if (expanded) 180f else 0f
         binding.pinnedGiftExpand.contentDescription = context.getString(
@@ -500,6 +513,17 @@ class ChatPinnedGiftUiHelper(
     companion object {
         private const val PINNED_GIFT_COLLAPSED_MAX_LINES = 3
         private val pinnedInlineEmoteRegex = Regex("\\[emote:(\\d+):([^\\]]+)]")
+
+        internal fun resolvePinnedBannerVisibility(
+            disablePinned: Boolean,
+            hasPinned: Boolean,
+            dismissed: Boolean,
+        ): PinnedBannerVisibility {
+            if (disablePinned || !hasPinned) {
+                return PinnedBannerVisibility(showBanner = false, showRestoreChip = false)
+            }
+            return PinnedBannerVisibility(showBanner = !dismissed, showRestoreChip = dismissed)
+        }
     }
 }
 

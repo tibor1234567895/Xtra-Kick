@@ -25,6 +25,7 @@ import com.xtrakick.app.util.OFFICIAL_UPDATE_FEED
 import com.xtrakick.app.util.UpdateDownloadProgress
 import com.xtrakick.app.util.fetchAppUpdateResult
 import com.xtrakick.app.util.fetchAppUpdateText
+import com.xtrakick.app.util.migrateUpdateCheckFrequencyIfNeeded
 import com.xtrakick.app.util.shouldForceAppUpdateCheck
 import com.xtrakick.app.model.kick.auth.KickBackendIntrospectRequest
 import com.xtrakick.app.model.ui.Clip
@@ -680,7 +681,7 @@ class MainViewModel @Inject constructor(
             return
         }
 
-        val frequencyDays = prefs.getString(AppConstants.UPDATE_CHECK_FREQUENCY, "1")?.toLongOrNull() ?: 1L
+        val frequencyDays = migrateUpdateCheckFrequencyIfNeeded(prefs).toLongOrNull() ?: 0L
         val frequencyMs = frequencyDays * 86_400_000L
 
         updateCheckInFlight = true

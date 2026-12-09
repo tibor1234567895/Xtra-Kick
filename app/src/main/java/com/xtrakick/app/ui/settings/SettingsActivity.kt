@@ -54,6 +54,8 @@ import com.xtrakick.app.R
 import com.xtrakick.app.SettingsNavGraphDirections
 import com.xtrakick.app.util.AppUpdateCheckResult
 import com.xtrakick.app.util.AppUpdateDialogHelper
+import com.xtrakick.app.util.OFFICIAL_UPDATE_FEED
+import com.xtrakick.app.util.migrateUpdateCheckFrequencyIfNeeded
 import com.xtrakick.app.databinding.ActivitySettingsBinding
 import com.xtrakick.app.model.kick.KickEventSubscription
 import com.xtrakick.app.model.kick.KickEventSubscriptionRequestItem
@@ -862,7 +864,7 @@ class SettingsActivity : BaseStateActivity() {
                 setOnPreferenceClickListener {
                     val lastInstallTime = requireContext().tokenPrefs().getLong(AppConstants.UPDATE_LAST_INSTALL_TIME, 0L)
                     viewModel.checkUpdates(
-                        requireContext().prefs().getString(AppConstants.UPDATE_URL, null) ?: "https://api.github.com/repos/tibor1234567895/Xtra-Kick/releases/tags/latest",
+                        requireContext().prefs().getString(AppConstants.UPDATE_URL, null) ?: OFFICIAL_UPDATE_FEED,
                         lastInstallTime
                     )
                     true
@@ -1094,6 +1096,19 @@ class SettingsActivity : BaseStateActivity() {
             }
             findPreference<Preference>("nav_muted_users")?.setOnPreferenceClickListener {
                 MutedUsersDialog().show(childFragmentManager, "muted_users")
+                true
+            }
+            val disablePinsPref = findPreference<SwitchPreferenceCompat>(AppConstants.CHAT_DISABLE_PINNED_MESSAGES)
+            val rememberDismissedPinsPref = findPreference<SwitchPreferenceCompat>(AppConstants.CHAT_REMEMBER_DISMISSED_PINS)
+            fun updatePinnedMessageDependents(disablePinned: Boolean) {
+                rememberDismissedPinsPref?.isEnabled = !disablePinned
+            }
+            updatePinnedMessageDependents(
+                disablePinsPref?.isChecked
+                    ?: requireContext().prefs().getBoolean(AppConstants.CHAT_DISABLE_PINNED_MESSAGES, false)
+            )
+            disablePinsPref?.setOnPreferenceChangeListener { _, newValue ->
+                updatePinnedMessageDependents(newValue == true)
                 true
             }
             val delayModePref = findPreference<ListPreference>(AppConstants.CHAT_DELAY_MODE)
@@ -1383,6 +1398,7 @@ class SettingsActivity : BaseStateActivity() {
                     requireContext().tokenPrefs().edit {
                         putString(AppConstants.KICK_ACCESS_TOKEN, newValue.toString())
                     }
+                    com.xtrakick.app.KickApp.invalidateKickImageHeaderCacheIfInitialized()
                     true
                 }
             }
@@ -1669,6 +1685,7 @@ class SettingsActivity : BaseStateActivity() {
 
     class UpdateSettingsFragment : MaterialPreferenceFragment() {
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+            migrateUpdateCheckFrequencyIfNeeded(requireContext().prefs())
             setPreferencesFromResource(R.xml.update_preferences, rootKey)
             findPreference<SwitchPreferenceCompat>("update_check_enabled")?.setOnPreferenceChangeListener { _, newValue ->
                 if (newValue == true &&
@@ -1687,8 +1704,8 @@ class SettingsActivity : BaseStateActivity() {
                 true
             }
             findPreference<ListPreference>("update_check_frequency")?.apply {
-                if (value == null) {
-                    value = "1"
+                if (entry == null) {
+                    value = AppConstants.DEFAULT_UPDATE_CHECK_FREQUENCY
                 }
             }
             findPreference<SwitchPreferenceCompat>("update_use_browser")?.setOnPreferenceChangeListener { _, newValue ->

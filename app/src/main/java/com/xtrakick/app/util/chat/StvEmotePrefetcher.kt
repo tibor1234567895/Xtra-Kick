@@ -33,8 +33,9 @@ internal fun Emote.stvPrefetchUrl(): String? = when (source) {
 
 /** Warms the Coil disk cache with smaller 7TV variants on unmetered connections. */
 object StvEmotePrefetcher {
-    private const val WORKERS = 2
-    private const val INTER_REQUEST_GAP_MS = 200L
+    private const val WORKERS = 1
+    private const val INITIAL_START_DELAY_MS = 4_000L
+    private const val INTER_REQUEST_GAP_MS = 350L
     private const val FIRST_REPASS_DELAY_MS = 60_000L
     private const val REPASS_DELAY_MS = 120_000L
 
@@ -49,6 +50,7 @@ object StvEmotePrefetcher {
             if (connectivityManager?.isActiveNetworkMetered == true) return@launch
             val urls = emotes.mapNotNull(Emote::stvPrefetchUrl).filter(claimed::add)
             try {
+                delay(INITIAL_START_DELAY_MS)
                 var pending = urls.filterNot { isCached(loader, it) }
                 while (isActive && pending.isNotEmpty()) {
                     val attempted = pending.size

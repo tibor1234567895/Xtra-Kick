@@ -6,6 +6,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ImageView
 import android.widget.TextView
+import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import coil3.annotation.ExperimentalCoilApi
@@ -194,12 +195,26 @@ object EmoteImageLoader {
         }
     }
 
-    /** Resumes animations stopped by [freezeAll]. */
-    fun unfreezeAll(root: View) {
-        forEachAnimatedView(root) { view ->
+    /** Resumes animations stopped by [freezeAll], skipping hidden subtrees and respecting prefs. */
+    fun unfreezeAll(root: View, animateTextSpans: Boolean = true, animateImageViews: Boolean = true) {
+        if (!animateTextSpans && !animateImageViews) return
+        forEachVisibleAnimatedView(root) { view ->
             when (view) {
-                is ImageView -> (view.drawable as? Animatable)?.start()
-                is TextView -> ChatAdapterUtils.startSpanAnimations(view.text)
+                is ImageView -> if (animateImageViews) (view.drawable as? Animatable)?.start()
+                is TextView -> if (animateTextSpans) ChatAdapterUtils.startSpanAnimations(view.text)
+            }
+        }
+    }
+
+    private fun forEachVisibleAnimatedView(root: View, action: (View) -> Unit) {
+        if (!root.isVisible) return
+        if (root is ImageView || root is TextView) {
+            action(root)
+            return
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                forEachVisibleAnimatedView(root.getChildAt(i), action)
             }
         }
     }

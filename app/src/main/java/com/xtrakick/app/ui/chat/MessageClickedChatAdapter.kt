@@ -107,10 +107,10 @@ class MessageClickedChatAdapter(
             return null
         }
         val badgeId = synchronized(stvUsers) {
-            stvUsers.find { it.userId == userId }?.badgeId
+            ChatAdapterUtils.lookupStvUser(stvUsers, userId)?.badgeId
         } ?: return null
         return synchronized(stvBadges) {
-            stvBadges.find { it.id == badgeId }
+            ChatAdapterUtils.lookupStvBadge(stvBadges, badgeId)
         }
     }
 

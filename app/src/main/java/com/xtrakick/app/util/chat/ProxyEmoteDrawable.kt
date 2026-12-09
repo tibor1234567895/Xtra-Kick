@@ -18,6 +18,8 @@ class ProxyEmoteDrawable internal constructor(
     private val hostView: View,
 ) : Drawable(), Animatable {
 
+    private var subscriptionGeneration: Long? = null
+
     init {
         bounds.set(master.bounds)
     }
@@ -41,15 +43,21 @@ class ProxyEmoteDrawable internal constructor(
     override fun getOpacity(): Int = master.opacity
 
     override fun start() {
-        master = MasterEmoteManager.reattachOrAdopt(master)
-        master.subscribe(hostView)
+        val current = MasterEmoteManager.reattachOrAdopt(master)
+        if (current === master && subscriptionGeneration == master.releaseGeneration) return
+        stop()
+        master = current
+        subscriptionGeneration = master.subscribe(hostView)
     }
 
     override fun stop() {
-        master.unsubscribe(hostView)
+        if (subscriptionGeneration == master.releaseGeneration) {
+            master.unsubscribe(hostView)
+        }
+        subscriptionGeneration = null
     }
 
-    override fun isRunning(): Boolean = master.isRunning
+    override fun isRunning(): Boolean = subscriptionGeneration == master.releaseGeneration && master.isRunning
 
     override fun mutate(): Drawable = this
 }

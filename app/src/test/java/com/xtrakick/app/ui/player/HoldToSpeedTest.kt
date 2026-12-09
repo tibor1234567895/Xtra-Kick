@@ -119,4 +119,25 @@ class HoldToSpeedTest {
         assertEquals(null, com.xtrakick.app.ui.settings.compactSpeedListSummary("  "))
         assertEquals(null, com.xtrakick.app.ui.settings.compactSpeedListSummary(null))
     }
+
+    @Test
+    fun chatStatusBarSwipeDoesNotCancelTapWithJitter() {
+        assertFalse(shouldCancelChatForStatusBarSwipe(downX = 300f, downY = 20f, currentX = 301f, currentY = 24f, touchSlop = 24f))
+        assertFalse(shouldCancelChatForStatusBarSwipe(downX = 300f, downY = 20f, currentX = 300f, currentY = 44f, touchSlop = 24f))
+        assertFalse(shouldCancelChatForStatusBarSwipe(downX = 300f, downY = 20f, currentX = 340f, currentY = 48f, touchSlop = 24f))
+        // Upward drag (dy < 0) must never be treated as a downward status-bar pull.
+        assertFalse(shouldCancelChatForStatusBarSwipe(downX = 300f, downY = 40f, currentX = 300f, currentY = 5f, touchSlop = 24f))
+    }
+
+    @Test
+    fun chatStatusBarSwipeCancelsRealDownwardDrag() {
+        assertTrue(shouldCancelChatForStatusBarSwipe(downX = 300f, downY = 20f, currentX = 304f, currentY = 50f, touchSlop = 24f))
+    }
+
+    @Test
+    fun chatStatusBarSwipeDisarmsOnHorizontalOrUpwardDrag() {
+        assertTrue(shouldDisarmChatStatusBarSwipe(downX = 300f, downY = 20f, currentX = 335f, currentY = 26f, touchSlop = 24f))
+        assertTrue(shouldDisarmChatStatusBarSwipe(downX = 300f, downY = 40f, currentX = 302f, currentY = 10f, touchSlop = 24f))
+        assertFalse(shouldDisarmChatStatusBarSwipe(downX = 300f, downY = 20f, currentX = 305f, currentY = 25f, touchSlop = 24f))
+    }
 }

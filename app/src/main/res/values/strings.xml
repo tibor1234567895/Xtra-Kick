@@ -561,6 +561,8 @@
     <string name="has_redeemed">has redeemed</string>
     <string name="close">Close</string>
     <string name="pinned_message_restore">Restore pinned message</string>
+    <string name="disable_pinned_messages">Hide pinned messages</string>
+    <string name="disable_pinned_messages_summary">Never show pinned message banners in chat.</string>
     <string name="remember_dismissed_pinned_messages">Remember dismissed pinned messages</string>
     <string name="remember_dismissed_pinned_messages_summary">Keep closed pinned messages hidden when reopening a stream. New pinned messages still appear.</string>
     <string name="pinned_message_expand">Expand pinned message</string>

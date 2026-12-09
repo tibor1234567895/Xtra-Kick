@@ -11,6 +11,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.Animation
+import android.view.animation.LinearInterpolator
 import android.view.animation.RotateAnimation
 import android.widget.FrameLayout
 import android.widget.Toast
@@ -148,8 +149,9 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
         icon.setImageResource(R.drawable.ic_follow_sync_24)
         icon.layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         container.addView(icon)
-        val spin = RotateAnimation(0f, 720f, RotateAnimation.RELATIVE_TO_SELF, 0.5f, RotateAnimation.RELATIVE_TO_SELF, 0.5f)
+        val spin = RotateAnimation(0f, -360f, RotateAnimation.RELATIVE_TO_SELF, 0.5f, RotateAnimation.RELATIVE_TO_SELF, 0.5f)
         spin.duration = 1000L
+        spin.interpolator = LinearInterpolator()
         spin.repeatCount = Animation.INFINITE
         icon.startAnimation(spin)
         return container

@@ -554,6 +554,8 @@
     <string name="has_redeemed">hat eingelöst</string>
     <string name="close">Schließen</string>
     <string name="pinned_message_restore">Angepinnte Nachricht wiederherstellen</string>
+    <string name="disable_pinned_messages">Angepinnte Nachrichten ausblenden</string>
+    <string name="disable_pinned_messages_summary">Banner für angepinnte Nachrichten im Chat nie anzeigen.</string>
     <string name="remember_dismissed_pinned_messages">Ausgeblendete angepinnte Nachrichten merken</string>
     <string name="remember_dismissed_pinned_messages_summary">Geschlossene angepinnte Nachrichten beim erneuten Öffnen eines Streams ausgeblendet lassen. Neue angepinnte Nachrichten werden weiterhin angezeigt.</string>
     <string name="pinned_message_expand">Angepinnte Nachricht ausklappen</string>

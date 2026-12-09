@@ -455,7 +455,7 @@
             android:linksClickable="true"
             android:textColor="#FFFFFFFF"
             android:textAppearance="?attr/textAppearanceTitleMedium"
-            app:layout_constraintEnd_toStartOf="@id/pinnedGiftExpand"
+            app:layout_constraintEnd_toStartOf="@id/pinnedGiftClose"
             app:layout_constraintStart_toEndOf="@id/pinnedGiftAvatar"
             app:layout_constraintTop_toTopOf="parent"
             tools:text="A clean the dishes quicker" />
@@ -476,18 +476,20 @@
             android:textColor="#CCFFFFFF"
             android:textAppearance="?attr/textAppearanceBodySmall"
             app:layout_constraintBottom_toBottomOf="parent"
-            app:layout_constraintEnd_toStartOf="@id/pinnedGiftExpand"
+            app:layout_constraintEnd_toStartOf="@id/pinnedGiftClose"
             app:layout_constraintStart_toEndOf="@id/pinnedGiftAvatar"
             app:layout_constraintTop_toBottomOf="@id/pinnedGiftTitle"
+            app:layout_constraintVertical_bias="0.0"
             tools:text="Sent by Sukhi_1 • Pinned by Avaian141 for 60s" />
 
         <ImageView
             android:id="@+id/pinnedGiftExpand"
-            android:layout_width="28dp"
-            android:layout_height="28dp"
-            android:layout_marginTop="2dp"
+            android:layout_width="36dp"
+            android:layout_height="32dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/pinned_message_expand"
-            android:padding="4dp"
+            android:padding="6dp"
+            android:scaleType="centerInside"
             android:src="@drawable/baseline_expand_more_black_24"
             app:layout_constraintEnd_toEndOf="@id/pinnedGiftClose"
             app:layout_constraintTop_toBottomOf="@id/pinnedGiftClose"
@@ -495,10 +497,12 @@
 
         <ImageView
             android:id="@+id/pinnedGiftClose"
-            android:layout_width="24dp"
-            android:layout_height="24dp"
-            android:layout_margin="4dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/close"
+            android:padding="6dp"
+            android:scaleType="centerInside"
             android:src="@drawable/baseline_close_black_36"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintTop_toTopOf="parent"
@@ -575,9 +579,11 @@
 
         <ImageView
             android:id="@+id/raidClose"
-            android:layout_width="20dp"
-            android:layout_height="20dp"
-            android:layout_margin="4dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:padding="8dp"
+            android:scaleType="centerInside"
             android:src="@drawable/baseline_close_black_36"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintTop_toTopOf="parent"
@@ -610,7 +616,9 @@
             android:layout_height="wrap_content"
             android:layout_marginEnd="8dp"
             android:ellipsize="end"
+            android:gravity="center_vertical"
             android:maxLines="2"
+            android:minHeight="36dp"
             android:textAppearance="?attr/textAppearanceTitleSmall"
             android:textStyle="bold"
             app:layout_constraintEnd_toStartOf="@id/pollStatus"
@@ -636,14 +644,23 @@
 
         <ImageView
             android:id="@+id/pollClose"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/close"
-            android:padding="2dp"
+            android:padding="8dp"
+            android:scaleType="centerInside"
             android:src="@drawable/baseline_close_black_36"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintTop_toTopOf="parent"
             app:tint="?attr/colorOnSurfaceVariant" />
+
+        <androidx.constraintlayout.widget.Barrier
+            android:id="@+id/pollHeaderBarrier"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            app:barrierDirection="bottom"
+            app:constraint_referenced_ids="pollTitle,pollStatus,pollClose" />
 
         <LinearLayout
             android:id="@+id/pollChoices"
@@ -654,7 +671,7 @@
             app:layout_constraintBottom_toTopOf="@id/pollProgressBar"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toBottomOf="@id/pollTitle" />
+            app:layout_constraintTop_toBottomOf="@id/pollHeaderBarrier" />
 
         <ProgressBar
             android:id="@+id/pollProgressBar"
@@ -699,7 +716,9 @@
             android:layout_height="wrap_content"
             android:layout_marginEnd="8dp"
             android:ellipsize="end"
+            android:gravity="center_vertical"
             android:maxLines="2"
+            android:minHeight="36dp"
             android:textAppearance="?attr/textAppearanceTitleSmall"
             android:textStyle="bold"
             app:layout_constraintEnd_toStartOf="@id/predictionStatus"
@@ -725,14 +744,23 @@
 
         <ImageView
             android:id="@+id/predictionClose"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/close"
-            android:padding="2dp"
+            android:padding="8dp"
+            android:scaleType="centerInside"
             android:src="@drawable/baseline_close_black_36"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintTop_toTopOf="parent"
             app:tint="?attr/colorOnSurfaceVariant" />
+
+        <androidx.constraintlayout.widget.Barrier
+            android:id="@+id/predictionHeaderBarrier"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            app:barrierDirection="bottom"
+            app:constraint_referenced_ids="predictionTitle,predictionStatus,predictionClose" />
 
         <LinearLayout
             android:id="@+id/predictionOutcomes"
@@ -743,7 +771,7 @@
             app:layout_constraintBottom_toTopOf="@id/predictionProgressBar"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toBottomOf="@id/predictionTitle" />
+            app:layout_constraintTop_toBottomOf="@id/predictionHeaderBarrier" />
 
         <ProgressBar
             android:id="@+id/predictionProgressBar"
@@ -811,15 +839,24 @@
 
         <ImageView
             android:id="@+id/giftTrainClose"
-            android:layout_width="22dp"
-            android:layout_height="22dp"
-            android:layout_marginTop="7dp"
-            android:layout_marginEnd="8dp"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginEnd="2dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/close"
+            android:padding="8dp"
+            android:scaleType="centerInside"
             android:src="@drawable/baseline_close_black_36"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintTop_toTopOf="parent"
             app:tint="?attr/colorControlNormal" />
+
+        <androidx.constraintlayout.widget.Barrier
+            android:id="@+id/giftTrainHeaderBarrier"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            app:barrierDirection="bottom"
+            app:constraint_referenced_ids="giftTrainIcon,giftTrainTitle,giftTrainClose" />
 
         <androidx.recyclerview.widget.RecyclerView
             android:id="@+id/giftTrainCards"
@@ -833,7 +870,7 @@
             app:layout_constraintBottom_toTopOf="@id/giftTrainProgress"
             app:layout_constraintEnd_toEndOf="parent"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toBottomOf="@id/giftTrainTitle"
+            app:layout_constraintTop_toBottomOf="@id/giftTrainHeaderBarrier"
             tools:listitem="@layout/item_gift_train" />
 
         <ProgressBar

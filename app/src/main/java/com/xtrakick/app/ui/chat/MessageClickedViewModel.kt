@@ -99,7 +99,6 @@ class MessageClickedViewModel @Inject constructor(
         currentEnableIntegrity = enableIntegrity
         currentIsKick = isKick
         if (isKick && !channelLogin.isNullOrBlank()) {
-            followActions.prepare()
             followStateJob?.cancel()
             followStateJob = viewModelScope.launch {
                 localFollowChannelRepository.observeFollowing(channelLogin).collect {

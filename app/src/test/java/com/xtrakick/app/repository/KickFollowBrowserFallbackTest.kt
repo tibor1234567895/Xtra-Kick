@@ -42,7 +42,7 @@ class KickFollowBrowserFallbackTest {
     private val mobileClipCalls = mutableListOf<String>()
     private val webClipCalls = mutableListOf<String>()
     private val browser = object : KickFollowWebView(context) {
-        override suspend fun execute(slug: String, follow: Boolean, token: String, userAgent: String): String {
+        override suspend fun execute(slug: String, follow: Boolean, token: String): String {
             browserCalls += slug to follow
             assertEquals("1|website-token", token)
             browserFailure?.let { throw it }
@@ -257,5 +257,32 @@ class KickFollowBrowserFallbackTest {
         assertEquals(429, google429.statusCode)
         assertTrue(webClipCalls.isEmpty())
         assertTrue(browserCalls.isEmpty())
+    }
+
+    @Test fun cachedBrowserFollowTokenDoesNotBypassNativeDelete() = runBlocking {
+        val repository = repository()
+        // First POST hits empty 429 and caches browserFollowToken for subsequent POSTs.
+        assertTrue(repository.setKickAccountFollow("streamer", true))
+        assertEquals(1, nativeCalls)
+        assertEquals(listOf("streamer" to true), browserCalls)
+
+        // DELETE should still use fast native Cronet first instead of spinning up WebView.
+        nativeStatus = 200
+        assertTrue(repository.setKickAccountFollow("streamer", false))
+        assertEquals(2, nativeCalls)
+        assertEquals(listOf("streamer" to true), browserCalls)
+
+        // Subsequent POST reuses cached browserFollowToken directly.
+        assertTrue(repository.setKickAccountFollow("streamer", true))
+        assertEquals(2, nativeCalls)
+        assertEquals(listOf("streamer" to true, "streamer" to true), browserCalls)
+    }
+
+    @Test fun followWebViewSkipsOnlyIvsAndDatazoomPlayerScripts() {
+        assertTrue(KickFollowWebView.shouldSkipPlayerScript(android.net.Uri.parse("https://kick.com/ivs/1.56.2/amazon-ivs-wasmworker.min.js")))
+        assertTrue(KickFollowWebView.shouldSkipPlayerScript(android.net.Uri.parse("https://kick.com/datazoom/2.33.0/datazoom.js")))
+        org.junit.Assert.assertFalse(KickFollowWebView.shouldSkipPlayerScript(android.net.Uri.parse("https://kick.com/terms-of-service")))
+        org.junit.Assert.assertFalse(KickFollowWebView.shouldSkipPlayerScript(android.net.Uri.parse("https://kick.com/api/v2/channels/streamer/follow")))
+        org.junit.Assert.assertFalse(KickFollowWebView.shouldSkipPlayerScript(android.net.Uri.parse("https://kick.com/149e9513-01fa-4fb0-aad4-566afd725d1b/p.js")))
     }
 }

@@ -14,7 +14,7 @@
             app:singleLineTitle="false" />
 
         <ListPreference
-            android:defaultValue="1"
+            android:defaultValue="0"
             android:dialogTitle="@string/update_check_frequency"
             android:entries="@array/updateFrequencyEntries"
             android:entryValues="@array/updateFrequencyValues"

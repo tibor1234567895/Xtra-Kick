@@ -31,6 +31,9 @@ internal class MasterAnimatedEmote(
     val opacity: Int
 
     private var currentFps = framesPerSecond
+    @Volatile
+    var releaseGeneration = 0L
+        private set
     private val subscribers = Collections.synchronizedMap(WeakHashMap<View, Int>())
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isDebounceScheduled = false
@@ -73,21 +76,20 @@ internal class MasterAnimatedEmote(
         currentFps = fps
     }
 
-    fun subscribe(view: View) {
-        synchronized(this) {
-            val currentCount = subscribers[view] ?: 0
-            subscribers[view] = currentCount + 1
-            if (isDebounceScheduled) {
-                mainHandler.removeCallbacks(debouncePauseRunnable)
-                isDebounceScheduled = false
-            }
-            if (delegate.callback !== this) {
-                delegate.callback = this
-            }
-            if (!animatable.isRunning) {
-                animatable.start()
-            }
+    fun subscribe(view: View): Long = synchronized(this) {
+        val currentCount = subscribers[view] ?: 0
+        subscribers[view] = currentCount + 1
+        if (isDebounceScheduled) {
+            mainHandler.removeCallbacks(debouncePauseRunnable)
+            isDebounceScheduled = false
         }
+        if (delegate.callback !== this) {
+            delegate.callback = this
+        }
+        if (!animatable.isRunning) {
+            animatable.start()
+        }
+        releaseGeneration
     }
 
     fun unsubscribe(view: View) {
@@ -130,8 +132,23 @@ internal class MasterAnimatedEmote(
         mainHandler.removeCallbacks(what, who)
     }
 
+    fun stopIfIdleNow() {
+        synchronized(this) {
+            if (subscribers.isEmpty()) {
+                if (isDebounceScheduled) {
+                    mainHandler.removeCallbacks(debouncePauseRunnable)
+                    isDebounceScheduled = false
+                }
+                if (animatable.isRunning) {
+                    animatable.stop()
+                }
+            }
+        }
+    }
+
     fun release() {
         synchronized(this) {
+            releaseGeneration++
             if (isDebounceScheduled) {
                 mainHandler.removeCallbacks(debouncePauseRunnable)
                 isDebounceScheduled = false

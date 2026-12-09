@@ -63,6 +63,10 @@ internal object MasterEmoteManager {
         evicted
     }
 
+    fun stopIdleNow() = synchronized(masters) {
+        masters.values.forEach { it.stopIfIdleNow() }
+    }
+
     fun clear() = synchronized(masters) {
         masters.values.forEach { it.release() }
         masters.clear()

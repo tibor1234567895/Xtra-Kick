@@ -38,8 +38,6 @@ class KickFollowActions @Inject constructor(
     fun accountId(): String? = context.tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
         ?.takeIf { AuthStateHelper.isKickLoggedIn(context) && it.isNotBlank() }
 
-    fun prepare() = kick.prepareKickAccountFollow()
-
     suspend fun refreshFollowState(item: LocalFollowChannel) {
         val login = item.userLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank) ?: return
         val account = accountId() ?: return
@@ -121,9 +119,9 @@ class KickFollowActions @Inject constructor(
         if (accountId() == action.accountId) {
             check(kick.setKickAccountFollow(action.login, action.following)) { "Kick rejected follow update" }
             if (accountId() == action.accountId) {
-                if (!action.following) notifications.disableNotificationsForChannel(listOf(action.channelId, action.login))
                 follows.finishKickFollow(action)
                 DiagnosticLogger.i("KickFollowActions", "Follow intent confirmed: ${action.login}, following=${action.following}")
+                if (!action.following) notifications.disableNotificationsForChannel(listOf(action.channelId, action.login))
             }
         }
         true
@@ -143,7 +141,7 @@ class KickFollowActions @Inject constructor(
             ?: throw IOException("Kick follow session is unavailable or changed")
         val identity = account to credential
         if (verifiedSession == identity) return
-        val websiteAccount = kick.getKickWebUserId()
+        val websiteAccount = kick.getKickWebUserId(allowCache = true)
         val changed = accountId() != account || kick.kickFollowCredentialKey() != credential
         if (websiteAccount == null || changed) throw IOException("Kick follow session is unavailable or changed")
         check(websiteAccount == account) { "Kick follow account changed" }

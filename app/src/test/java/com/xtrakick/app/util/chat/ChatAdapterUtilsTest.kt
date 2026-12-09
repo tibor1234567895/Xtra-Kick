@@ -366,4 +366,69 @@ class ChatAdapterUtilsTest {
     fun emptyEmotesListDoesNotSplit() {
         assertNull(ChatAdapterUtils.splitConcatenatedThirdPartyEmotes("testemote", emptyList()))
     }
+
+    @Test
+    fun indexedMutableListTracksAddMiddleReplacementInPlaceMutationAndClear() {
+        val users = ChatAdapterUtils.IndexedMutableList<com.xtrakick.app.model.chat.StvUser, String> { it.userId }
+        val u1 = com.xtrakick.app.model.chat.StvUser("u1", "paint-1", "badge-1", null)
+        val u2 = com.xtrakick.app.model.chat.StvUser("u2", "paint-2", "badge-2", null)
+        val u3 = com.xtrakick.app.model.chat.StvUser("u3", "paint-3", "badge-3", null)
+        users.addAll(listOf(u1, u2, u3))
+
+        assertSame(u2, ChatAdapterUtils.lookupStvUser(users, "u2"))
+        // In-place field mutation on middle element stays visible through indexed lookup.
+        u2.paintId = "paint-2-updated"
+        assertEquals("paint-2-updated", ChatAdapterUtils.lookupStvUser(users, "u2")?.paintId)
+
+        // Middle element replacement via set() invalidates index even though size/first/last are unchanged.
+        val u2Replaced = com.xtrakick.app.model.chat.StvUser("u2", "paint-new", "badge-new", null)
+        users[1] = u2Replaced
+        assertSame(u2Replaced, ChatAdapterUtils.lookupStvUser(users, "u2"))
+
+        // removeAll + add updates paint index accurately.
+        val paints = ChatAdapterUtils.IndexedMutableList<com.xtrakick.app.model.chat.NamePaint, String> { it.id }
+        val p1 = com.xtrakick.app.model.chat.NamePaint("p1", "LINEAR_GRADIENT", null, null, null, null, null, null)
+        val p1New = com.xtrakick.app.model.chat.NamePaint("p1", "RADIAL_GRADIENT", null, null, null, null, null, null)
+        paints.add(p1)
+        assertEquals("LINEAR_GRADIENT", ChatAdapterUtils.lookupNamePaint(paints, "p1")?.type)
+        paints.removeAll { it.id == "p1" }
+        paints.add(p1New)
+        assertEquals("RADIAL_GRADIENT", ChatAdapterUtils.lookupNamePaint(paints, "p1")?.type)
+
+        // Plain non-indexed List fallback still resolves badges cleanly.
+        val plainBadges = listOf(
+            com.xtrakick.app.model.chat.ChatBadge(setId = "kick:subscriber", version = "1", title = "Sub")
+        )
+        assertEquals("Sub", ChatAdapterUtils.lookupChatBadge(plainBadges, "subscriber", "1")?.title)
+
+        // Clear purges index completely.
+        users.clear()
+        assertNull(ChatAdapterUtils.lookupStvUser(users, "u2"))
+    }
+
+    @Test
+    fun indexedMutableListHonorsListContractAndSubListInvalidation() {
+        val users = ChatAdapterUtils.IndexedMutableList<com.xtrakick.app.model.chat.StvUser, String> { it.userId }
+        val u1 = com.xtrakick.app.model.chat.StvUser("u1", "p1", null, null)
+        val u2 = com.xtrakick.app.model.chat.StvUser("u2", "p2", null, null)
+        val u3 = com.xtrakick.app.model.chat.StvUser("u3", "p3", null, null)
+        users.addAll(listOf(u1, u2, u3))
+
+        // Structural List equals/hashCode contract.
+        val expectedList = listOf(u1, u2, u3)
+        assertEquals(expectedList, users)
+        assertEquals(expectedList.hashCode(), users.hashCode())
+
+        // Build index, then mutate through subList() AFTER index is built.
+        assertSame(u2, ChatAdapterUtils.lookupStvUser(users, "u2"))
+        val sub = users.subList(1, 3)
+        val u2New = com.xtrakick.app.model.chat.StvUser("u2", "p2-sub", null, null)
+        sub[0] = u2New
+        assertSame(u2New, ChatAdapterUtils.lookupStvUser(users, "u2"))
+
+        sub.clear()
+        assertNull(ChatAdapterUtils.lookupStvUser(users, "u2"))
+        assertNull(ChatAdapterUtils.lookupStvUser(users, "u3"))
+        assertSame(u1, ChatAdapterUtils.lookupStvUser(users, "u1"))
+    }
 }

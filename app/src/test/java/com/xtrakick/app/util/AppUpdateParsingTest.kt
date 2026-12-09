@@ -87,7 +87,7 @@ class AppUpdateParsingTest {
     }
 
     @Test
-    fun ignoresCustomFeedAndRejectsTheInstalledVersion() = runBlocking {
+    fun ignoresCustomFeedAndRejectsTheInstalledVersionWithoutHittingApi() = runBlocking {
         val target = "https://github.com/tibor1234567895/Xtra-Kick/releases/download/latest/"
         val requested = mutableListOf<String>()
         val update = fetchAppUpdate(json, "https://example.com/releases", 0) { url ->
@@ -100,7 +100,49 @@ class AppUpdateParsingTest {
             """ else """{"versionCode":${BuildConfig.VERSION_CODE}}"""
         }
         assertNull(update)
-        assertEquals(listOf(OFFICIAL_UPDATE_FEED, "${target}release-version.json"), requested)
+        assertEquals(listOf("${target}release-version.json"), requested)
+    }
+
+    @Test
+    fun directReleaseVersionUrlMapsTagFeedsAndRejectsUntrustedOrLatest() {
+        assertEquals(
+            "https://github.com/tibor1234567895/Xtra-Kick/releases/download/latest/release-version.json",
+            directReleaseVersionUrl(OFFICIAL_UPDATE_FEED),
+        )
+        assertEquals(
+            "https://github.com/tibor1234567895/Xtra-Kick/releases/download/v2.55.0/release-version.json",
+            directReleaseVersionUrl("  https://api.github.com/repos/tibor1234567895/Xtra-Kick/releases/tags/v2.55.0  "),
+        )
+        assertEquals(
+            "https://github.com/tibor1234567895/Xtra-Kick/releases/download/v2.55.0%20beta/release-version.json",
+            directReleaseVersionUrl("https://api.github.com/repos/tibor1234567895/Xtra-Kick/releases/tags/v2.55.0%20beta"),
+        )
+        assertFalse(isOfficialUpdateFeed("$OFFICIAL_UPDATE_FEED?foo=bar"))
+        assertNull(directReleaseVersionUrl("$OFFICIAL_UPDATE_FEED?foo=bar"))
+        assertNull(directReleaseVersionUrl("https://api.github.com/repos/tibor1234567895/Xtra-Kick/releases/latest"))
+        assertNull(directReleaseVersionUrl("https://example.com/releases/tags/latest"))
+    }
+
+    @Test
+    fun newerReleaseChecksVersionJsonOnceBeforeFetchingReleaseMetadata() = runBlocking {
+        val target = "https://github.com/tibor1234567895/Xtra-Kick/releases/download/latest/"
+        val requested = mutableListOf<String>()
+        val result = fetchAppUpdateResult(
+            json = json,
+            configuredFeed = OFFICIAL_UPDATE_FEED,
+            lastChecked = 0L,
+            preferVersionCode = true,
+        ) { url ->
+            requested.add(url)
+            if (url == OFFICIAL_UPDATE_FEED) """
+                {"published_at":"2026-11-18T12:00:00Z","assets":[
+                    {"name":"app-release.apk","browser_download_url":"${target}app-release.apk"},
+                    {"name":"release-version.json","browser_download_url":"${target}release-version.json"}
+                ]}
+            """ else """{"versionCode":${BuildConfig.VERSION_CODE + 1}}"""
+        }
+        assertTrue(result is AppUpdateCheckResult.UpdateAvailable)
+        assertEquals(listOf("${target}release-version.json", OFFICIAL_UPDATE_FEED), requested)
     }
 
     @Test
@@ -316,7 +358,9 @@ class AppUpdateParsingTest {
 
     @Test
     fun fetchAppUpdateTextReturnsBodyOn200AndNullOnErrors() = runBlocking {
+        val cacheControls = mutableListOf<String?>()
         val client = OkHttpClient.Builder().addInterceptor { chain ->
+            cacheControls += chain.request().header("Cache-Control")
             val (code, body) = when (chain.request().url.encodedPath) {
                 "/ok" -> 200 to """{"versionCode":225}"""
                 "/not-found" -> 404 to "missing"
@@ -334,6 +378,7 @@ class AppUpdateParsingTest {
         assertEquals("""{"versionCode":225}""", fetchAppUpdateText(client, "https://example.test/ok"))
         assertNull(fetchAppUpdateText(client, "https://example.test/not-found"))
         assertNull(fetchAppUpdateText(client, "https://example.test/error"))
+        assertEquals(listOf("no-cache", "no-cache", "no-cache"), cacheControls)
     }
 
     @Test
@@ -480,13 +525,15 @@ class AppUpdateParsingTest {
         }
         assertEquals(AppUpdateCheckResult.UpToDate, upToDate)
 
-        // When release-version.json is advertised but fails to load on release builds, report Failed (not UpToDate).
+        // When release-version.json is advertised but fails to load on release builds, report Failed (not UpToDate) without re-fetching it.
+        val failedVersionRequests = mutableListOf<String>()
         val failedOnVersionFetch = fetchAppUpdateResult(
             json = json,
             configuredFeed = OFFICIAL_UPDATE_FEED,
             lastChecked = Long.MAX_VALUE,
             preferVersionCode = true,
         ) { url ->
+            failedVersionRequests += url
             if (url == OFFICIAL_UPDATE_FEED) """
                 {"published_at":"2026-11-18T12:00:00Z","assets":[
                     {"name":"app-release.apk","browser_download_url":"${target}app-release.apk"},
@@ -495,6 +542,7 @@ class AppUpdateParsingTest {
             """ else null
         }
         assertEquals(AppUpdateCheckResult.Failed, failedOnVersionFetch)
+        assertEquals(listOf("${target}release-version.json", OFFICIAL_UPDATE_FEED), failedVersionRequests)
 
         // When a release payload has no usable APK asset on release builds, report Failed (not UpToDate).
         val failedOnMissingApk = fetchAppUpdateResult(
@@ -504,5 +552,101 @@ class AppUpdateParsingTest {
             preferVersionCode = true,
         ) { """{"published_at":"2026-11-18T12:00:00Z","assets":[]}""" }
         assertEquals(AppUpdateCheckResult.Failed, failedOnMissingApk)
+    }
+
+    @Test
+    fun fetchAppUpdateResultHandlesMissingVersionAssetLatestFeedHtmlAndDebugShortCircuit() = runBlocking {
+        val target = "https://github.com/tibor1234567895/Xtra-Kick/releases/download/latest/"
+        val releaseTime = checkNotNull(KickApiHelper.parseIso8601DateUTC("2026-11-18T12:00:00Z"))
+        val releaseWithVersion = """
+            {"published_at":"2026-11-18T12:00:00Z","assets":[
+                {"name":"app-release.apk","browser_download_url":"${target}app-release.apk"},
+                {"name":"release-version.json","browser_download_url":"${target}release-version.json"}
+            ]}
+        """
+
+        // 1. Missing release-version.json (404 / null) falls back to API feed and succeeds by timestamp when asset isn't listed.
+        val fallbackUpdate = fetchAppUpdateResult(
+            json = json,
+            configuredFeed = OFFICIAL_UPDATE_FEED,
+            lastChecked = releaseTime - 60_000L,
+            skippedReleaseTime = 0L,
+            preferVersionCode = true,
+        ) { url ->
+            if (url == OFFICIAL_UPDATE_FEED) """
+                {"published_at":"2026-11-18T12:00:00Z","assets":[
+                    {"name":"app-release.apk","browser_download_url":"${target}app-release.apk"}
+                ]}
+            """ else null
+        }
+        assertTrue(fallbackUpdate is AppUpdateCheckResult.UpdateAvailable)
+
+        // 2. /releases/latest has no direct release-version URL, so API feed is fetched first then release-version.json from assets.
+        val latestFeed = "https://api.github.com/repos/tibor1234567895/Xtra-Kick/releases/latest"
+        val latestRequests = mutableListOf<String>()
+        val latestResult = fetchAppUpdateResult(
+            json = json,
+            configuredFeed = latestFeed,
+            lastChecked = 0L,
+            preferVersionCode = true,
+        ) { url ->
+            latestRequests += url
+            if (url == latestFeed) releaseWithVersion else """{"versionCode":${BuildConfig.VERSION_CODE + 1}}"""
+        }
+        assertTrue(latestResult is AppUpdateCheckResult.UpdateAvailable)
+        assertEquals(listOf(latestFeed, "${target}release-version.json"), latestRequests)
+
+        // 3. Non-JSON (e.g., captive portal HTML) on feed returns Failed without throwing.
+        val malformedFeedResult = fetchAppUpdateResult(
+            json = json,
+            configuredFeed = OFFICIAL_UPDATE_FEED,
+            lastChecked = 0L,
+            preferVersionCode = true,
+        ) { url ->
+            if (url == OFFICIAL_UPDATE_FEED) "<html>login required</html>" else null
+        }
+        assertEquals(AppUpdateCheckResult.Failed, malformedFeedResult)
+
+        // 4. Debug builds (preferVersionCode = false) still short-circuit to UpToDate without hitting api.github.com.
+        val debugRequested = mutableListOf<String>()
+        val debugUpToDate = fetchAppUpdateResult(
+            json = json,
+            configuredFeed = OFFICIAL_UPDATE_FEED,
+            lastChecked = 0L,
+            preferVersionCode = false,
+        ) { url ->
+            debugRequested += url
+            """{"versionCode":${BuildConfig.VERSION_CODE}}"""
+        }
+        assertEquals(AppUpdateCheckResult.UpToDate, debugUpToDate)
+        assertEquals(listOf("${target}release-version.json"), debugRequested)
+
+        // 5. IOException on direct release-version.json fails fast without attempting api.github.com.
+        val offlineRequested = mutableListOf<String>()
+        val offlineResult = fetchAppUpdateResult(
+            json = json,
+            configuredFeed = OFFICIAL_UPDATE_FEED,
+            lastChecked = 0L,
+            preferVersionCode = true,
+        ) { url ->
+            offlineRequested += url
+            throw IOException("offline")
+        }
+        assertEquals(AppUpdateCheckResult.Failed, offlineResult)
+        assertEquals(listOf("${target}release-version.json"), offlineRequested)
+
+        // 6. Padded configuredFeed is trimmed before passing to loadText.
+        val paddedRequested = mutableListOf<String>()
+        val paddedResult = fetchAppUpdateResult(
+            json = json,
+            configuredFeed = "  $OFFICIAL_UPDATE_FEED  ",
+            lastChecked = 0L,
+            preferVersionCode = true,
+        ) { url ->
+            paddedRequested += url
+            if (url == OFFICIAL_UPDATE_FEED) releaseWithVersion else """{"versionCode":${BuildConfig.VERSION_CODE + 1}}"""
+        }
+        assertTrue(paddedResult is AppUpdateCheckResult.UpdateAvailable)
+        assertEquals(listOf("${target}release-version.json", OFFICIAL_UPDATE_FEED), paddedRequested)
     }
 }

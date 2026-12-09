@@ -50,6 +50,7 @@ import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.KickOAuthConfig
 import com.xtrakick.app.util.WebSocketRuntime
+import com.xtrakick.app.util.chat.ChatAdapterUtils
 import com.xtrakick.app.util.chat.ChatListParityUtils
 import com.xtrakick.app.util.chat.ChatReplayPacing
 import com.xtrakick.app.util.chat.KickCentrifugoChatWebSocket
@@ -393,8 +394,8 @@ class ChatViewModel @Inject constructor(
     private var loadedUserEmotes = false
     val localChatEmotes = mutableListOf<ChatEmote>()
     val thirdPartyEmotes = mutableListOf<Emote>()
-    val globalBadges = mutableListOf<ChatBadge>()
-    val channelBadges = mutableListOf<ChatBadge>()
+    val globalBadges: MutableList<ChatBadge> = ChatAdapterUtils.IndexedMutableList { it.setId.removePrefix("kick:") to it.version }
+    val channelBadges: MutableList<ChatBadge> = ChatAdapterUtils.IndexedMutableList { it.setId.removePrefix("kick:") to it.version }
 
     val roomState = MutableStateFlow<RoomState?>(null)
     val raid = MutableStateFlow<Raid?>(null)
@@ -423,10 +424,10 @@ class ChatViewModel @Inject constructor(
     private var lastPinnedGiftId: String? = null
     private val giftTrainAggregator = GiftTrainAggregator()
     private var giftTrainExpiryJob: Job? = null
-    val namePaints = mutableListOf<NamePaint>()
-    val stvBadges = mutableListOf<StvBadge>()
+    val namePaints: MutableList<NamePaint> = ChatAdapterUtils.IndexedMutableList { it.id }
+    val stvBadges: MutableList<StvBadge> = ChatAdapterUtils.IndexedMutableList { it.id }
     val personalEmoteSets = mutableMapOf<String, List<Emote>>()
-    val stvUsers = mutableListOf<StvUser>()
+    val stvUsers: MutableList<StvUser> = ChatAdapterUtils.IndexedMutableList { it.userId }
     var channelStvEmoteSetId: String? = null
     private var channelStvEmoteLoadJob: Job? = null
     private var nativeEmoteLoadJob: Job? = null
@@ -3508,8 +3509,12 @@ class ChatViewModel @Inject constructor(
             val wantPaint = showPaints && !paintId.isNullOrBlank()
             val wantBadge = showBadges && !badgeId.isNullOrBlank()
             if (!wantPaint && !wantBadge) return@launch
-            val missingPaint = wantPaint && synchronized(namePaints) { namePaints.none { it.id == paintId } }
-            val missingBadge = wantBadge && synchronized(stvBadges) { stvBadges.none { it.id == badgeId } }
+            val missingPaint = wantPaint && synchronized(namePaints) {
+                ChatAdapterUtils.lookupNamePaint(namePaints, paintId) == null
+            }
+            val missingBadge = wantBadge && synchronized(stvBadges) {
+                ChatAdapterUtils.lookupStvBadge(stvBadges, badgeId) == null
+            }
             if (missingPaint || missingBadge) {
                 runCatching {
                     playerRepository.loadStvCosmetics(
@@ -3536,7 +3541,7 @@ class ChatViewModel @Inject constructor(
                 }
             }
             val changed = synchronized(stvUsers) {
-                val existing = stvUsers.find { it.userId == id }
+                val existing = ChatAdapterUtils.lookupStvUser(stvUsers, id)
                 if (existing != null) {
                     var touched = false
                     if (existing.paintId.isNullOrBlank() && wantPaint) {
@@ -4885,7 +4890,13 @@ class ChatViewModel @Inject constructor(
                             val existingSet = personalEmoteSets[result.setId]?.filter { it.name !in removedEmotes } ?: emptyList()
                             personalEmoteSets.remove(result.setId)
                             val set = existingSet + result.added + result.updated.map { it.second }
-                            personalEmoteSets[result.setId] = set
+                            val indexedSet = ChatAdapterUtils.IndexedMutableList<Emote, String> { emote ->
+                                emote.name?.takeIf(String::isNotBlank)
+                            }.apply {
+                                addAll(set)
+                                keyMap()
+                            }
+                            personalEmoteSets[result.setId] = indexedSet
                         }
                         if (isLoggedIn && !accountId.isNullOrBlank() && result.setId == userStvEmoteSetId) {
                             viewModelScope.launch {
@@ -4905,7 +4916,9 @@ class ChatViewModel @Inject constructor(
                     is StvEventApiUtils.Cosmetic.Paint -> {
                         if (showNamePaints) {
                             synchronized(namePaints) {
-                                namePaints.find { it.id == result.paint.id }?.let { namePaints.remove(it) }
+                                result.paint.id?.let { id ->
+                                    ChatAdapterUtils.lookupNamePaint(namePaints, id)?.let { namePaints.remove(it) }
+                                }
                                 namePaints.add(result.paint)
                             }
                         }
@@ -4913,7 +4926,7 @@ class ChatViewModel @Inject constructor(
                     is StvEventApiUtils.Cosmetic.Badge -> {
                         if (showStvBadges) {
                             synchronized(stvBadges) {
-                                stvBadges.find { it.id == result.badge.id }?.let { stvBadges.remove(it) }
+                                ChatAdapterUtils.lookupStvBadge(stvBadges, result.badge.id)?.let { stvBadges.remove(it) }
                                 stvBadges.add(result.badge)
                             }
                         }
@@ -4930,7 +4943,7 @@ class ChatViewModel @Inject constructor(
                     is StvEventApiUtils.Entitlement.Paint -> {
                         if (showNamePaints) {
                             synchronized(stvUsers) {
-                                val user = stvUsers.find { it.userId == result.userId }
+                                val user = ChatAdapterUtils.lookupStvUser(stvUsers, result.userId)
                                 if (user != null) {
                                     if (user.paintId != result.paintId) {
                                         user.paintId = result.paintId
@@ -4953,7 +4966,7 @@ class ChatViewModel @Inject constructor(
                     is StvEventApiUtils.Entitlement.Badge -> {
                         if (showStvBadges) {
                             synchronized(stvUsers) {
-                                val user = stvUsers.find { it.userId == result.userId }
+                                val user = ChatAdapterUtils.lookupStvUser(stvUsers, result.userId)
                                 if (user != null) {
                                     if (user.badgeId != result.badgeId) {
                                         user.badgeId = result.badgeId
@@ -4976,7 +4989,7 @@ class ChatViewModel @Inject constructor(
                     is StvEventApiUtils.Entitlement.EmoteSet -> {
                         if (showPersonalEmotes) {
                             synchronized(stvUsers) {
-                                val user = stvUsers.find { it.userId == result.userId }
+                                val user = ChatAdapterUtils.lookupStvUser(stvUsers, result.userId)
                                 if (user != null) {
                                     if (user.emoteSetId != result.setId) {
                                         user.emoteSetId = result.setId

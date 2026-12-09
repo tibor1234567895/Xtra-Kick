@@ -28,7 +28,6 @@ import android.view.KeyEvent
 import android.view.Menu
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.CookieManager
 import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
@@ -476,12 +475,6 @@ class MainActivity : BaseStateActivity() {
             viewModel.checkUpdatesIfNeeded()
         }
         initNavigation()
-        Looper.myQueue().addIdleHandler {
-            val _ = runCatching {
-                CookieManager.getInstance().setAcceptCookie(true)
-            }
-            false
-        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.checkNetworkStatus.collectLatest {

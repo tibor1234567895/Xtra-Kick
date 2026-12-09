@@ -238,6 +238,14 @@
 
     <SwitchPreferenceCompat
         android:defaultValue="false"
+        android:key="chat_disable_pinned_messages"
+        android:title="@string/disable_pinned_messages"
+        android:summary="@string/disable_pinned_messages_summary"
+        app:iconSpaceReserved="false"
+        app:singleLineTitle="false" />
+
+    <SwitchPreferenceCompat
+        android:defaultValue="false"
         android:key="chat_remember_dismissed_pins"
         android:title="@string/remember_dismissed_pinned_messages"
         android:summary="@string/remember_dismissed_pinned_messages_summary"

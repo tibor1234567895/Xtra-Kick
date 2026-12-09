@@ -156,6 +156,10 @@ object ChatAdapterUtils {
         MasterEmoteManager.clear()
     }
 
+    fun stopIdleMasterEmotesNow() {
+        MasterEmoteManager.stopIdleNow()
+    }
+
     fun clearViewCaches() {
         MasterEmoteManager.clear()
         synchronized(preparedMessages) {
@@ -247,6 +251,239 @@ object ChatAdapterUtils {
     private const val CHAT_IMAGE_CACHE_SIZE = 300
     private val preparedMessages = Collections.synchronizedMap(WeakHashMap<ChatMessage, MutableMap<Long, MessageResult>>())
     private val chatImageCoordinator = RequestCoordinator<ChatImageKey, Drawable>(CHAT_IMAGE_CACHE_SIZE)
+
+    internal class IndexedMutableList<T, K>(
+        private val keySelector: (T) -> K?,
+    ) : MutableList<T> {
+        private val delegate = ArrayList<T>()
+        private var index: HashMap<K, T>? = null
+        @Volatile
+        private var dirty = true
+
+        @Synchronized
+        private fun markDirty() {
+            dirty = true
+        }
+
+        @Synchronized
+        private fun ensureIndex(): HashMap<K, T> {
+            val current = index
+            if (!dirty && current != null) return current
+            val rebuilt = HashMap<K, T>((delegate.size * 2).coerceAtLeast(16))
+            for (item in delegate) {
+                val key = keySelector(item)
+                if (key != null) {
+                    rebuilt.putIfAbsent(key, item)
+                }
+            }
+            index = rebuilt
+            dirty = false
+            return rebuilt
+        }
+
+        @Synchronized
+        fun findByKey(key: K): T? = if (delegate.isEmpty()) null else ensureIndex()[key]
+
+        @Synchronized
+        fun keyMap(): Map<K, T> = if (delegate.isEmpty()) emptyMap() else ensureIndex()
+
+        override val size: Int @Synchronized get() = delegate.size
+        @Synchronized override fun contains(element: T): Boolean = delegate.contains(element)
+        @Synchronized override fun containsAll(elements: Collection<T>): Boolean = delegate.containsAll(elements)
+        @Synchronized override fun get(index: Int): T = delegate[index]
+        @Synchronized override fun indexOf(element: T): Int = delegate.indexOf(element)
+        @Synchronized override fun isEmpty(): Boolean = delegate.isEmpty()
+        @Synchronized override fun lastIndexOf(element: T): Int = delegate.lastIndexOf(element)
+        @Synchronized override fun equals(other: Any?): Boolean = delegate == other
+        @Synchronized override fun hashCode(): Int = delegate.hashCode()
+        @Synchronized override fun toString(): String = delegate.toString()
+
+        @Synchronized
+        override fun add(element: T): Boolean {
+            dirty = true
+            return delegate.add(element)
+        }
+
+        @Synchronized
+        override fun add(index: Int, element: T) {
+            dirty = true
+            delegate.add(index, element)
+        }
+
+        @Synchronized
+        override fun addAll(index: Int, elements: Collection<T>): Boolean {
+            val changed = delegate.addAll(index, elements)
+            if (changed) dirty = true
+            return changed
+        }
+
+        @Synchronized
+        override fun addAll(elements: Collection<T>): Boolean {
+            val changed = delegate.addAll(elements)
+            if (changed) dirty = true
+            return changed
+        }
+
+        @Synchronized
+        override fun clear() {
+            delegate.clear()
+            index = null
+            dirty = true
+        }
+
+        @Synchronized
+        override fun remove(element: T): Boolean {
+            val changed = delegate.remove(element)
+            if (changed) dirty = true
+            return changed
+        }
+
+        @Synchronized
+        override fun removeAll(elements: Collection<T>): Boolean {
+            val changed = delegate.removeAll(elements.toSet())
+            if (changed) dirty = true
+            return changed
+        }
+
+        @Synchronized
+        override fun removeAt(index: Int): T {
+            dirty = true
+            return delegate.removeAt(index)
+        }
+
+        @Synchronized
+        override fun retainAll(elements: Collection<T>): Boolean {
+            val changed = delegate.retainAll(elements.toSet())
+            if (changed) dirty = true
+            return changed
+        }
+
+        @Synchronized
+        override fun set(index: Int, element: T): T {
+            dirty = true
+            return delegate.set(index, element)
+        }
+
+        @Synchronized
+        override fun iterator(): MutableIterator<T> = wrapIterator(delegate.iterator())
+
+        private fun wrapIterator(base: MutableIterator<T>): MutableIterator<T> =
+            object : MutableIterator<T> by base {
+                override fun remove() {
+                    base.remove()
+                    markDirty()
+                }
+            }
+
+        @Synchronized
+        override fun listIterator(): MutableListIterator<T> = wrapListIterator(delegate.listIterator())
+
+        @Synchronized
+        override fun listIterator(index: Int): MutableListIterator<T> = wrapListIterator(delegate.listIterator(index))
+
+        private fun wrapListIterator(base: MutableListIterator<T>): MutableListIterator<T> =
+            object : MutableListIterator<T> by base {
+                override fun add(element: T) {
+                    base.add(element)
+                    markDirty()
+                }
+
+                override fun remove() {
+                    base.remove()
+                    markDirty()
+                }
+
+                override fun set(element: T) {
+                    base.set(element)
+                    markDirty()
+                }
+            }
+
+        @Synchronized
+        override fun subList(fromIndex: Int, toIndex: Int): MutableList<T> =
+            InvalidatingSubList(delegate.subList(fromIndex, toIndex))
+
+        private inner class InvalidatingSubList(
+            private val backing: MutableList<T>,
+        ) : MutableList<T> by backing {
+            override fun add(element: T): Boolean = backing.add(element).also { if (it) markDirty() }
+            override fun add(index: Int, element: T) {
+                backing.add(index, element)
+                markDirty()
+            }
+            override fun addAll(elements: Collection<T>): Boolean = backing.addAll(elements).also { if (it) markDirty() }
+            override fun addAll(index: Int, elements: Collection<T>): Boolean = backing.addAll(index, elements).also { if (it) markDirty() }
+            override fun clear() {
+                backing.clear()
+                markDirty()
+            }
+            override fun remove(element: T): Boolean = backing.remove(element).also { if (it) markDirty() }
+            override fun removeAll(elements: Collection<T>): Boolean = backing.removeAll(elements.toSet()).also { if (it) markDirty() }
+            override fun removeAt(index: Int): T = backing.removeAt(index).also { markDirty() }
+            override fun retainAll(elements: Collection<T>): Boolean = backing.retainAll(elements.toSet()).also { if (it) markDirty() }
+            override fun set(index: Int, element: T): T = backing.set(index, element).also { markDirty() }
+            override fun iterator(): MutableIterator<T> = wrapIterator(backing.iterator())
+            override fun listIterator(): MutableListIterator<T> = wrapListIterator(backing.listIterator())
+            override fun listIterator(index: Int): MutableListIterator<T> = wrapListIterator(backing.listIterator(index))
+            override fun subList(fromIndex: Int, toIndex: Int): MutableList<T> =
+                InvalidatingSubList(backing.subList(fromIndex, toIndex))
+            override fun equals(other: Any?): Boolean = backing == other
+            override fun hashCode(): Int = backing.hashCode()
+            override fun toString(): String = backing.toString()
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun lookupChatBadge(badges: List<ChatBadge>, normalizedSetId: String, version: String): ChatBadge? {
+        if (badges.isEmpty()) return null
+        if (badges is IndexedMutableList<*, *>) {
+            return (badges as IndexedMutableList<ChatBadge, Pair<String, String>>).findByKey(normalizedSetId to version)
+        }
+        return badges.find { it.setId.removePrefix("kick:") == normalizedSetId && it.version == version }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun lookupStvUser(users: List<StvUser>, userId: String): StvUser? {
+        if (users.isEmpty()) return null
+        if (users is IndexedMutableList<*, *>) {
+            return (users as IndexedMutableList<StvUser, String>).findByKey(userId)
+        }
+        return users.find { it.userId == userId }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun lookupStvBadge(badges: List<StvBadge>, badgeId: String): StvBadge? {
+        if (badges.isEmpty()) return null
+        if (badges is IndexedMutableList<*, *>) {
+            return (badges as IndexedMutableList<StvBadge, String>).findByKey(badgeId)
+        }
+        return badges.find { it.id == badgeId }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun lookupNamePaint(paints: List<NamePaint>, paintId: String): NamePaint? {
+        if (paints.isEmpty()) return null
+        if (paints is IndexedMutableList<*, *>) {
+            return (paints as IndexedMutableList<NamePaint, String>).findByKey(paintId)
+        }
+        return paints.find { it.id == paintId }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun lookupPersonalEmotesByName(personalEmotes: List<Emote>?): Map<String, Emote>? {
+        if (personalEmotes.isNullOrEmpty()) return null
+        if (personalEmotes is IndexedMutableList<*, *>) {
+            return (personalEmotes as IndexedMutableList<Emote, String>).keyMap()
+        }
+        val map = HashMap<String, Emote>(personalEmotes.size * 2)
+        for (e in personalEmotes) {
+            val name = e.name
+            if (!name.isNullOrBlank()) {
+                map.putIfAbsent(name, e)
+            }
+        }
+        return map
+    }
 
     internal data class ChatImageKey(
         val source: String,
@@ -733,10 +970,10 @@ object ChatAdapterUtils {
                     // use raw API set ids; normalize both sides or the catalogs never match.
                     val chatBadgeSetId = chatBadge.setId.removePrefix("kick:")
                     val badge = synchronized(channelBadges) {
-                        channelBadges.find { it.setId.removePrefix("kick:") == chatBadgeSetId && it.version == chatBadge.version }
+                        lookupChatBadge(channelBadges, chatBadgeSetId, chatBadge.version)
                     } ?:
                     synchronized(globalBadges) {
-                        globalBadges.find { it.setId.removePrefix("kick:") == chatBadgeSetId && it.version == chatBadge.version }
+                        lookupChatBadge(globalBadges, chatBadgeSetId, chatBadge.version)
                     }
                     if (badge != null) {
                         builder.append(". ")
@@ -795,13 +1032,13 @@ object ChatAdapterUtils {
                 }
                 val stvUser = if ((showStvBadges || showNamePaints || showPersonalEmotes) && !chatMessage.userId.isNullOrBlank()) {
                     synchronized(stvUsers) {
-                        stvUsers.find { it.userId == chatMessage.userId }
+                        lookupStvUser(stvUsers, chatMessage.userId)
                     }
                 } else null
                 if (showStvBadges && !chatMessage.userId.isNullOrBlank()) {
                     val badge = stvUser?.badgeId?.let { badgeId ->
                         synchronized(stvBadges) {
-                            stvBadges.find { it.id == badgeId }
+                            lookupStvBadge(stvBadges, badgeId)
                         }
                     }
                     if (badge != null) {
@@ -855,7 +1092,7 @@ object ChatAdapterUtils {
                     if (showNamePaints && !chatMessage.userId.isNullOrBlank()) {
                         stvUser?.paintId?.let { paintId ->
                             synchronized(namePaints) {
-                                namePaints.find { it.id == paintId }
+                                lookupNamePaint(namePaints, paintId)
                             }
                         }?.let { paint ->
                             when (paint.type) {
@@ -1100,7 +1337,7 @@ object ChatAdapterUtils {
                 personalEmotes,
                 thirdPartyEmotes
             )
-            val personalEmotesByName = personalEmotes?.filter { !it.name.isNullOrBlank() }?.associateBy { it.name!! }
+            val personalEmotesByName = lookupPersonalEmotesByName(personalEmotes)
             for (value in split) {
                 val emote = personalEmotesByName?.get(value) ?: concatenatedEmoteMatcher.getExactEmote(value)
                 if (emote != null) {
@@ -1398,55 +1635,80 @@ object ChatAdapterUtils {
         if (imagePaint != null) {
             val paintUrl = imagePaint.imageUrl
             val paintTargetSize = ((itemView as? android.widget.TextView)?.lineHeight?.takeIf { it > 0 } ?: badgeSize).coerceAtLeast(1)
-            try {
-                fragment.requireContext().imageLoader.enqueue(
-                    ImageRequest.Builder(fragment.requireContext()).apply {
-                        data(paintUrl)
-                        size(paintTargetSize, paintTargetSize)
-                        crossfade(false)
-                        httpHeaders(NetworkHeaders.Builder().apply {
-                            add("User-Agent", "Xtra/" + BuildConfig.VERSION_NAME)
-                        }.build())
-                        target(
-                            onSuccess = onSuccess@{
-                                if (!isCurrentBinding()) return@onSuccess
-                                (it.asDrawable(fragment.resources)).let { loaded ->
-                                    val result = if (loaded is Animatable && animateGifs && MasterEmoteManager.isSyncEnabled) {
-                                        if (paintUrl != null) {
-                                            val key = ChatImageKey(paintUrl, paintTargetSize, isEmote = false, isAnimated = true)
-                                            val master = MasterEmoteManager.getOrCreateMaster(key, loaded, paintTargetSize, animatedEmoteFps)
-                                            ProxyEmoteDrawable(master, itemView).also { proxy ->
-                                                startAnimationIfOnScreen(proxy, itemView)
+            val paintKey = if (paintUrl != null && animateGifs && MasterEmoteManager.isSyncEnabled) {
+                ChatImageKey(paintUrl, paintTargetSize, isEmote = false, isAnimated = true)
+            } else null
+            val existingPaintMaster = paintKey?.let { MasterEmoteManager.getMaster(it) }
+            if (existingPaintMaster != null) {
+                val proxy = ProxyEmoteDrawable(existingPaintMaster, itemView).also {
+                    startAnimationIfOnScreen(it, itemView)
+                }
+                try {
+                    builder.setSpan(
+                        NamePaintImageSpan(
+                            userName!!,
+                            imagePaint.shadows,
+                            (itemView.background as? ColorDrawable)?.color,
+                            backgroundColor,
+                            proxy
+                        ),
+                        userNameStartIndex!!,
+                        userNameStartIndex + userName.length,
+                        SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                } catch (_: IndexOutOfBoundsException) {
+                }
+                bind(builder)
+            } else {
+                try {
+                    fragment.requireContext().imageLoader.enqueue(
+                        ImageRequest.Builder(fragment.requireContext()).apply {
+                            data(paintUrl)
+                            size(paintTargetSize, paintTargetSize)
+                            crossfade(false)
+                            httpHeaders(NetworkHeaders.Builder().apply {
+                                add("User-Agent", "Xtra/" + BuildConfig.VERSION_NAME)
+                            }.build())
+                            target(
+                                onSuccess = onSuccess@{
+                                    if (!isCurrentBinding()) return@onSuccess
+                                    (it.asDrawable(fragment.resources)).let { loaded ->
+                                        val result = if (loaded is Animatable && animateGifs && MasterEmoteManager.isSyncEnabled) {
+                                            if (paintKey != null) {
+                                                val master = MasterEmoteManager.getOrCreateMaster(paintKey, loaded, paintTargetSize, animatedEmoteFps)
+                                                ProxyEmoteDrawable(master, itemView).also { proxy ->
+                                                    startAnimationIfOnScreen(proxy, itemView)
+                                                }
+                                            } else {
+                                                throttleAnimatedDrawable(loaded, itemView, animatedEmoteFps).also { anim ->
+                                                    startAnimationIfOnScreen(anim, itemView)
+                                                }
                                             }
-                                        } else {
-                                            throttleAnimatedDrawable(loaded, itemView, animatedEmoteFps).also { anim ->
-                                                startAnimationIfOnScreen(anim, itemView)
-                                            }
+                                        } else loaded
+                                        try {
+                                            builder.setSpan(
+                                                NamePaintImageSpan(
+                                                    userName!!,
+                                                    imagePaint.shadows,
+                                                    (itemView.background as? ColorDrawable)?.color,
+                                                    backgroundColor,
+                                                    result
+                                                ),
+                                                userNameStartIndex!!,
+                                                userNameStartIndex + userName.length,
+                                                SPAN_EXCLUSIVE_EXCLUSIVE
+                                            )
+                                        } catch (_: IndexOutOfBoundsException) {
                                         }
-                                    } else loaded
-                                    try {
-                                        builder.setSpan(
-                                            NamePaintImageSpan(
-                                                userName!!,
-                                                imagePaint.shadows,
-                                                (itemView.background as? ColorDrawable)?.color,
-                                                backgroundColor,
-                                                result
-                                            ),
-                                            userNameStartIndex!!,
-                                            userNameStartIndex + userName.length,
-                                            SPAN_EXCLUSIVE_EXCLUSIVE
-                                        )
-                                    } catch (e: IndexOutOfBoundsException) {
+                                        bind(builder)
                                     }
-                                    bind(builder)
-                                }
-                            },
-                        )
-                    }.build()
-                )
-            } catch (t: Throwable) {
-                DiagnosticLogger.w("ChatAdapterUtils", "Failed to enqueue paint ImageRequest", t)
+                                },
+                            )
+                        }.build()
+                    )
+                } catch (t: Throwable) {
+                    DiagnosticLogger.w("ChatAdapterUtils", "Failed to enqueue paint ImageRequest", t)
+                }
             }
         }
         images.forEach { image ->
@@ -1499,6 +1761,11 @@ object ChatAdapterUtils {
         }
     }
 
+    internal fun findExistingMaster(key: ChatImageKey): MasterAnimatedEmote? {
+        val masterKey = if (key.isAnimated) key else key.copy(isAnimated = true)
+        return MasterEmoteManager.getMaster(masterKey)
+    }
+
     private fun loadImage(
         fragment: Fragment,
         image: Image,
@@ -1516,7 +1783,7 @@ object ChatAdapterUtils {
             return
         }
         val isAnimated = (image.isAnimated || image.format.equals("gif", true))
-        val isSyncCandidate = isAnimated && animateGifs && image.isEmote && MasterEmoteManager.isSyncEnabled
+        val isSyncCandidate = isAnimated && animateGifs && MasterEmoteManager.isSyncEnabled
 
         image.localDataLoader?.let { load ->
             fragment.viewLifecycleOwner.lifecycleScope.launch {
@@ -1539,13 +1806,14 @@ object ChatAdapterUtils {
         }
         val key = createChatImageKey(image, source, targetHeight)
         if (key != null) {
-            if (isSyncCandidate) {
-                val existingMaster = MasterEmoteManager.getMaster(key)
+            if (animateGifs && MasterEmoteManager.isSyncEnabled) {
+                val existingMaster = findExistingMaster(key)
                 if (existingMaster != null) {
                     onLoaded(ProxyEmoteDrawable(existingMaster, itemView))
                     return
                 }
-
+            }
+            if (isSyncCandidate) {
                 chatImageCoordinator.load(
                     key = key,
                     startLoad = { complete ->
@@ -1580,7 +1848,13 @@ object ChatAdapterUtils {
                 callback = callback@{ cached ->
                     if (!isCurrentBinding()) return@callback
                     if (cached != null) {
-                        onLoaded(cloneDrawableForBind(fragment, cached))
+                        if (cached is Animatable && animateGifs && MasterEmoteManager.isSyncEnabled) {
+                            val masterKey = key.copy(isAnimated = true)
+                            val master = MasterEmoteManager.getOrCreateMaster(masterKey, cached, targetHeight, animatedEmoteFps)
+                            onLoaded(ProxyEmoteDrawable(master, itemView))
+                        } else {
+                            onLoaded(cloneDrawableForBind(fragment, cached))
+                        }
                     } else {
                         onLoaded(null)
                     }
@@ -1734,8 +2008,8 @@ object ChatAdapterUtils {
     }
 
     fun startSpanAnimations(text: CharSequence?) {
-        val spannable = text as? android.text.Spannable ?: return
-        val imageSpans = spannable.getSpans<ImageSpan>()
+        val spanned = text as? android.text.Spanned ?: return
+        val imageSpans = spanned.getSpans<ImageSpan>()
         for (span in imageSpans) {
             val drawable = span.drawable
             if (drawable is Animatable) {
@@ -1746,15 +2020,15 @@ object ChatAdapterUtils {
                 }
             }
         }
-        val namePaintSpans = spannable.getSpans<NamePaintImageSpan>()
+        val namePaintSpans = spanned.getSpans<NamePaintImageSpan>()
         for (span in namePaintSpans) {
             (span.drawable as? Animatable)?.start()
         }
     }
 
     fun stopSpanAnimations(text: CharSequence?) {
-        val spannable = text as? android.text.Spannable ?: return
-        val imageSpans = spannable.getSpans<ImageSpan>()
+        val spanned = text as? android.text.Spanned ?: return
+        val imageSpans = spanned.getSpans<ImageSpan>()
         for (span in imageSpans) {
             val drawable = span.drawable
             if (drawable is Animatable) {
@@ -1765,7 +2039,7 @@ object ChatAdapterUtils {
                 }
             }
         }
-        val namePaintSpans = spannable.getSpans<NamePaintImageSpan>()
+        val namePaintSpans = spanned.getSpans<NamePaintImageSpan>()
         for (span in namePaintSpans) {
             (span.drawable as? Animatable)?.stop()
         }

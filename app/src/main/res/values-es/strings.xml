@@ -554,6 +554,8 @@
     <string name="has_redeemed">ha canjeado</string>
     <string name="close">Cerrar</string>
     <string name="pinned_message_restore">Restaurar mensaje fijado</string>
+    <string name="disable_pinned_messages">Ocultar mensajes fijados</string>
+    <string name="disable_pinned_messages_summary">No mostrar nunca los banners de mensajes fijados en el chat.</string>
     <string name="remember_dismissed_pinned_messages">Recordar los mensajes fijados descartados</string>
     <string name="remember_dismissed_pinned_messages_summary">Mantener ocultos los mensajes fijados que hayas cerrado al volver a abrir una transmisión. Los nuevos mensajes fijados seguirán apareciendo.</string>
     <string name="pinned_message_expand">Expandir mensaje fijado</string>

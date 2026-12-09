@@ -3,6 +3,7 @@ package com.xtrakick.app.repository
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
+import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -29,7 +30,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.util.Locale
 import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -50,17 +53,10 @@ open class KickFollowWebView @Inject constructor(
     private var session: Session? = null
     private var release: Job? = null
 
-    fun warmUp(token: String, userAgent: String) {
-        scope.launch {
-            runCatching { releaseWhenIdle(getSession(token, userAgent)) }
-                .onFailure { DiagnosticLogger.w("KickFollowWebView", "Unable to prepare website session") }
-        }
-    }
-
-    open suspend fun execute(slug: String, follow: Boolean, token: String, userAgent: String): String = mutex.withLock {
+    open suspend fun execute(slug: String, follow: Boolean, token: String): String = mutex.withLock {
         try {
             withContext(Dispatchers.Main.immediate) {
-                val current = getSession(token, userAgent)
+                val current = getSession(token)
                 release?.cancel()
                 try {
                     withTimeout(20_000L) {
@@ -81,13 +77,14 @@ open class KickFollowWebView @Inject constructor(
             }
         } catch (error: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
+            DiagnosticLogger.w("KickFollowWebView", "Website follow request timed out")
             throw IOException("Kick website follow request timed out", error)
         }
     }
 
     // Kick's own scripts add per-request security headers; keep the prepared page briefly.
     @SuppressLint("SetJavaScriptEnabled")
-    private fun getSession(token: String, userAgent: String): Session {
+    private fun getSession(token: String): Session {
         session?.takeIf { it.token == token && !it.ready.isCancelled }?.let { return it }
         session?.let(::close)
         val current: Session
@@ -101,6 +98,10 @@ open class KickFollowWebView @Inject constructor(
             throw IOException("WebView does not support website follow requests")
         }
         session = current
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(current.view, true)
+        }
         current.view.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -108,7 +109,6 @@ open class KickFollowWebView @Inject constructor(
             allowContentAccess = false
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             mediaPlaybackRequiresUserGesture = true
-            userAgentString = userAgent
         }
         val readiness = readinessScript(current.bridge)
         val earlyReady = if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
@@ -120,6 +120,20 @@ open class KickFollowWebView @Inject constructor(
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
                 request.isForMainFrame && !isKickOrigin(request.url)
+
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (!request.isForMainFrame && shouldSkipPlayerScript(request.url)) {
+                    return WebResourceResponse(
+                        "application/javascript",
+                        "utf-8",
+                        200,
+                        "OK",
+                        emptyMap(),
+                        ByteArrayInputStream(ByteArray(0))
+                    )
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
 
             override fun onPageFinished(view: WebView, url: String) {
                 if (earlyReady || started || session !== current) return
@@ -142,11 +156,12 @@ open class KickFollowWebView @Inject constructor(
                 return true
             }
         }
-        current.view.loadUrl("https://kick.com/")
+        current.view.loadUrl(FOLLOW_SESSION_URL)
         return current
     }
 
     private fun fail(current: Session, error: Exception) {
+        DiagnosticLogger.w("KickFollowWebView", "Website follow error: ${error.message ?: error.javaClass.simpleName}")
         current.ready.completeExceptionally(error)
         current.response?.completeExceptionally(error)
     }
@@ -176,7 +191,7 @@ open class KickFollowWebView @Inject constructor(
     private fun releaseWhenIdle(current: Session) {
         release?.cancel()
         release = scope.launch {
-            delay(60_000L)
+            delay(IDLE_RELEASE_MS)
             close(current)
         }
     }
@@ -196,14 +211,25 @@ open class KickFollowWebView @Inject constructor(
     private fun isKickOrigin(uri: Uri): Boolean =
         uri.scheme == "https" && uri.host == "kick.com" && (uri.port == -1 || uri.port == 443)
 
+    companion object {
+        private const val FOLLOW_SESSION_URL = "https://kick.com/terms-of-service"
+        private const val IDLE_RELEASE_MS = 30_000L
+
+        internal fun shouldSkipPlayerScript(uri: Uri): Boolean {
+            if (!uri.host.equals("kick.com", ignoreCase = true)) return false
+            val path = uri.path?.lowercase(Locale.ROOT).orEmpty()
+            return path.startsWith("/ivs/") || path.startsWith("/datazoom/")
+        }
+    }
+
     private fun readinessScript(bridge: String): String {
         val callback = JSONObject.quote(bridge)
         return """
             (async function() {
                 if (window.top !== window) return;
                 try {
-                    for (let i = 0; i < 150 && !(window.KPSDK && window.KPSDK.isReady()); i++) {
-                        await new Promise(resolve => setTimeout(resolve, 100));
+                    for (let i = 0; i < 300 && !(window.KPSDK && window.KPSDK.isReady()); i++) {
+                        await new Promise(resolve => setTimeout(resolve, 50));
                     }
                     window[$callback].postMessage(JSON.stringify({ready: !!(window.KPSDK && window.KPSDK.isReady())}));
                 } catch (_) { window[$callback].postMessage(JSON.stringify({ready: false})); }

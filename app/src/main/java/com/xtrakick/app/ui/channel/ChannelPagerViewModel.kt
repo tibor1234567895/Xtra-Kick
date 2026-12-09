@@ -350,7 +350,6 @@ class ChannelPagerViewModel @Inject constructor(
     }
 
     fun isFollowingChannel(userId: String?, channelId: String?, channelLogin: String?, setting: Int, networkLibrary: String?, kickWebHeaders: Map<String, String>, kickPublicApiHeaders: Map<String, String>) {
-        followActions.prepare()
         viewModelScope.launch {
             val candidateKeys = allCandidateKeys(channelId, channelLogin)
             if (candidateKeys.isEmpty()) {
