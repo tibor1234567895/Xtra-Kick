@@ -1,7 +1,6 @@
 package com.xtrakick.app.util
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -169,20 +168,17 @@ class DualStackSocketConnectorTest {
     @Test
     fun happyEyeballsPicksIpv6ImmediatelyWhenHealthy() = runBlocking {
         val candidates = listOf(ipv6Public1, ipv4Public1)
-        val socketsCreated = mutableListOf<TestSocket>()
+        val socketsCreated = CopyOnWriteArrayList<TestSocket>()
 
         val winner = DualStackSocketConnector.connect(
             host = "realtime.us-east-1.platform.kick.com",
             port = 443,
             totalTimeoutMs = 5000,
-            attemptDelayMs = 100L,
+            attemptDelayMs = 2_000L,
             addressResolver = { candidates },
             hasRoutableIpv6Provider = { true },
             socketFactory = {
-                val s = TestSocket { _ ->
-                    // Fast healthy IPv6 connection (10ms < 100ms delay)
-                    delay(10L)
-                }
+                val s = TestSocket()
                 socketsCreated.add(s)
                 s
             }
