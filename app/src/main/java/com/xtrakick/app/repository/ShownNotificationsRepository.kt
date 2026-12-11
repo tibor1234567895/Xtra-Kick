@@ -373,7 +373,6 @@ class ShownNotificationsRepository @Inject constructor(
             val posted = notifications.associate { (stream, notification) ->
                 notificationIdFor(stream) to notification
             }
-            posted.forEach { (id, notification) -> notificationManager.notify(id, notification) }
             updateLiveNotificationGroup(context, notificationManager, channelId, posted)
         }
 
@@ -563,20 +562,33 @@ class ShownNotificationsRepository @Inject constructor(
             channelId: String,
             posted: Map<Int, Notification> = emptyMap(),
         ) {
-            val children = manager.activeNotifications
-                .filter { it.notification.channelId == channelId && it.id != SUMMARY_NOTIFICATION_ID }
+            val active = manager.activeNotifications.filter { it.notification.channelId == channelId }
+            val children = active
+                .filter { it.id != SUMMARY_NOTIFICATION_ID && it.notification.flags and Notification.FLAG_GROUP_SUMMARY == 0 }
                 .associate { it.id to it.notification }
                 .toMutableMap()
-            // notify() enqueues asynchronously; include this batch even before it appears in the active list.
+            // Include new alerts before posting so their first notification already has the final group.
             children.putAll(posted)
+            val copiedSummaries = active.filter {
+                it.id != SUMMARY_NOTIFICATION_ID && it.tag == null &&
+                    it.notification.group == GROUP_KEY && it.notification.flags and Notification.FLAG_GROUP_SUMMARY != 0
+            }
             val group = GROUP_KEY.takeIf { children.size > 1 }
+            // Cancelling a copied summary also cancels its children; restore grouped alerts silently below.
+            // A lone alert is ungrouped before cancellation instead.
+            if (group != null) copiedSummaries.forEach { manager.cancel(it.id) }
             children.forEach { (id, notification) ->
-                if (notification.group != group) {
-                    manager.notify(id, NotificationCompat.Builder(context, notification)
-                        .setGroup(group).setOnlyAlertOnce(true).build())
+                if (id in posted || notification.group != group || copiedSummaries.isNotEmpty()) {
+                    val builder = NotificationCompat.Builder(context, notification).setGroup(group)
+                    if (id !in posted) {
+                        builder.setOnlyAlertOnce(true)
+                        if (group != null && copiedSummaries.isNotEmpty()) builder.setSilent(true)
+                    }
+                    manager.notify(id, builder.build())
                 }
             }
             if (group == null) {
+                copiedSummaries.forEach { if (it.id !in children) manager.cancel(it.id) }
                 manager.cancel(SUMMARY_NOTIFICATION_ID)
             } else {
                 val summaryNotification = NotificationCompat.Builder(context, channelId).apply {

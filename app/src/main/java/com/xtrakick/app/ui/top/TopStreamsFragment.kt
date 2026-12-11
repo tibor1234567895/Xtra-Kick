@@ -294,6 +294,7 @@ class TopStreamsFragment : PagedListFragment(), Scrollable, StreamsSortDialog.On
     }
 
     override fun onDestroyView() {
+        _binding?.recyclerViewLayout?.recyclerView?.adapter = null
         super.onDestroyView()
         _binding = null
     }

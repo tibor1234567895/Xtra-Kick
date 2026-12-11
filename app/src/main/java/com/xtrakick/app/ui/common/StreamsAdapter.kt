@@ -12,8 +12,8 @@ import androidx.navigation.fragment.findNavController
 import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.RecyclerView
+import coil3.dispose
 import coil3.imageLoader
-import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.crossfade
 import coil3.request.target
@@ -72,11 +72,23 @@ class StreamsAdapter(
         holder.bind(getItem(position))
     }
 
+    override fun onViewRecycled(holder: PagingViewHolder) {
+        holder.clearImages()
+        super.onViewRecycled(holder)
+    }
+
     inner class PagingViewHolder(
         private val binding: FragmentStreamsListItemBinding,
         private val fragment: Fragment,
         private val showGame: Boolean,
     ) : RecyclerView.ViewHolder(binding.root) {
+        fun clearImages() {
+            binding.thumbnail.dispose()
+            binding.thumbnail.setImageDrawable(null)
+            binding.userImage.dispose()
+            binding.userImage.setImageDrawable(null)
+        }
+
         fun bind(item: Stream?) {
             with(binding) {
                 if (item != null) {
@@ -109,6 +121,8 @@ class StreamsAdapter(
                         )
                         userImage.setOnClickListener(channelListener)
                     } else {
+                        userImage.dispose()
+                        userImage.setImageDrawable(null)
                         userImage.visibility = View.GONE
                     }
                     val effectiveChannelName = item.channelName ?: item.channelLogin
@@ -165,17 +179,14 @@ class StreamsAdapter(
                     val resolvedThumbnail = item.thumbnail
                     if (!resolvedThumbnail.isNullOrBlank()) {
                         thumbnail.visibility = View.VISIBLE
-                        val key = KickApiHelper.getThumbnailCacheKey()
                         fragment.requireContext().imageLoader.enqueue(
-                            ImageRequest.Builder(fragment.requireContext()).apply {
-                                data(resolvedThumbnail)
-                                memoryCacheKeyExtra("minutes", key)
-                                diskCachePolicy(CachePolicy.DISABLED)
+                            streamThumbnailRequest(context, resolvedThumbnail).apply {
                                 crossfade(true)
                                 target(thumbnail)
                             }.build()
                         )
                     } else {
+                        thumbnail.dispose()
                         thumbnail.setImageDrawable(null)
                         thumbnail.visibility = View.GONE
                     }

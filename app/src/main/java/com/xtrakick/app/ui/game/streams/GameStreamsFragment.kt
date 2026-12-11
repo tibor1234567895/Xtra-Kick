@@ -254,6 +254,7 @@ class GameStreamsFragment : PagedListFragment(), Scrollable, Sortable, StreamsSo
     }
 
     override fun onDestroyView() {
+        _binding?.recyclerView?.adapter = null
         super.onDestroyView()
         _binding = null
     }

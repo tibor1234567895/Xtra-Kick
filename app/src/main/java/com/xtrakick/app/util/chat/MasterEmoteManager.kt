@@ -1,6 +1,8 @@
 package com.xtrakick.app.util.chat
 
 import android.graphics.drawable.Drawable
+import android.os.Handler
+import android.os.Looper
 import java.util.LinkedHashMap
 
 /**
@@ -15,6 +17,13 @@ internal object MasterEmoteManager {
     var isSyncEnabled: Boolean = true
 
     private const val MAX_MASTERS = 100
+    private const val IDLE_RETENTION_MS = 15_000L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var idleTrimScheduled = false
+    private val idleTrimRunnable = Runnable {
+        synchronized(masters) { idleTrimScheduled = false }
+        trimIdle()
+    }
 
     private val masters = object : LinkedHashMap<ChatAdapterUtils.ChatImageKey, MasterAnimatedEmote>(MAX_MASTERS, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ChatAdapterUtils.ChatImageKey, MasterAnimatedEmote>?): Boolean {
@@ -36,13 +45,22 @@ internal object MasterEmoteManager {
         targetHeight: Int,
         fps: Int,
     ): MasterAnimatedEmote = synchronized(masters) {
+        scheduleIdleTrim()
         masters.getOrPut(key) {
             MasterAnimatedEmote(key, rawDrawable, targetHeight.coerceAtLeast(1), fps)
         }
     }
 
     fun reattachOrAdopt(master: MasterAnimatedEmote): MasterAnimatedEmote = synchronized(masters) {
+        scheduleIdleTrim()
         masters.getOrPut(master.key) { master }
+    }
+
+    fun scheduleIdleTrim() = synchronized(masters) {
+        if (!idleTrimScheduled) {
+            idleTrimScheduled = true
+            mainHandler.postDelayed(idleTrimRunnable, IDLE_RETENTION_MS)
+        }
     }
 
     fun updateFps(fps: Int) = synchronized(masters) {
@@ -68,6 +86,8 @@ internal object MasterEmoteManager {
     }
 
     fun clear() = synchronized(masters) {
+        mainHandler.removeCallbacks(idleTrimRunnable)
+        idleTrimScheduled = false
         masters.values.forEach { it.release() }
         masters.clear()
     }

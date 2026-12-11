@@ -310,4 +310,28 @@ class MasterEmoteManagerTest {
         proxy.stop()
         assertEquals(0, master.activeSubscriberCount)
     }
+
+    @Test
+    fun idleDecodersAreEvictedAutomaticallyWhileVisibleEmotesKeepAnimating() {
+        val idleKey = ChatAdapterUtils.ChatImageKey("idle", 32, true, true)
+        val activeKey = idleKey.copy(source = "active")
+        val idleDrawable = FakeAnimatedDrawable()
+        val idle = MasterEmoteManager.getOrCreateMaster(idleKey, idleDrawable, 32, 15)
+        val active = MasterEmoteManager.getOrCreateMaster(activeKey, FakeAnimatedDrawable(), 32, 15)
+        val view = View(RuntimeEnvironment.getApplication())
+        idle.subscribe(view)
+        idle.unsubscribe(view)
+        active.subscribe(view)
+
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.SECONDS)
+
+        assertNull(MasterEmoteManager.getMaster(idleKey))
+        assertNull(idleDrawable.callback)
+        assertSame(active, MasterEmoteManager.getMaster(activeKey))
+        assertTrue(active.isRunning)
+
+        active.unsubscribe(view)
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(16, TimeUnit.SECONDS)
+        assertNull(MasterEmoteManager.getMaster(activeKey))
+    }
 }

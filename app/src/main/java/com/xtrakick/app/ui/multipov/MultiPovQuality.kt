@@ -1,6 +1,8 @@
 package com.xtrakick.app.ui.multipov
 
 import android.content.SharedPreferences
+import com.amazonaws.ivs.player.Quality
+import com.xtrakick.app.ui.player.KickLivePlayback
 import com.xtrakick.app.util.AppConstants
 
 /**
@@ -13,6 +15,12 @@ enum class MultiPovQuality(val prefValue: String, val maxHeight: Int?) {
     P720("720p", 720),
     P1080("1080p", 1080),
     SOURCE("source", null);
+
+    fun renditionLabel(qualities: Collection<Quality>): String? {
+        val height = maxHeight ?: return null
+        val quality = qualities.filter { it.height == height }.maxByOrNull { it.bitrate } ?: return null
+        return KickLivePlayback.qualityKey(quality)
+    }
 
     fun labelRes(): Int = when (this) {
         P360 -> com.xtrakick.app.R.string.multipov_quality_360

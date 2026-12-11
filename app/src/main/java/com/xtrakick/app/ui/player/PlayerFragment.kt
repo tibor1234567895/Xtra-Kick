@@ -307,6 +307,24 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     private var videoZoomFillMode = false
     private var videoZoomFillHintAnimation: ViewPropertyAnimator? = null
     private var keyboardGlobalLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
+    private var keyboardGlobalLayoutObserver: android.view.ViewTreeObserver? = null
+    private var keyboardLayoutView: View? = null
+    private val keyboardLayoutAttachListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(view: View) {
+            keyboardGlobalLayoutListener?.let { listener ->
+                removeKeyboardLayoutObserver()
+                view.viewTreeObserver.apply {
+                    removeOnGlobalLayoutListener(listener)
+                    addOnGlobalLayoutListener(listener)
+                    keyboardGlobalLayoutObserver = this
+                }
+            }
+        }
+
+        override fun onViewDetachedFromWindow(view: View) {
+            removeKeyboardLayoutObserver()
+        }
+    }
     private var videoZoomIndicatorAnimation: ViewPropertyAnimator? = null
     private var holdToSpeedActive = false
     private var holdToSpeedPreviousSpeed: Float? = null
@@ -1848,9 +1866,6 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                 toggleChatBar()
                             }
                         }
-                        keyboardGlobalLayoutListener?.let { oldListener ->
-                            slidingLayout.viewTreeObserver.removeOnGlobalLayoutListener(oldListener)
-                        }
                         val layoutListener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
                             val b = _binding ?: return@OnGlobalLayoutListener
                             if (b.slidingLayout.isKeyboardShown) {
@@ -1874,8 +1889,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                 }
                             }
                         }
-                        keyboardGlobalLayoutListener = layoutListener
-                        slidingLayout.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+                        setKeyboardLayoutListener(slidingLayout, layoutListener)
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -5500,6 +5514,31 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         }
     }
 
+    private fun setKeyboardLayoutListener(view: View, listener: android.view.ViewTreeObserver.OnGlobalLayoutListener) {
+        clearKeyboardLayoutListener()
+        keyboardLayoutView = view
+        keyboardGlobalLayoutListener = listener
+        view.addOnAttachStateChangeListener(keyboardLayoutAttachListener)
+        view.viewTreeObserver.apply {
+            addOnGlobalLayoutListener(listener)
+            keyboardGlobalLayoutObserver = this
+        }
+    }
+
+    private fun removeKeyboardLayoutObserver() {
+        keyboardGlobalLayoutListener?.let { listener ->
+            keyboardGlobalLayoutObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(listener)
+        }
+        keyboardGlobalLayoutObserver = null
+    }
+
+    private fun clearKeyboardLayoutListener() {
+        keyboardLayoutView?.removeOnAttachStateChangeListener(keyboardLayoutAttachListener)
+        removeKeyboardLayoutObserver()
+        keyboardLayoutView = null
+        keyboardGlobalLayoutListener = null
+    }
+
     override fun onDestroyView() {
         val now = SystemClock.uptimeMillis()
         val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
@@ -5543,10 +5582,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         videoZoomIndicatorAnimation = null
         _binding?.zoomIndicator?.removeCallbacks(hideVideoZoomIndicatorAction)
         videoZoom = null
-        keyboardGlobalLayoutListener?.let { oldListener ->
-            _binding?.slidingLayout?.viewTreeObserver?.removeOnGlobalLayoutListener(oldListener)
-        }
-        keyboardGlobalLayoutListener = null
+        clearKeyboardLayoutListener()
         _binding?.videoStatsOverlay?.removeCallbacks(updateVideoStatsAction)
         clearFreezeFrame()
         super.onDestroyView()

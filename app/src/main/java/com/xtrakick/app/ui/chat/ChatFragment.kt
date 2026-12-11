@@ -556,6 +556,10 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
 
     private fun scheduleRenderBufferedMessages() {
         val binding = _binding ?: return
+        if (panelAnimationsFrozen || lifecycleAnimationsFrozen) {
+            hasPendingBufferedRender = true
+            return
+        }
         val now = SystemClock.uptimeMillis()
         val elapsed = now - lastRenderedChatMs
         if (elapsed >= CHAT_RENDER_COALESCE_MS) {
@@ -572,6 +576,10 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
 
     private fun renderBufferedMessages() {
         val binding = _binding ?: return
+        if (panelAnimationsFrozen || lifecycleAnimationsFrozen) {
+            hasPendingBufferedRender = true
+            return
+        }
         val adapter = adapter ?: return
         if (renderBufferedScheduled) {
             binding.recyclerView.removeCallbacks(renderBufferedRunnable)
@@ -2948,9 +2956,14 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         viewModel.updatePosition(position)
     }
 
-    /** Stops animated emote decoding while the chat panel is invisible. */
+    /** Defers rendering and stops animated emote decoding while the chat panel is invisible. */
     fun freezeEmoteAnimations() {
         panelAnimationsFrozen = true
+        if (renderBufferedScheduled) {
+            _binding?.recyclerView?.removeCallbacks(renderBufferedRunnable)
+            renderBufferedScheduled = false
+            hasPendingBufferedRender = true
+        }
         applyAnimationFreezeState()
     }
 
@@ -2958,6 +2971,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     fun unfreezeEmoteAnimations() {
         panelAnimationsFrozen = false
         applyAnimationFreezeState()
+        if (hasPendingBufferedRender && !lifecycleAnimationsFrozen) renderBufferedMessages()
     }
 
     private fun applyAnimationFreezeState() {

@@ -105,6 +105,7 @@ internal class MasterAnimatedEmote(
                 mainHandler.postDelayed(debouncePauseRunnable, DEBOUNCE_PAUSE_MS)
             }
         }
+        MasterEmoteManager.scheduleIdleTrim()
     }
 
     fun draw(canvas: Canvas, targetBounds: Rect = bounds) {

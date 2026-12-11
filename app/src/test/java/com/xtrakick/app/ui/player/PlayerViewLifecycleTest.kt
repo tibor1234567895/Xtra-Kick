@@ -252,4 +252,47 @@ class PlayerViewLifecycleTest {
         }
         assertNull(ReflectionHelpers.getField<Any?>(fragment, "controllerAnimation"))
     }
+
+    @Test
+    fun keyboardListenerMovesWithTheViewAndIsRemovedAfterDetachedDestruction() {
+        val controller = Robolectric.buildActivity(FragmentActivity::class.java).setup()
+        val activity = controller.get()
+        val container = android.widget.FrameLayout(activity)
+        activity.setContentView(container)
+        val fragment = object : PlayerFragment() {
+            override fun onNetworkRestored() = Unit
+        }
+        val view = View(activity)
+        var calls = 0
+        val listener = android.view.ViewTreeObserver.OnGlobalLayoutListener { calls++ }
+        ReflectionHelpers.callInstanceMethod<Unit>(fragment, "setKeyboardLayoutListener",
+            ReflectionHelpers.ClassParameter.from(View::class.java, view),
+            ReflectionHelpers.ClassParameter.from(android.view.ViewTreeObserver.OnGlobalLayoutListener::class.java, listener))
+        try {
+            container.addView(view)
+            val observer = view.viewTreeObserver
+            val attachedCalls = calls
+            observer.dispatchOnGlobalLayout()
+            assertEquals(attachedCalls + 1, calls)
+
+            container.removeView(view)
+            val detachedCalls = calls
+            observer.dispatchOnGlobalLayout()
+            assertEquals(detachedCalls, calls)
+
+            container.addView(view)
+            val reattachedCalls = calls
+            observer.dispatchOnGlobalLayout()
+            assertEquals(reattachedCalls + 1, calls)
+            container.removeView(view)
+            fragment.onDestroyView()
+            val destroyedCalls = calls
+            observer.dispatchOnGlobalLayout()
+            assertEquals(destroyedCalls, calls)
+            assertNull(ReflectionHelpers.getField<Any?>(fragment, "keyboardLayoutView"))
+            assertNull(ReflectionHelpers.getField<Any?>(fragment, "keyboardGlobalLayoutListener"))
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
 }

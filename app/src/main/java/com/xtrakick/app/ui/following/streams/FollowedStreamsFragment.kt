@@ -17,8 +17,6 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
 import coil3.imageLoader
-import coil3.request.CachePolicy
-import coil3.request.ImageRequest
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.CommonRecyclerViewLayoutBinding
 import com.xtrakick.app.databinding.SortBarBinding
@@ -29,6 +27,7 @@ import com.xtrakick.app.ui.common.Scrollable
 import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.common.StreamsCompactListAdapter
 import com.xtrakick.app.ui.common.StreamsListAdapter
+import com.xtrakick.app.ui.common.streamThumbnailPrefetchRequest
 import com.xtrakick.app.ui.following.KickFollowSync
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.KickApiHelper
@@ -249,17 +248,13 @@ class FollowedStreamsFragment : BaseNetworkFragment(), Scrollable, Sortable, Fol
         candidateItems.forEach { item ->
             val resolvedThumbnail = item.thumbnail
             if (!resolvedThumbnail.isNullOrBlank()) {
-                val request = ImageRequest.Builder(appContext)
-                    .data(resolvedThumbnail)
-                    .memoryCacheKeyExtra("minutes", key)
-                    .diskCachePolicy(CachePolicy.DISABLED)
-                    .build()
-                imageLoader.enqueue(request)
+                imageLoader.enqueue(streamThumbnailPrefetchRequest(appContext, resolvedThumbnail, key))
             }
         }
     }
 
     override fun onDestroyView() {
+        _binding?.recyclerView?.adapter = null
         super.onDestroyView()
         lastPreloadKey = null
         lastPreloadItemsSignature = null

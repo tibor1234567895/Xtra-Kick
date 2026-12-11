@@ -87,7 +87,7 @@ class MultiPovIvsPlaybackController(
     private val defaultVolume: Float
         get() = (prefs.getInt(AppC.PLAYER_VOLUME, 100) / 100f).coerceIn(0f, 1f)
 
-    fun getCurrentQuality(key: String?): Quality? = key?.let { players[it]?.quality }
+    fun getQualities(key: String?): Collection<Quality> = key?.let { players[it]?.qualities }.orEmpty()
 
     /**
      * Explicit user request to re-assert the ceiling on the focused tile: nudges
@@ -132,9 +132,13 @@ class MultiPovIvsPlaybackController(
         }
         val previous = focusedKey
         focusedKey = key
-        // Focus change only: re-cap quality on both sides.
-        appliedCapKeys.clear()
-        reapplyAllQualityCaps()
+        previous?.let { previousKey ->
+            if (previousKey in pendingNudges) appliedCapKeys.remove(previousKey)
+            players[previousKey]?.let { applyQualityCap(it, focused = false, key = previousKey, allowNudge = false) }
+        }
+        key?.let { focused ->
+            players[focused]?.let { applyQualityCap(it, focused = true, key = focused, allowNudge = false) }
+        }
         // Don't seek on focus change — that re-buffers under multi-stream load.
         val shouldCrossfade = crossfade &&
             prefs.getBoolean(AppC.MULTIPOV_AUDIO_CROSSFADE, true) &&
@@ -759,7 +763,7 @@ class MultiPovIvsPlaybackController(
         mainHandler.postDelayed(runnable, 5000L)
     }
 
-    private fun applyQualityCap(player: Player, focused: Boolean, key: String? = null) {
+    private fun applyQualityCap(player: Player, focused: Boolean, key: String? = null, allowNudge: Boolean = true) {
         val capHeight = capHeightForSlot(focused = focused)
         val ladder = runCatching { player.qualities }.getOrNull().orEmpty()
         if (ladder.isEmpty()) return // applied later from onQualityChanged
@@ -773,7 +777,7 @@ class MultiPovIvsPlaybackController(
         } ?: return
 
         if (key != null) {
-            val signature = "cap|$focused|$capHeight|${targetQuality.height}|${targetQuality.bitrate}"
+            val signature = "cap|$capHeight|${targetQuality.height}|${targetQuality.bitrate}"
             if (appliedCapKeys[key] == signature) return
             appliedCapKeys[key] = signature
         }
@@ -782,7 +786,8 @@ class MultiPovIvsPlaybackController(
         val isDownscaled = currentQuality.height < targetQuality.height ||
             (currentQuality.height == targetQuality.height && currentQuality.bitrate < targetQuality.bitrate)
 
-        if (focused && key != null && isDownscaled) {
+        val shouldNudge = allowNudge && focused && isDownscaled
+        if (key != null && shouldNudge) {
             nudgeQualityToTarget(key, player, targetQuality)
         } else {
             if (key != null) cancelQualityNudge(key)
@@ -797,12 +802,12 @@ class MultiPovIvsPlaybackController(
      */
     private fun capHeightForSlot(focused: Boolean): Int? {
         val selected = streamQuality.maxHeight
-        if (focused && selected == null) return null
-        val height = when {
-            bandwidthSaving && !focused -> 480
-            else -> selected ?: return null
-        }
+        val height = if (bandwidthSaving && !focused) minOf(selected ?: 480, 480) else selected
         val adaptive = adaptiveMaxHeight
-        return if (adaptive != null) minOf(height, adaptive) else height
+        return when {
+            height == null -> adaptive
+            adaptive == null -> height
+            else -> minOf(height, adaptive)
+        }
     }
 }

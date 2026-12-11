@@ -4,6 +4,7 @@ import android.webkit.CookieManager
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.tokenPrefs
 import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -30,7 +31,7 @@ class KickFollowSyncNetworkTest {
     private val context = RuntimeEnvironment.getApplication()
     private val executor = Executors.newSingleThreadExecutor()
     private val json = Json { ignoreUnknownKeys = true }
-    private val requests = mutableListOf<Request>()
+    private val requests = CopyOnWriteArrayList<Request>()
     private var websiteAccount = "1"
     private var oauthAccount = 1
     private var page = """{"channels":[{"channel_slug":"streamer"}],"nextCursor":null}"""
@@ -54,6 +55,7 @@ class KickFollowSyncNetworkTest {
         CookieManager.getInstance().removeAllCookies(null)
         return KickRepository(context, client, null, executor, json,
             AuthRepository(null, null, executor, client, json), KickOfficialApiClient(context, client, json))
+            .also { it.cancelBackgroundScopesForTests() }
     }
 
     @After

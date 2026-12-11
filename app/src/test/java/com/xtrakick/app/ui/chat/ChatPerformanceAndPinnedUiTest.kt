@@ -11,12 +11,16 @@ import android.graphics.drawable.Drawable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ImageSpan
+import android.view.ContextThemeWrapper
+import android.view.LayoutInflater
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import androidx.core.content.edit
 import com.xtrakick.app.KickApp
+import com.xtrakick.app.R
+import com.xtrakick.app.databinding.FragmentChatBinding
 import com.xtrakick.app.ui.view.NamePaintImageSpan
 import com.xtrakick.app.ui.view.NamePaintSpan
 import com.xtrakick.app.util.AppConstants
@@ -33,10 +37,42 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
 @Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class ChatPerformanceAndPinnedUiTest {
+
+    @Test
+    fun hiddenChatDefersRenderingAndKeepsAnimationsStoppedUntilVisibleAndStarted() {
+        val context = ContextThemeWrapper(RuntimeEnvironment.getApplication(), R.style.DarkTheme)
+        val binding = FragmentChatBinding.inflate(LayoutInflater.from(context))
+        val fragment = ChatFragment()
+        ReflectionHelpers.setField(fragment, "_binding", binding)
+        val text = TextView(context)
+        val drawable = TrackingAnimDrawable().apply { setBounds(0, 0, 24, 24); start() }
+        text.text = SpannableStringBuilder(".").apply {
+            setSpan(ImageSpan(drawable), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        binding.root.addView(text)
+
+        fragment.freezeEmoteAnimations()
+        assertFalse(drawable.isRunning)
+        ReflectionHelpers.callInstanceMethod<Unit>(fragment, "scheduleRenderBufferedMessages")
+        assertTrue(ReflectionHelpers.getField(fragment, "hasPendingBufferedRender"))
+        assertFalse(ReflectionHelpers.getField(fragment, "renderBufferedScheduled"))
+        ReflectionHelpers.setField(fragment, "hasPendingBufferedRender", false)
+        ReflectionHelpers.callInstanceMethod<Unit>(fragment, "renderBufferedMessages")
+        assertTrue(ReflectionHelpers.getField(fragment, "hasPendingBufferedRender"))
+
+        ReflectionHelpers.setField(fragment, "lifecycleAnimationsFrozen", true)
+        fragment.unfreezeEmoteAnimations()
+        assertFalse(drawable.isRunning)
+        ReflectionHelpers.setField(fragment, "lifecycleAnimationsFrozen", false)
+        fragment.unfreezeEmoteAnimations()
+        assertTrue(drawable.isRunning)
+        fragment.freezeEmoteAnimations()
+    }
 
     private class TrackingAnimDrawable : Drawable(), Animatable {
         private var running = false

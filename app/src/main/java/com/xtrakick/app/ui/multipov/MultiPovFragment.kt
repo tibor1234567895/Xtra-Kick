@@ -73,7 +73,6 @@ import com.xtrakick.app.databinding.ItemMultipovTileBinding
 import com.xtrakick.app.databinding.PlayerLayoutBinding
 import com.xtrakick.app.model.ui.Stream
 import com.xtrakick.app.ui.chat.ChatFragment
-import com.xtrakick.app.ui.player.KickLivePlayback
 import com.xtrakick.app.ui.common.CompactDialogs.compact
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.ui.player.IvsPlayerService
@@ -94,6 +93,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import javax.inject.Inject
 import kotlin.math.abs
 import kotlin.math.max
@@ -152,6 +152,24 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
     // `View.isKeyboardShown` extension imported below.
     private var keyboardVisible = false
     private var keyboardLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+    private var keyboardLayoutObserver: ViewTreeObserver? = null
+    private var keyboardLayoutView: View? = null
+    private val keyboardLayoutAttachListener = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(view: View) {
+            keyboardLayoutListener?.let { listener ->
+                removeKeyboardLayoutObserver()
+                view.viewTreeObserver.apply {
+                    removeOnGlobalLayoutListener(listener)
+                    addOnGlobalLayoutListener(listener)
+                    keyboardLayoutObserver = this
+                }
+            }
+        }
+
+        override fun onViewDetachedFromWindow(view: View) {
+            removeKeyboardLayoutObserver()
+        }
+    }
 
     /**
      * When set, only this stream fills the video area (in-MultiPOV fullscreen).
@@ -353,8 +371,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
                 }
             }
         }
-        keyboardLayoutListener = keyboardListener
-        root.viewTreeObserver.addOnGlobalLayoutListener(keyboardListener)
+        setKeyboardLayoutListener(root, keyboardListener)
 
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -1741,10 +1758,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         _binding?.chatDividerHandle?.animate()?.cancel()
         velocityTracker?.recycle()
         velocityTracker = null
-        keyboardLayoutListener?.let {
-            _binding?.multiPovRoot?.viewTreeObserver?.removeOnGlobalLayoutListener(it)
-        }
-        keyboardLayoutListener = null
+        clearKeyboardLayoutListener()
         stopLatencyPolling()
         chatDragActive = false
         chatDragCandidate = false
@@ -2795,6 +2809,7 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
                 )
             )
             .commitNowAllowingStateLoss()
+        setChatContainerVisible(isChatOpen)
     }
 
     private fun applyOrientationLayout(rebuildTiles: Boolean = false) {
@@ -3191,11 +3206,37 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
 
     private fun setChatContainerVisible(visible: Boolean) {
         val container = _binding?.chatFragmentContainer ?: return
+        val chat = childFragmentManager.findFragmentById(R.id.chatFragmentContainer) as? ChatFragment
         if (container.isVisible && !visible) {
-            (childFragmentManager.findFragmentById(R.id.chatFragmentContainer) as? ChatFragment)
-                ?.dismissInputOverlays()
+            chat?.dismissInputOverlays()
         }
         container.isVisible = visible
+        if (visible) chat?.unfreezeEmoteAnimations() else chat?.freezeEmoteAnimations()
+    }
+
+    private fun setKeyboardLayoutListener(view: View, listener: ViewTreeObserver.OnGlobalLayoutListener) {
+        clearKeyboardLayoutListener()
+        keyboardLayoutView = view
+        keyboardLayoutListener = listener
+        view.addOnAttachStateChangeListener(keyboardLayoutAttachListener)
+        view.viewTreeObserver.apply {
+            addOnGlobalLayoutListener(listener)
+            keyboardLayoutObserver = this
+        }
+    }
+
+    private fun removeKeyboardLayoutObserver() {
+        keyboardLayoutListener?.let { listener ->
+            keyboardLayoutObserver?.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(listener)
+        }
+        keyboardLayoutObserver = null
+    }
+
+    private fun clearKeyboardLayoutListener() {
+        keyboardLayoutView?.removeOnAttachStateChangeListener(keyboardLayoutAttachListener)
+        removeKeyboardLayoutObserver()
+        keyboardLayoutView = null
+        keyboardLayoutListener = null
     }
 
     private fun toggleChat() {
@@ -3277,24 +3318,16 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
     }
 
     private fun showStreamQualityDialog() {
-        val currentQuality = playbackController?.getCurrentQuality(viewModel.uiState.value.focusedKey)
-        val activeKey = currentQuality?.let { KickLivePlayback.qualityKey(it) }
+        val availableQualities = playbackController?.getQualities(viewModel.uiState.value.focusedKey).orEmpty()
 
         // Best-first like the solo player: Source, 1080p … 360p.
         val qualities = MultiPovQuality.entries.reversed()
-        val labels = qualities.map { q ->
-            val base = getString(q.labelRes())
-            if (activeKey != null && (q == viewModel.uiState.value.streamQuality || (q == MultiPovQuality.SOURCE && activeKey.startsWith("1080")))) {
-                "$base ($activeKey)"
-            } else {
-                base
-            }
+        val labels = qualities.map { quality ->
+            quality.renditionLabel(availableQualities) ?: getString(quality.labelRes())
         }.toTypedArray()
         val selected = qualities.indexOf(viewModel.uiState.value.streamQuality).coerceAtLeast(0)
-        val titleText = activeKey?.let { "${getString(R.string.multipov_stream_quality)} ($it)" }
-            ?: getString(R.string.multipov_stream_quality)
         requireContext().getAlertDialogBuilder()
-            .setTitle(titleText)
+            .setTitle(R.string.multipov_stream_quality)
             .setSingleChoiceItems(labels, selected) { dialog, which ->
                 val quality = qualities[which]
                 if (quality == viewModel.uiState.value.streamQuality) {
@@ -3435,7 +3468,10 @@ class MultiPovFragment : Fragment(), MultiPovStreamPickerDialog.Listener {
         if (!requireContext().prefs().getBoolean(AppConstants.MULTIPOV_ADAPTIVE_QUALITY, true)) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val powerManager = requireContext().getSystemService(Context.POWER_SERVICE) as PowerManager
-            val listener = PowerManager.OnThermalStatusChangedListener { updateAdaptiveQuality() }
+            val fragmentRef = WeakReference(this)
+            val listener = PowerManager.OnThermalStatusChangedListener {
+                fragmentRef.get()?.takeIf { it.isAdded && it._binding != null }?.updateAdaptiveQuality()
+            }
             thermalStatusListener = listener
             val _ = runCatching {
                 powerManager.addThermalStatusListener(requireContext().mainExecutor, listener)

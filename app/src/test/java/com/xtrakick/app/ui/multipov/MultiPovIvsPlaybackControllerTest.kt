@@ -6,8 +6,10 @@ import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.TextureView
 import com.amazonaws.ivs.player.Player
+import com.amazonaws.ivs.player.Quality
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,8 +24,14 @@ import java.lang.reflect.Proxy
 @Config(application = Application::class)
 class MultiPovIvsPlaybackControllerTest {
 
-    private class FakeIvsPlayer(var currentState: Player.State = Player.State.IDLE) {
+    private class FakeIvsPlayer(
+        var currentState: Player.State = Player.State.IDLE,
+        val qualities: Set<Quality> = emptySet(),
+        var currentQuality: Quality? = qualities.firstOrNull(),
+    ) {
         val surfaceHistory = mutableListOf<Surface?>()
+        val qualityCaps = mutableListOf<Quality?>()
+        val manualQualities = mutableListOf<Quality>()
         var playCalls = 0
         var pauseCalls = 0
 
@@ -33,6 +41,16 @@ class MultiPovIvsPlaybackControllerTest {
         ) { _, method, args ->
             when (method.name) {
                 "getState" -> currentState
+                "getQualities" -> qualities
+                "getQuality" -> currentQuality
+                "setAutoMaxQuality" -> {
+                    qualityCaps += args?.getOrNull(0) as Quality?
+                    null
+                }
+                "setQuality" -> {
+                    manualQualities += args!![0] as Quality
+                    null
+                }
                 "setSurface" -> {
                     surfaceHistory += args?.getOrNull(0) as? Surface
                     null
@@ -337,4 +355,78 @@ class MultiPovIvsPlaybackControllerTest {
         assertTrue("auto" !in userPaused)
         assertTrue("user" in userPaused)
     }
+
+    @Test
+    fun focusOnlyUpdatesChangedCapsWithoutForcingAnImmediateRenditionSwitch() {
+        val high = quality(1080, 8_000_000)
+        val low = quality(480, 1_000_000)
+        val controller = createController()
+        controller.setStreamQuality(MultiPovQuality.P1080)
+        controller.setBandwidthSaving(true)
+        val fakes = List(8) { FakeIvsPlayer(Player.State.PLAYING, setOf(high, low), low) }
+        val players = ReflectionHelpers.getField<MutableMap<String, Player>>(controller, "players")
+        fakes.forEachIndexed { index, fake -> players[index.toString()] = fake.proxy }
+        controller.setFocus("0", crossfade = false)
+        ReflectionHelpers.callInstanceMethod<Unit>(controller, "reapplyAllQualityCaps")
+        fakes.forEach {
+            it.qualityCaps.clear()
+            it.manualQualities.clear()
+        }
+
+        controller.setFocus("1", crossfade = false)
+
+        assertEquals(listOf(low), fakes[0].qualityCaps)
+        assertEquals(listOf(high), fakes[1].qualityCaps)
+        assertTrue(fakes.drop(2).all { it.qualityCaps.isEmpty() })
+        assertTrue(fakes.all { it.manualQualities.isEmpty() })
+
+        controller.bumpFocusedToCeiling()
+        assertEquals(listOf(high), fakes[1].manualQualities)
+        controller.setFocus("2", crossfade = false)
+        assertEquals(low, fakes[1].qualityCaps.last())
+        assertTrue(ReflectionHelpers.getField<Map<String, Quality>>(controller, "pendingNudges").isEmpty())
+
+        fakes.forEach { it.currentQuality = high }
+        controller.setBandwidthSaving(false)
+        fakes.forEach { it.qualityCaps.clear() }
+        controller.setFocus("3", crossfade = false)
+        assertTrue(fakes.all { it.qualityCaps.isEmpty() })
+    }
+
+    @Test
+    fun savingAndAdaptiveCapsNeverExceedTheSelectedQualityAndAlsoApplyToSource() {
+        val high = quality(1080, 8_000_000)
+        val medium = quality(720, 3_000_000)
+        val low = quality(480, 1_000_000)
+        val lowest = quality(360, 600_000)
+        val ladder = setOf(high, medium, low, lowest)
+        val controller = createController()
+        controller.setStreamQuality(MultiPovQuality.P360)
+        controller.setBandwidthSaving(true)
+        val focused = FakeIvsPlayer(Player.State.PLAYING, ladder, high)
+        val secondary = FakeIvsPlayer(Player.State.PLAYING, ladder, high)
+        val players = ReflectionHelpers.getField<MutableMap<String, Player>>(controller, "players")
+        players["focused"] = focused.proxy
+        players["secondary"] = secondary.proxy
+        controller.setFocus("focused", crossfade = false)
+        ReflectionHelpers.callInstanceMethod<Unit>(controller, "reapplyAllQualityCaps")
+        assertEquals(lowest, focused.qualityCaps.last())
+        assertEquals(lowest, secondary.qualityCaps.last())
+
+        controller.setStreamQuality(MultiPovQuality.SOURCE)
+        assertNull(focused.qualityCaps.last())
+        assertEquals(low, secondary.qualityCaps.last())
+        controller.setAdaptiveMaxHeight(720)
+        assertEquals(medium, focused.qualityCaps.last())
+        assertEquals(low, secondary.qualityCaps.last())
+        controller.setBandwidthSaving(false)
+        assertEquals(medium, secondary.qualityCaps.last())
+        controller.setAdaptiveMaxHeight(null)
+        assertNull(focused.qualityCaps.last())
+        assertNull(secondary.qualityCaps.last())
+    }
+
+    private fun quality(height: Int, bitrate: Int): Quality =
+        Quality::class.java.declaredConstructors.single().apply { isAccessible = true }
+            .newInstance("${height}p", "", "", "", "", emptyArray<String>(), bitrate, height * 16 / 9, height, 30f, false) as Quality
 }

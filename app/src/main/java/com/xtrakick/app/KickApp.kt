@@ -395,7 +395,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         return ImageLoader.Builder(context).apply {
             memoryCache {
                 MemoryCache.Builder()
-                    .maxSizePercent(context, 0.15)
+                    .maxSizePercent(context, 0.08)
                     .build()
             }
             // Coil 3 ships with disk caching disabled unless configured. Without this, every
