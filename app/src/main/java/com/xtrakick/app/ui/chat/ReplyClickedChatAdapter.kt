@@ -1,118 +1,325 @@
 package com.xtrakick.app.ui.chat
 
-import android.content.Context
-import android.text.Spannable
 import android.text.SpannableStringBuilder
-import android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
 import android.text.method.LinkMovementMethod
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
 import androidx.appcompat.widget.TooltipCompat
-import androidx.core.text.getSpans
 import androidx.core.view.isVisible
-import androidx.fragment.app.Fragment
 import androidx.recyclerview.widget.RecyclerView
 import com.xtrakick.app.R
 import com.xtrakick.app.model.chat.ChatMessage
-import com.xtrakick.app.model.chat.Emote
-import com.xtrakick.app.model.chat.NamePaint
-import com.xtrakick.app.model.chat.StvBadge
-import com.xtrakick.app.model.chat.StvUser
-import com.xtrakick.app.model.chat.ChatBadge
-import com.xtrakick.app.model.chat.ChatEmote
-import com.xtrakick.app.ui.view.NamePaintImageSpan
 import com.xtrakick.app.util.chat.ChatAdapterUtils
-import com.xtrakick.app.util.chat.ChatBackgroundUtils
 import com.xtrakick.app.util.chat.ChatListParityUtils
-import java.util.Random
+import com.xtrakick.app.util.chat.ChatReplyThreadUtils
 
 class ReplyClickedChatAdapter(
-    messages: List<ChatMessage>,
-    private val localChatEmotes: List<ChatEmote>,
-    private val thirdPartyEmotes: List<Emote>,
-    private val globalBadges: List<ChatBadge>,
-    private val channelBadges: List<ChatBadge>,
-    private val namePaints: List<NamePaint>,
-    private val stvBadges: List<StvBadge>,
-    private val personalEmoteSets: Map<String, List<Emote>>,
-    private val stvUsers: List<StvUser>,
-    private val enableTimestamps: Boolean,
-    private val timestampFormat: String?,
-    private val firstMsgVisibility: Int,
-    private val firstChatMsg: String,
-    private val redeemedChatMsg: String,
-    private val redeemedNoMsg: String,
-    private val rewardChatMsg: String,
-    private val replyMessage: String,
-    private val imageClick: (String?, String?, String?, Boolean?, Int?, Boolean?, String?) -> Unit,
-    private val useRandomColors: Boolean,
-    private val useReadableColors: Boolean,
-    private val isLightTheme: Boolean,
-    private val nameDisplay: String?,
-    private val useBoldNames: Boolean,
-    private val showNamePaints: Boolean,
-    private val showStvBadges: Boolean,
-    private val showKickBadges: Boolean,
-    private val showPersonalEmotes: Boolean,
-    private val enableAlternatingLineShadows: Boolean,
-    private val alternatingLineShadowStrength: Int,
-    private val showSystemMessageEmotes: Boolean,
-    private val chatUrl: String?,
-    private val getEmoteBytes: ((String, Pair<Long, Int>) -> ByteArray?)?,
-    private val fragment: Fragment,
-    private val backgroundColor: Int,
-    private val messageTextSize: Float,
-    private val emoteSize: Int,
-    private val badgeSize: Int,
-    private val emoteQuality: String,
-    private val animateGifs: Boolean,
-    private val enableOverlayEmotes: Boolean,
-    private val random: Random,
-    private val userColors: HashMap<String, Int>,
-    private val savedColors: HashMap<String, Int>,
-    private val savedLocalChatEmotes: MutableMap<String, ByteArray>,
-    private val savedLocalBadges: MutableMap<String, ByteArray>,
-    private val savedLocalEmotes: MutableMap<String, ByteArray>,
-    private val loggedInUser: String?,
-    var selectedMessage: ChatMessage?,
+    sourceMessages: List<ChatMessage>,
+    private val config: DialogChatRenderConfig,
+    selectedMessage: ChatMessage?,
+    private val visibleMessage: (ChatMessage) -> ChatMessage? = { it },
 ) : RecyclerView.Adapter<ReplyClickedChatAdapter.ViewHolder>() {
 
     val threadParentId = selectedMessage?.reply?.threadParentId ?: selectedMessage?.id
-    val messages = synchronized(messages) {
-        messages.filter {
-            (it.reply?.threadParentId == threadParentId || it.id == threadParentId) && !it.isReply
-        }.toMutableList()
-    }.ifEmpty {
-        selectedMessage?.let { mutableListOf(it) } ?: mutableListOf()
+
+    private val pendingByParent = mutableMapOf<String, MutableMap<String, ChatMessage>>()
+    private val initialThread = synchronized(sourceMessages) {
+        val candidates = sourceMessages.filterNot { it.isReply }.mapNotNull(visibleMessage)
+        val thread = ChatReplyThreadUtils.resolveThread(candidates, selectedMessage?.let(visibleMessage))
+        val included = thread.messages.toHashSet()
+        candidates.filterNot { it in included }.forEach(::deferReply)
+        thread
     }
+    private val threadMessageIds = initialThread.threadIds.toMutableSet()
+    private var syntheticRoot: ChatMessage? = initialThread.syntheticRoot
+    val messages: MutableList<ChatMessage> = initialThread.messages.toMutableList()
+    private val historyKeys = mutableSetOf<String>()
+    private val parityTracker = DialogChatRenderConfig.LocalParityTracker(messages)
+
+    var selectedMessage: ChatMessage? = normalizeSelectedMessage(selectedMessage?.let(visibleMessage))
 
     var messageClickListener: ((ChatMessage, ChatMessage?) -> Unit)? = null
     private var renderGeneration = 0L
-    private val renderConfigSignature: Long = run {
-        var result = 1L
-        result = 31L * result + (if (enableTimestamps) 1 else 0)
-        result = 31L * result + (timestampFormat?.hashCode() ?: 0)
-        result = 31L * result + firstMsgVisibility
-        result = 31L * result + firstChatMsg.hashCode()
-        result = 31L * result + redeemedChatMsg.hashCode()
-        result = 31L * result + redeemedNoMsg.hashCode()
-        result = 31L * result + rewardChatMsg.hashCode()
-        result = 31L * result + replyMessage.hashCode()
-        result = 31L * result + (if (useRandomColors) 1 else 0)
-        result = 31L * result + (if (useReadableColors) 1 else 0)
-        result = 31L * result + (if (isLightTheme) 1 else 0)
-        result = 31L * result + (nameDisplay?.hashCode() ?: 0)
-        result = 31L * result + (if (useBoldNames) 1 else 0)
-        result = 31L * result + (if (showNamePaints) 1 else 0)
-        result = 31L * result + (if (showStvBadges) 1 else 0)
-        result = 31L * result + (if (showKickBadges) 1 else 0)
-        result = 31L * result + (if (showPersonalEmotes) 1 else 0)
-        result = 31L * result + (if (showSystemMessageEmotes) 1 else 0)
-        result = 31L * result + (chatUrl?.hashCode() ?: 0)
-        result = 31L * result + (loggedInUser?.hashCode() ?: 0)
-        result
+
+    private fun normalizeSelectedMessage(seed: ChatMessage?): ChatMessage? {
+        if (seed == null) return messages.lastOrNull()
+        if (!seed.isReply) {
+            return DialogChatRenderConfig.resolveSelectedMessageInstance(messages, seed)
+        }
+        val targetParent = seed.reply?.threadParentId?.takeIf { it.isNotBlank() }
+        return messages.lastOrNull { it !== syntheticRoot && it.reply?.threadParentId == targetParent }
+            ?: messages.firstOrNull { it.id == targetParent }
+            ?: messages.lastOrNull()
+    }
+
+    fun currentThreadIds(): Set<String> = synchronized(messages) {
+        LinkedHashSet(threadMessageIds)
+    }
+
+    fun hasUnresolvedParent(): Boolean = synchronized(messages) {
+        ChatReplyThreadUtils.hasUnresolvedParent(messages, syntheticRoot)
+    }
+
+    fun resolvedRootTimestamp(): Long? = synchronized(messages) {
+        ChatReplyThreadUtils.resolvedRootTimestamp(messages, syntheticRoot)
+    }
+
+    fun historyAnchorTimestamp(): Long? = synchronized(messages) {
+        val realIds = HashSet<String>(messages.size)
+        for (msg in messages) {
+            if (!msg.isReply && msg !== syntheticRoot) {
+                msg.id?.takeIf { it.isNotBlank() }?.let(realIds::add)
+            }
+        }
+        val missingParentMsg = messages.firstOrNull { msg ->
+            if (msg.isReply || msg === syntheticRoot) return@firstOrNull false
+            val parentId = msg.reply?.threadParentId?.takeIf { it.isNotBlank() } ?: return@firstOrNull false
+            parentId != msg.id && parentId !in realIds
+        }
+        missingParentMsg?.timestamp
+            ?: messages.lastOrNull { !it.isReply && it !== syntheticRoot && it.timestamp != null }?.timestamp
+            ?: selectedMessage?.timestamp
+    }
+
+    internal sealed class LiveUpdateResult {
+        data class Changed(val index: Int, val selectedUpgraded: Boolean) : LiveUpdateResult()
+        data class Inserted(
+            val index: Int,
+            val removedIndex: Int,
+            val selectedChanged: Boolean = false,
+            val reselectedPreExistingIndex: Int = -1,
+        ) : LiveUpdateResult() {
+            val removedFromStart get() = removedIndex == 0
+        }
+    }
+
+    internal fun applyLiveMessage(message: ChatMessage, limit: Int): LiveUpdateResult? {
+        if (message.isReply || limit <= 0) return null
+        val id = message.id?.takeIf { it.isNotBlank() }
+        val parentId = message.reply?.threadParentId?.takeIf { it.isNotBlank() }
+        val needsFullMerge = synchronized(messages) {
+            if (id !in threadMessageIds && parentId !in threadMessageIds) return null
+            val existingSynthetic = syntheticRoot
+            existingSynthetic?.id == id && id != null && parentId != null
+        }
+        if (needsFullMerge) {
+            val prevSelected = selectedMessage
+            if (mergeMessages(listOf(message), limit)) {
+                val idx = synchronized(messages) { messages.indexOfFirst { it.id == id }.coerceAtLeast(0) }
+                return LiveUpdateResult.Changed(idx, selectedMessage !== prevSelected)
+            }
+            return null
+        }
+
+        val result: LiveUpdateResult? = synchronized(messages) {
+            val matches = (id != null && id in threadMessageIds) ||
+                (parentId != null && parentId in threadMessageIds)
+            if (!matches) return@synchronized null
+
+            val existingSynthetic = syntheticRoot
+            if (existingSynthetic != null && id != null && existingSynthetic.id == id) {
+                val index = messages.indexOfFirst { it === existingSynthetic }
+                if (index != -1) {
+                    messages[index] = message
+                    syntheticRoot = null
+                    val upgraded = selectedMessage === existingSynthetic
+                    if (upgraded) selectedMessage = message
+                    return@synchronized LiveUpdateResult.Changed(index, upgraded)
+                }
+            }
+
+            if (id != null) {
+                val existingIdx = messages.indexOfFirst { it !== existingSynthetic && it.id == id }
+                if (existingIdx != -1) {
+                    val existing = messages[existingIdx]
+                    if (!ChatReplyThreadUtils.isRicherMessage(existing, message)) {
+                        return@synchronized null
+                    }
+                    messages[existingIdx] = message
+                    val upgraded = selectedMessage === existing || selectedMessage?.id == id
+                    if (upgraded) selectedMessage = message
+                    return@synchronized LiveUpdateResult.Changed(existingIdx, upgraded)
+                }
+            }
+
+            if (id != null) threadMessageIds.add(id)
+            if (parentId != null) threadMessageIds.add(parentId)
+            var removedIndex = -1
+            var selectedChanged = false
+            var reselectedPreExistingIndex = -1
+            if (messages.size >= limit + historyKeys.size && messages.isNotEmpty()) {
+                removedIndex = messages.indexOfFirst { ChatReplyThreadUtils.messageKey(it) !in historyKeys }
+                val removed = messages.removeAt(removedIndex)
+                parityTracker.evictAt(removedIndex)
+                if (removed === syntheticRoot) syntheticRoot = null
+                if (selectedMessage === removed) {
+                    val nextIdx = messages.indexOfFirst { !it.isReply }
+                    selectedMessage = if (nextIdx >= 0) {
+                        reselectedPreExistingIndex = nextIdx
+                        messages[nextIdx]
+                    } else {
+                        message
+                    }
+                    selectedChanged = true
+                }
+            }
+            val insertStart = messages.size
+            messages.add(message)
+            parityTracker.append(messages, insertStart)
+            LiveUpdateResult.Inserted(messages.lastIndex, removedIndex, selectedChanged, reselectedPreExistingIndex)
+        }
+
+        // Dispatch RecyclerView notifications outside the lock.
+        when (result) {
+            is LiveUpdateResult.Changed -> notifyItemChanged(result.index)
+            is LiveUpdateResult.Inserted -> {
+                if (result.removedIndex >= 0) notifyItemRemoved(result.removedIndex)
+                notifyItemInserted(result.index)
+                if (result.reselectedPreExistingIndex >= 0) {
+                    notifyItemChanged(result.reselectedPreExistingIndex)
+                }
+            }
+            null -> Unit
+        }
+        return result
+    }
+
+    fun updateMessage(message: ChatMessage): Boolean {
+        if (message.isReply) return false
+        var updatedIndex = -1
+        var selectedChanged = false
+        synchronized(messages) {
+            val id = message.id?.takeIf { it.isNotBlank() }
+            val parentId = message.reply?.threadParentId?.takeIf { it.isNotBlank() }
+            var index = if (id != null) {
+                messages.indexOfLast { !it.isReply && it.id == id }
+            } else {
+                -1
+            }
+            // Match optimistic pending reply confirmed in place with a real server ID.
+            if (index == -1 && !message.isPending) {
+                index = messages.indexOfLast { existing ->
+                    existing.isPending &&
+                        existing.reply?.threadParentId == parentId &&
+                        existing.message == message.message &&
+                        DialogChatRenderConfig.sameNonBlankIdentity(existing, message)
+                }
+            }
+            if (index == -1) return false
+
+            val previous = messages[index]
+            messages[index] = message
+            if (previous === syntheticRoot) {
+                syntheticRoot = null
+            }
+            if (id != null) threadMessageIds.add(id)
+            if (parentId != null) threadMessageIds.add(parentId)
+            if (selectedMessage === previous || (id != null && selectedMessage?.id == id)) {
+                selectedMessage = message
+                selectedChanged = true
+            }
+            updatedIndex = index
+        }
+        if (updatedIndex >= 0) {
+            notifyItemChanged(updatedIndex)
+        }
+        return selectedChanged
+    }
+
+    private fun deferReply(row: ChatMessage) {
+        val parent = row.reply?.threadParentId?.takeIf { it.isNotBlank() } ?: return
+        pendingByParent.getOrPut(parent) { linkedMapOf() }[ChatReplyThreadUtils.messageKey(row)] = row
+    }
+
+    fun finishHistory() = pendingByParent.clear()
+
+    fun mergeHistory(page: ChatViewModel.ThreadPage, limit: Int): Boolean {
+        page.unmatchedReplies.forEach(::deferReply)
+        // Follow only branches whose parent has just been found, even across many batches.
+        val connected = page.messages.toMutableList()
+        var index = 0
+        while (index < connected.size) {
+            val row = connected[index++]
+            for (key in listOfNotNull(row.id, row.reply?.threadParentId)) {
+                pendingByParent.remove(key)?.values?.mapNotNullTo(connected, visibleMessage)
+            }
+        }
+        val changed = mergeMessages(connected, limit, history = true)
+        if (page.nextCursor == null) finishHistory()
+        return changed
+    }
+
+    fun mergeMessages(incoming: List<ChatMessage>, limit: Int, history: Boolean = false): Boolean {
+        if (incoming.isEmpty()) return false
+        val changed = synchronized(messages) {
+            // Fast-path: ignore unrelated bulk batches that cannot connect to this thread.
+            val relevantIncoming = incoming.filterNot { it.isReply }.mapNotNull(visibleMessage)
+            if (relevantIncoming.isEmpty()) return@synchronized false
+            val hasDirectConnection = relevantIncoming.any { msg ->
+                val id = msg.id?.takeIf { it.isNotBlank() }
+                val parentId = msg.reply?.threadParentId?.takeIf { it.isNotBlank() }
+                (id != null && id in threadMessageIds) || (parentId != null && parentId in threadMessageIds)
+            }
+            if (!hasDirectConnection) return@synchronized false
+
+            val previousSynthetic = syntheticRoot
+            val existingReal = messages.filter { it !== previousSynthetic }
+            val combined = ArrayList<ChatMessage>(existingReal.size + relevantIncoming.size).apply {
+                addAll(existingReal)
+                addAll(relevantIncoming)
+            }
+            val anchorSelected = selectedMessage?.takeIf { it !== previousSynthetic }
+            val resolved = ChatReplyThreadUtils.resolveThread(
+                candidates = combined,
+                selectedMessage = anchorSelected,
+                extraSeedIds = threadMessageIds,
+                includeSyntheticRoot = true,
+                previousSynthetic = previousSynthetic,
+            )
+            threadMessageIds.addAll(resolved.threadIds)
+            // The chat limit bounds the live buffer. Explicit history belongs to this dialog only.
+            if (history) {
+                val existingKeys = existingReal.mapTo(hashSetOf(), ChatReplyThreadUtils::messageKey)
+                for (row in resolved.messages) {
+                    val key = ChatReplyThreadUtils.messageKey(row)
+                    if (key !in existingKeys && row !== resolved.syntheticRoot) historyKeys.add(key)
+                }
+            }
+            val bounded = if (resolved.messages.size <= limit) {
+                resolved.messages
+            } else {
+                val liveRows = resolved.messages.filterNot { ChatReplyThreadUtils.messageKey(it) in historyKeys }
+                val evicted = liveRows.dropLast(limit).toHashSet()
+                resolved.messages.filterNot { it in evicted }
+            }
+            val listChanged = bounded.size != messages.size ||
+                bounded.indices.any { bounded[it] !== messages[it] }
+            if (!listChanged) return@synchronized false
+
+            syntheticRoot = resolved.syntheticRoot?.takeIf { candidate ->
+                bounded.any { it === candidate }
+            }
+            val currentSelected = selectedMessage
+            if (currentSelected != null) {
+                val resolvedSelected = DialogChatRenderConfig.resolveSelectedMessageInstance(bounded, currentSelected)
+                selectedMessage = if (bounded.any { it === resolvedSelected }) {
+                    resolvedSelected
+                } else {
+                    bounded.lastOrNull { !it.isReply }
+                }
+            }
+            messages.clear()
+            messages.addAll(bounded)
+            parityTracker.rebuild(messages)
+            true
+        }
+        if (changed) {
+            notifyDataSetChanged()
+        }
+        return changed
     }
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
@@ -138,112 +345,55 @@ class ReplyClickedChatAdapter(
         }
     }
 
-    private fun renderSignature(): Long = renderConfigSignature * 31L + renderGeneration
+    private fun renderSignature(): Long = config.renderConfigSignature * 31L + renderGeneration
 
     private fun bindMessage(holder: ViewHolder, position: Int) {
         val chatMessage = synchronized(messages) {
             messages.getOrNull(position)
         } ?: return
+        val bindKey = DialogChatRenderConfig.messageBindKey(chatMessage)
         ChatAdapterUtils.beginImageBinding(holder.textView)
-        val result = ChatAdapterUtils.prepareChatMessage(
-            chatMessage, renderSignature(), enableTimestamps, timestampFormat, firstMsgVisibility, firstChatMsg, redeemedChatMsg, redeemedNoMsg,
-            rewardChatMsg, replyMessage, { url, name, format, isAnimated, source, thirdParty, emoteId -> imageClick(url, name, format, isAnimated, source, thirdParty, emoteId) },
-            useRandomColors, random, useReadableColors, isLightTheme, nameDisplay, useBoldNames, showNamePaints, namePaints, showStvBadges,
-            showKickBadges, stvBadges, showPersonalEmotes, personalEmoteSets, stvUsers, enableOverlayEmotes, showSystemMessageEmotes, loggedInUser, chatUrl,
-            getEmoteBytes, userColors, savedColors, localChatEmotes,
-            thirdPartyEmotes, globalBadges, channelBadges, savedLocalChatEmotes, savedLocalBadges, savedLocalEmotes, holder.textView.context
-        )
-        holder.bind(chatMessage, result.builder, position, result.backgroundRes)
-        if (chatMessage == selectedMessage) {
-            holder.textView.setBackgroundColor(resolveSelectedBackgroundColor(holder.textView.context))
-        }
+        val result = config.prepareMessage(chatMessage, renderSignature(), holder.textView.context)
+        holder.bind(bindKey, chatMessage, result.builder, position, result.backgroundRes)
         if (result.images.isNotEmpty() || result.imagePaint != null) {
             ChatAdapterUtils.loadImages(
-                fragment, holder.textView, {
-                    holder.bind(chatMessage, it, position, result.backgroundRes)
-                    if (chatMessage == selectedMessage) {
-                        holder.textView.setBackgroundColor(resolveSelectedBackgroundColor(holder.textView.context))
+                config.fragment, holder.textView, { updatedBuilder ->
+                    if (holder.isBoundTo(bindKey)) {
+                        holder.updateFormattedText(chatMessage, updatedBuilder, result.backgroundRes)
                     }
                 }, result.images, result.imagePaint, result.userName, result.userNameStartIndex,
-                backgroundColor, result.builder, emoteSize.coerceAtLeast(1), badgeSize.coerceAtLeast(1), emoteQuality, animateGifs, enableOverlayEmotes
+                config.backgroundColor, result.builder, config.emoteSize, config.badgeSize,
+                config.emoteQuality, config.animateGifs, config.enableOverlayEmotes, config.animatedEmoteFps
             )
         }
-        if (chatMessage == selectedMessage) {
-            holder.textView.setBackgroundColor(resolveSelectedBackgroundColor(holder.textView.context))
-        }
-    }
-
-    fun updateBackground(chatMessage: ChatMessage, item: TextView) {
-        val backgroundRes = getBackgroundRes(chatMessage, item)
-        ChatListParityUtils.updateMessageRowBackground(
-            messages = messages,
-            chatMessage = chatMessage,
-            item = item,
-            backgroundRes = backgroundRes,
-            resolveBackgroundColor = ::resolveMessageBackgroundColor,
-            resolveDividerColors = ::resolveDividerColor,
-        )
     }
 
     override fun getItemCount(): Int = synchronized(messages) {
         messages.size
     }
 
-    private fun getBackgroundRes(chatMessage: ChatMessage, item: TextView): Int =
-        ChatListParityUtils.resolveMessageBackgroundRes(chatMessage, firstMsgVisibility, loggedInUser, item.text)
-
-    private fun resolveMessageBackgroundColor(context: Context, position: Int, backgroundRes: Int): Int =
-        ChatListParityUtils.resolveMessageBackgroundColor(
-            messages = messages,
-            context = context,
-            position = position,
-            surfaceColor = backgroundColor,
-            backgroundRes = backgroundRes,
-            enableAlternatingLineShadows = enableAlternatingLineShadows,
-            alternatingLineShadowStrength = alternatingLineShadowStrength,
-        )
-
-    private fun resolveCurrentMessagePosition(chatMessage: ChatMessage, adapterPosition: Int, fallbackPosition: Int): Int =
-        ChatListParityUtils.resolveCurrentMessagePosition(messages, chatMessage, adapterPosition, fallbackPosition)
-
-    private fun resolveSelectedBackgroundColor(context: Context): Int =
-        ChatListParityUtils.resolveSelectedBackgroundColor(context, backgroundColor)
-
-    private fun resolveDividerColor(position: Int, backgroundColor: Int): ChatBackgroundUtils.DividerColors? =
-        ChatListParityUtils.resolveDividerColor(
-            messages = messages,
-            position = position,
-            surfaceColor = backgroundColor,
-            enableAlternatingLineShadows = enableAlternatingLineShadows,
-            alternatingLineShadowStrength = alternatingLineShadowStrength,
-        )
-
     override fun onViewAttachedToWindow(holder: ViewHolder) {
         super.onViewAttachedToWindow(holder)
-        if (animateGifs) {
+        if (config.animateGifs) {
             ChatAdapterUtils.startSpanAnimations(holder.textView.text)
         }
     }
 
     override fun onViewDetachedFromWindow(holder: ViewHolder) {
         super.onViewDetachedFromWindow(holder)
-        if (animateGifs) {
+        if (config.animateGifs) {
             ChatAdapterUtils.stopSpanAnimations(holder.textView.text)
         }
     }
 
     override fun onViewRecycled(holder: ViewHolder) {
         ChatAdapterUtils.clearImageBinding(holder.textView)
-        if (animateGifs) ChatAdapterUtils.stopSpanAnimations(holder.textView.text)
+        if (config.animateGifs) ChatAdapterUtils.stopSpanAnimations(holder.textView.text)
         super.onViewRecycled(holder)
     }
 
     override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
-        for (i in 0 until recyclerView.childCount) {
-            val textView = recyclerView.getChildAt(i).findViewById<TextView>(R.id.chatMessageText) ?: continue
-            ChatAdapterUtils.clearImageBinding(textView)
-            if (animateGifs) ChatAdapterUtils.stopSpanAnimations(textView.text)
-        }
+        config.detachRecyclerView(recyclerView)
         super.onDetachedFromRecyclerView(recyclerView)
     }
 
@@ -253,33 +403,66 @@ class ReplyClickedChatAdapter(
         private val dividerHighlightView: View = itemView.findViewById(R.id.chatLineDividerHighlight)
         private val dividerShadowView: View = itemView.findViewById(R.id.chatLineDividerShadow)
         val textView: TextView = itemView.findViewById(R.id.chatMessageText)
+        private var currentBindKey: String? = null
 
-        fun bind(chatMessage: ChatMessage, formattedMessage: SpannableStringBuilder, position: Int, backgroundRes: Int) {
-            val currentPosition = resolveCurrentMessagePosition(chatMessage, bindingAdapterPosition, position)
-            val resolvedBackgroundColor = resolveMessageBackgroundColor(textView.context, currentPosition, backgroundRes)
-            val dividerColors = resolveDividerColor(currentPosition, resolvedBackgroundColor)
+        fun isBoundTo(bindKey: String): Boolean = currentBindKey == bindKey
+
+        fun updateFormattedText(chatMessage: ChatMessage, formattedMessage: SpannableStringBuilder, backgroundRes: Int) {
+            textView.text = formattedMessage
+            applyRowBackground(chatMessage, bindingAdapterPosition, backgroundRes)
+        }
+
+        fun bind(
+            bindKey: String,
+            chatMessage: ChatMessage,
+            formattedMessage: SpannableStringBuilder,
+            position: Int,
+            backgroundRes: Int,
+        ) {
+            currentBindKey = bindKey
+            val density = textView.resources.displayMetrics.density
             textView.apply {
                 text = formattedMessage
-                textSize = messageTextSize
+                textSize = config.messageTextSize
                 alpha = if (chatMessage.isDeleted) 0.62f else 1f
-                setBackgroundColor(resolvedBackgroundColor)
                 setLineSpacing(0f, 1.12f)
+                minHeight = (48f * density).toInt()
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 movementMethod = LinkMovementMethod.getInstance()
                 TooltipCompat.setTooltipText(this, chatMessage.message ?: chatMessage.systemMsg)
                 setOnClickListener {
                     if (selectionStart == -1 && selectionEnd == -1 && chatMessage != selectedMessage && ChatAdapterUtils.hasUserIdentity(chatMessage)) {
-                        messageClickListener?.invoke(chatMessage, selectedMessage)
+                        val previous = selectedMessage
                         selectedMessage = chatMessage
-                        setBackgroundColor(resolveSelectedBackgroundColor(context))
-                        (text as? Spannable)?.let { view ->
-                            view.getSpans<NamePaintImageSpan>().forEach {
-                                it.backgroundColor = resolveSelectedBackgroundColor(context)
-                                view.setSpan(it, view.getSpanStart(it), view.getSpanEnd(it), SPAN_EXCLUSIVE_EXCLUSIVE)
-                            }
-                        }
+                        messageClickListener?.invoke(chatMessage, previous)
+                        val selectedBg = config.resolveSelectedBackgroundColor(context)
+                        isSelected = true
+                        setBackgroundColor(selectedBg)
+                        DialogChatRenderConfig.syncNamePaintBackground(this, selectedBg)
                     }
                 }
             }
+            applyRowBackground(chatMessage, position, backgroundRes)
+        }
+
+        private fun applyRowBackground(chatMessage: ChatMessage, fallbackPosition: Int, backgroundRes: Int) {
+            val currentPosition = ChatListParityUtils.resolveCurrentMessagePosition(
+                messages, chatMessage, bindingAdapterPosition, fallbackPosition
+            )
+            val visualSlot = synchronized(messages) { parityTracker.slotAt(currentPosition) }
+            val resolvedBackgroundColor = config.resolveLocalBackgroundColor(
+                textView.context, visualSlot, backgroundRes
+            )
+            val dividerColors = config.resolveLocalDividerColor(messages, currentPosition, resolvedBackgroundColor)
+            val selected = chatMessage == selectedMessage
+            val bgColor = if (selected) {
+                config.resolveSelectedBackgroundColor(textView.context)
+            } else {
+                resolvedBackgroundColor
+            }
+            textView.isSelected = selected
+            textView.setBackgroundColor(bgColor)
+            DialogChatRenderConfig.syncNamePaintBackground(textView, bgColor)
             dividerView.isVisible = dividerColors != null
             dividerColors?.let {
                 dividerHighlightView.setBackgroundColor(it.highlightColor)

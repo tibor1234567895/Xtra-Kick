@@ -51,21 +51,33 @@ internal class AppUpdateDownloader(
     private val scope: CoroutineScope,
     private val logTag: String,
 ) {
+    private val stateLock = Any()
     private val generation = AtomicLong(0L)
     private var job: Job? = null
     private val _progress = MutableStateFlow<UpdateDownloadProgress?>(null)
     val progress: StateFlow<UpdateDownloadProgress?> = _progress.asStateFlow()
 
     fun start(url: String, expectedSize: Long?) {
-        val token = generation.incrementAndGet()
-        job?.cancel()
-        _progress.value = UpdateDownloadProgress(bytesRead = 0L, totalBytes = expectedSize)
-        job = scope.launch(Dispatchers.IO) {
+        val token: Long
+        synchronized(stateLock) {
+            token = generation.incrementAndGet()
+            job?.cancel()
+            _progress.value = UpdateDownloadProgress(bytesRead = 0L, totalBytes = expectedSize)
+        }
+        val launched = scope.launch(Dispatchers.IO) {
             try {
-                installAppUpdate(applicationContext, url) { output ->
-                    downloadAppUpdate(okHttpClient, url, output) { bytesRead ->
+                installAppUpdate(applicationContext, url, onStage = { stage ->
+                    synchronized(stateLock) {
                         if (generation.get() == token) {
-                            _progress.value = UpdateDownloadProgress(bytesRead = bytesRead, totalBytes = expectedSize)
+                            _progress.value = _progress.value?.copy(stage = stage)
+                        }
+                    }
+                }) { output ->
+                    downloadAppUpdate(okHttpClient, url, output) { bytesRead ->
+                        synchronized(stateLock) {
+                            if (generation.get() == token) {
+                                _progress.value = UpdateDownloadProgress(bytesRead = bytesRead, totalBytes = expectedSize)
+                            }
                         }
                     }
                 }
@@ -82,17 +94,31 @@ internal class AppUpdateDownloader(
                     Toast.makeText(applicationContext, R.string.update_download_failed, Toast.LENGTH_LONG).show()
                 }
             } finally {
-                if (generation.get() == token) {
-                    _progress.value = null
+                synchronized(stateLock) {
+                    if (generation.get() == token) {
+                        _progress.value = null
+                    }
                 }
+            }
+        }
+        synchronized(stateLock) {
+            if (generation.get() == token) {
+                job = launched
+            } else {
+                launched.cancel()
             }
         }
     }
 
     fun cancel() {
-        generation.incrementAndGet()
-        job?.cancel()
-        _progress.value = null
+        val activeJob: Job?
+        synchronized(stateLock) {
+            generation.incrementAndGet()
+            activeJob = job
+            job = null
+            _progress.value = null
+        }
+        activeJob?.cancel()
     }
 }
 
@@ -127,13 +153,20 @@ internal suspend fun downloadAppUpdate(
     }
 }
 
-internal suspend fun installAppUpdate(context: Context, url: String, download: suspend (OutputStream) -> Unit) {
+internal suspend fun installAppUpdate(
+    context: Context,
+    url: String,
+    onStage: (UpdateStage) -> Unit = {},
+    download: suspend (OutputStream) -> Unit,
+) {
     require(isTrustedUpdateUrl(url)) { "Update URL must point to an official release asset" }
     val apk = File.createTempFile("app-update-", ".apk", context.cacheDir)
     try {
         apk.outputStream().use { download(it) }
+        onStage(UpdateStage.VERIFYING)
         verifyAppUpdate(context, apk)
         currentCoroutineContext().ensureActive()
+        onStage(UpdateStage.PREPARING_INSTALL)
         commitApkUpdateSession(context, apk)
     } finally {
         apk.delete()

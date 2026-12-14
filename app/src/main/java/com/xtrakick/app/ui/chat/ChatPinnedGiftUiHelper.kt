@@ -155,7 +155,6 @@ class ChatPinnedGiftUiHelper(
                 redeemedChatMsg = "",
                 redeemedNoMsg = "",
                 rewardChatMsg = "",
-                replyMessage = "",
                 imageClick = null,
                 useRandomColors = false,
                 random = Random(),

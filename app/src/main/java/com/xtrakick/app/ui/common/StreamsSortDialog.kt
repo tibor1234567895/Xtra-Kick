@@ -145,12 +145,15 @@ class StreamsSortDialog : BottomSheetDialogFragment(), SelectLanguagesDialog.OnS
     }
 
     private fun updateResetFiltersVisibility() {
-        binding.resetFilters.isVisible = selectedTags.isNotEmpty() || selectedLanguages.isNotEmpty()
+        val hasFilters = selectedTags.isNotEmpty() || selectedLanguages.isNotEmpty()
+        binding.resetFilters.isVisible = hasFilters
+        binding.saveFilters.isEnabled = hasFilters
     }
 
     override fun onTagSelected(tag: String) {
-        if (!selectedTags.any { it.equals(tag, ignoreCase = true) }) {
-            selectedTags.add(tag)
+        val normalized = tag.trim()
+        if (TagFilterHelper.cleanTag(normalized).isNotEmpty() && !TagFilterHelper.isTagActive(normalized, selectedTags)) {
+            selectedTags.add(normalized)
             updateTagGroup()
         }
     }

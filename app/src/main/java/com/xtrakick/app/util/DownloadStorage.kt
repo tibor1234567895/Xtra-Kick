@@ -6,8 +6,10 @@ import android.net.Uri
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import androidx.annotation.StringRes
 import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
+import com.xtrakick.app.R
 import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.util.m3u8.MediaPlaylist
 import com.xtrakick.app.util.m3u8.PlaylistUtils
@@ -131,6 +133,48 @@ object DownloadStorage {
     }
 
     /** True when the downloadable file still exists (externally deleted files return false). */
+    /** Null indicates a readable file or playable prefix. */
+    @StringRes
+    fun playability(context: Context, video: OfflineVideo): Int? {
+        val url = video.url
+        val pending = when (video.status) {
+            OfflineVideo.STATUS_QUEUED_WIFI -> R.string.download_blocked_wifi
+            OfflineVideo.STATUS_WAITING_FOR_STREAM -> R.string.download_waiting_for_stream
+            OfflineVideo.STATUS_PENDING, OfflineVideo.STATUS_QUEUED, OfflineVideo.STATUS_BLOCKED -> R.string.download_queued
+            OfflineVideo.STATUS_DOWNLOADING -> R.string.downloading
+            OfflineVideo.STATUS_PAUSED -> R.string.download_paused
+            OfflineVideo.STATUS_FAILED -> R.string.download_failed
+            OfflineVideo.STATUS_DOWNLOADED -> null
+            else -> return R.string.download_unavailable
+        }
+        if (url.isNullOrBlank()) return pending ?: R.string.download_unavailable
+        try {
+            if (isContentUri(url)) {
+                context.contentResolver.openInputStream(url.toUri())?.use {
+                    if (it.read() == -1) return pending ?: R.string.download_incomplete
+                } ?: return R.string.download_unreadable
+            } else {
+                val file = File(url)
+                if (!file.exists()) return pending ?: R.string.download_unavailable
+                if (!file.canRead()) return R.string.download_unreadable
+                if (file.length() == 0L) return pending ?: R.string.download_incomplete
+            }
+        } catch (_: SecurityException) {
+            return R.string.download_access_lost
+        } catch (_: java.io.FileNotFoundException) {
+            return pending ?: R.string.download_unavailable
+        } catch (_: Exception) {
+            return pending ?: R.string.download_unreadable
+        }
+        if (isPlaylist(context, url)) {
+            val playable = runCatching {
+                if (isContentUri(url)) existsPlaylistSAF(context, url.toUri()) else existsPlaylistFile(File(url))
+            }.getOrElse { return if (it is SecurityException) R.string.download_access_lost else R.string.download_unreadable }
+            if (!playable) return pending ?: R.string.download_incomplete
+        }
+        return null
+    }
+
     fun exists(context: Context, urlStr: String?): Boolean {
         if (urlStr.isNullOrBlank()) return false
         return if (isContentUri(urlStr)) {

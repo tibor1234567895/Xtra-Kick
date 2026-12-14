@@ -43,6 +43,7 @@ import com.xtrakick.app.ui.channel.FollowChannelBottomSheet
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.AuthStateHelper
 import com.xtrakick.app.util.KickApiHelper
+import com.xtrakick.app.util.chat.ChatListParityUtils
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import com.google.android.material.bottomsheet.BottomSheetBehavior
@@ -72,6 +73,7 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
             channelId: String?,
             channelLogin: String?,
             isLive: Boolean = true,
+            seedMessage: ChatMessage? = null,
         ): MessageClickedDialog {
             return MessageClickedDialog().apply {
                 arguments = bundleOf(
@@ -79,7 +81,9 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
                     KEY_CHANNEL_ID to channelId,
                     KEY_CHANNEL_LOGIN to channelLogin,
                     KEY_IS_LIVE to isLive,
-                )
+                ).apply {
+                    DialogChatRenderConfig.writeMessageSeed(this, seedMessage, includeReply = false)
+                }
             }
         }
 
@@ -100,7 +104,7 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
     }
 
     interface OnButtonClickListener {
-        fun onCreateMessageClickedChatAdapter(): MessageClickedChatAdapter?
+        fun onCreateMessageClickedChatAdapter(fallbackSeed: ChatMessage? = null): MessageClickedChatAdapter?
         fun onReplyClicked(replyId: String?, userLogin: String?, userName: String?, message: String?)
         fun onCopyMessageClicked(message: String)
         fun onViewProfileClicked(id: String?, login: String?, name: String?, channelLogo: String?)
@@ -116,6 +120,7 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
     var adapter: MessageClickedChatAdapter? = null
     private var isChatTouched = false
     private var messageLimit: Int? = null
+    private var pendingReplyPreview: ChatMessage? = null
 
     override fun onAttach(context: Context) {
         super.onAttach(context)
@@ -127,19 +132,34 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
         return binding.root
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        DialogChatRenderConfig.writeMessageSeed(outState, adapter?.selectedMessage, includeReply = false)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onViewCreated(view: android.view.View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
+        val fallbackSeed = DialogChatRenderConfig.readMessageSeed(savedInstanceState, requireThreadIdentity = false)
+            ?: DialogChatRenderConfig.readMessageSeed(arguments, requireThreadIdentity = false)
+        adapter = listener.onCreateMessageClickedChatAdapter(fallbackSeed)
+        if (adapter == null || adapter?.selectedMessage == null) {
+            dismissAllowingStateLoss()
+            return
+        }
+
         val behavior = BottomSheetBehavior.from(view.parent as android.view.View)
         behavior.skipCollapsed = true
         behavior.state = BottomSheetBehavior.STATE_EXPANDED
 
+        binding.replyHeaderLayout.isVisible = false
         binding.closeButton.setOnClickListener { dismiss() }
         binding.closeButtonInline.setOnClickListener { dismiss() }
         binding.copyClip.setOnClickListener {
             val message = adapter?.selectedMessage?.message ?: return@setOnClickListener
             getSystemService(requireContext(), ClipboardManager::class.java)
                 ?.setPrimaryClip(ClipData.newPlainText("label", message))
+            Toast.makeText(requireContext(), R.string.message_copied, Toast.LENGTH_SHORT).show()
             dismiss()
         }
         binding.copyFullMsg.setOnClickListener {
@@ -149,15 +169,15 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
             dismiss()
         }
 
-        adapter = listener.onCreateMessageClickedChatAdapter()
+        applyResponsiveRecyclerHeight()
         binding.recyclerView.let {
             it.adapter = adapter
             it.itemAnimator = null
             it.layoutManager = SafeLinearLayoutManager(context)
             it.setOnTouchListener { _, event ->
-                when (event.action) {
+                when (event.actionMasked) {
                     android.view.MotionEvent.ACTION_DOWN, android.view.MotionEvent.ACTION_MOVE -> behavior.isDraggable = false
-                    android.view.MotionEvent.ACTION_UP -> behavior.isDraggable = true
+                    android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> behavior.isDraggable = true
                 }
                 false
             }
@@ -173,26 +193,19 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
             chatAdapter.messageClickListener = { selectedMessage, previousSelectedMessage ->
                 updateButtons(selectedMessage)
                 previousSelectedMessage?.let { previous ->
-                    synchronized(chatAdapter.messages) {
+                    val previousIndex = synchronized(chatAdapter.messages) {
                         chatAdapter.messages.indexOf(previous).takeIf { it != -1 }
-                    }?.let { previousIndex ->
-                        binding.recyclerView.layoutManager?.findViewByPosition(previousIndex)
-                            ?.findViewById<TextView>(R.id.chatMessageText)
-                            ?.let { textView -> chatAdapter.updateBackground(previous, textView) }
-                            ?: chatAdapter.notifyItemChanged(previousIndex)
                     }
+                    previousIndex?.let(chatAdapter::notifyItemChanged)
                 }
             }
             chatAdapter.selectedMessage?.let { selectedMessage ->
-                synchronized(chatAdapter.messages) {
+                val selectedIndex = synchronized(chatAdapter.messages) {
                     chatAdapter.messages.indexOf(selectedMessage).takeIf { it != -1 }
-                }?.let(binding.recyclerView::scrollToPosition)
+                }
+                selectedIndex?.let(binding.recyclerView::scrollToPosition)
                 bindSelectedMessage(selectedMessage)
             }
-        }
-
-        if (requireContext().prefs().getBoolean(AppConstants.DEBUG_CHAT_FULLMSG, false)) {
-            binding.copyFullMsg.visibility = android.view.View.VISIBLE
         }
 
         observeState()
@@ -344,7 +357,8 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
 
     private fun updateButtons(chatMessage: ChatMessage) {
         with(binding) {
-            if (requireArguments().getBoolean(KEY_MESSAGING) && (!chatMessage.userId.isNullOrBlank() || !chatMessage.userLogin.isNullOrBlank())) {
+            val hasIdentity = com.xtrakick.app.util.chat.ChatAdapterUtils.hasUserIdentity(chatMessage)
+            if (requireArguments().getBoolean(KEY_MESSAGING) && hasIdentity) {
                 if (!chatMessage.id.isNullOrBlank() && !chatMessage.isPending && !chatMessage.id.startsWith("pending")) {
                     reply.visibility = android.view.View.VISIBLE
                     reply.setOnClickListener {
@@ -353,6 +367,7 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
                     }
                 } else {
                     reply.visibility = android.view.View.GONE
+                    reply.setOnClickListener(null)
                 }
                 if (!chatMessage.message.isNullOrBlank()) {
                     copyMessage.visibility = android.view.View.VISIBLE
@@ -362,8 +377,17 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
                     }
                 } else {
                     copyMessage.visibility = android.view.View.GONE
+                    copyMessage.setOnClickListener(null)
                 }
+            } else {
+                reply.visibility = android.view.View.GONE
+                reply.setOnClickListener(null)
+                copyMessage.visibility = android.view.View.GONE
+                copyMessage.setOnClickListener(null)
             }
+            copyClip.isVisible = !chatMessage.message.isNullOrBlank()
+            copyFullMsg.isVisible = requireContext().prefs().getBoolean(AppConstants.DEBUG_CHAT_FULLMSG, false) &&
+                !chatMessage.fullMsg.isNullOrBlank()
             translateMessage.visibility = android.view.View.GONE
             translateMessageSelectLanguage.visibility = android.view.View.GONE
             historyDate.text = chatMessage.timestamp?.let(::formatHistoryDate).orEmpty()
@@ -407,19 +431,19 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
     private fun updateAvatar(url: String) {
         if (requestedAvatarUrl == url) return
         requestedAvatarUrl = url
-        val binding = binding
+        val currentBinding = _binding ?: return
         requireContext().imageLoader.enqueue(
             ImageRequest.Builder(requireContext())
                 .data(url)
-                .placeholder(binding.userImage.drawable?.asImage())
-                .error(binding.userImage.drawable?.asImage())
+                .placeholder(currentBinding.userImage.drawable?.asImage())
+                .error(currentBinding.userImage.drawable?.asImage())
                 .crossfade(false)
                 .listener(
-                    onSuccess = { _, _ -> binding.avatarLoading.isVisible = false },
-                    onError = { _, _ -> binding.avatarLoading.isVisible = false },
+                    onSuccess = { _, _ -> _binding?.avatarLoading?.isVisible = false },
+                    onError = { _, _ -> _binding?.avatarLoading?.isVisible = false },
                 )
                 .transformations(CircleCropTransformation())
-                .target(binding.userImage)
+                .target(currentBinding.userImage)
                 .build()
         )
     }
@@ -460,18 +484,36 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
     }
 
     private fun updateHistoryVisibility() {
-        val hasMessages = adapter?.messages?.isNotEmpty() == true
+        val b = _binding ?: return
+        val hasMessages = adapter?.let { chatAdapter ->
+            synchronized(chatAdapter.messages) { chatAdapter.messages.isNotEmpty() }
+        } == true
         val isLive = arguments?.getBoolean(KEY_IS_LIVE, true) ?: true
-        binding.historyHeaderLayout.isVisible = hasMessages
-        binding.liveLabel.isVisible = isLive
-        binding.messageLayout.isVisible = hasMessages
-        binding.historyDate.isVisible = hasMessages && !binding.historyDate.text.isNullOrBlank()
+        b.historyHeaderLayout.isVisible = hasMessages
+        b.liveLabel.isVisible = isLive
+        b.messageLayout.isVisible = hasMessages
+        b.historyDate.isVisible = hasMessages && !b.historyDate.text.isNullOrBlank()
+    }
+
+    private fun applyResponsiveRecyclerHeight() {
+        val dm = resources.displayMetrics
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val maxPx = if (isLandscape) {
+            (150f * dm.density).toInt()
+        } else {
+            (dm.heightPixels * 0.28f).toInt()
+                .coerceIn((160f * dm.density).toInt(), (260f * dm.density).toInt())
+        }
+        binding.recyclerView.maxHeightPx = maxPx
     }
 
     private fun formatHistoryDate(timestamp: Long): String = formatHistoryTimestamp(timestamp)
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (_binding != null) {
+            applyResponsiveRecyclerHeight()
+        }
         dialog?.let { dlg ->
             val sheet = CompactDialogs.applySheetConstraints(dlg, resources) ?: return
             val behavior = BottomSheetBehavior.from(sheet)
@@ -501,69 +543,86 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
     }
 
     fun updateMessage(message: ChatMessage) {
-        adapter?.let { chatAdapter ->
-            val updatedIndex = synchronized(chatAdapter.messages) {
-                chatAdapter.messages.indexOfLast { it.id != null && it.id == message.id }.takeIf { it != -1 }?.also { index ->
-                    chatAdapter.messages[index] = message
-                    if (chatAdapter.selectedMessage?.id == message.id) {
-                        chatAdapter.selectedMessage = message
-                    }
-                }
-            }
-            updatedIndex?.let { chatAdapter.notifyItemChanged(it) }
+        val chatAdapter = adapter ?: return
+        if (chatAdapter.updateMessage(message) && _binding != null) {
+            chatAdapter.selectedMessage?.let(::updateButtons)
         }
     }
 
+    private fun resolveMessageLimit(): Int =
+        messageLimit ?: (context?.prefs()?.getInt(AppConstants.CHAT_LIMIT, 600) ?: 600).also { messageLimit = it }
+
     fun newMessage(message: ChatMessage) {
-        adapter?.let { chatAdapter ->
-            if (chatAdapter.matchesSelectedUser(message) && !chatAdapter.muted) {
-                synchronized(chatAdapter.messages) {
-                    if (chatAdapter.messages.size >= (messageLimit ?: requireContext().prefs().getInt(AppConstants.CHAT_LIMIT, 600).also { messageLimit = it })) {
-                        chatAdapter.messages.removeAt(0)
-                        chatAdapter.notifyItemRemoved(0)
-                    }
-                    chatAdapter.messages.add(message)
-                    val lastIndex = chatAdapter.messages.lastIndex
-                    chatAdapter.notifyItemInserted(lastIndex)
-                    if (!isChatTouched && !shouldShowButton()) {
-                        binding.recyclerView.scrollToPosition(lastIndex)
-                    }
-                }
-            }
+        if (message.isReply) {
+            pendingReplyPreview = message
+            return
         }
-        updateHistoryVisibility()
+        val preview = pendingReplyPreview?.takeIf { ChatListParityUtils.belongsToReplyPreview(it, message) }
+        pendingReplyPreview = null
+        val chatAdapter = adapter ?: return
+        val previousSelected = chatAdapter.selectedMessage
+        val limit = resolveMessageLimit()
+        val lastIndex = chatAdapter.appendLiveMessage(message, preview, limit)
+        if (chatAdapter.selectedMessage !== previousSelected && _binding != null) {
+            chatAdapter.selectedMessage?.let(::refreshSelectedMessageDetails)
+        }
+        if (lastIndex != null) {
+            if (!isChatTouched && !shouldShowButton()) {
+                _binding?.recyclerView?.scrollToPosition(lastIndex)
+            }
+            updateHistoryVisibility()
+        }
     }
 
     fun addMessages(messages: List<ChatMessage>) {
-        adapter?.let { chatAdapter ->
-            synchronized(chatAdapter.messages) {
-                val left = (messageLimit ?: requireContext().prefs().getInt(AppConstants.CHAT_LIMIT, 600).also { messageLimit = it }) - chatAdapter.messages.size
-                if (left > 0 && !chatAdapter.muted) {
-                    val items = messages.filter(chatAdapter::matchesSelectedUser).takeLast(left)
-                    chatAdapter.messages.addAll(0, items)
-                    chatAdapter.notifyItemRangeInserted(0, items.size)
-                    if (!isChatTouched && !shouldShowButton()) {
-                        binding.recyclerView.scrollToPosition(chatAdapter.messages.lastIndex)
-                    }
-                }
+        val chatAdapter = adapter ?: return
+        val previousSelected = chatAdapter.selectedMessage
+        val limit = resolveMessageLimit()
+        if (chatAdapter.prependMessages(messages, limit)) {
+            if (chatAdapter.selectedMessage !== previousSelected && _binding != null) {
+                chatAdapter.selectedMessage?.let(::refreshSelectedMessageDetails)
             }
+            val lastIndex = chatAdapter.itemCount - 1
+            if (lastIndex >= 0 && !isChatTouched && !shouldShowButton()) {
+                _binding?.recyclerView?.scrollToPosition(lastIndex)
+            }
+            updateHistoryVisibility()
         }
-        updateHistoryVisibility()
+    }
+
+    fun appendMessages(messages: List<ChatMessage>) {
+        val chatAdapter = adapter ?: return
+        val previousSelected = chatAdapter.selectedMessage
+        val limit = resolveMessageLimit()
+        val lastIndex = chatAdapter.appendMessages(messages, limit)
+        if (chatAdapter.selectedMessage !== previousSelected && _binding != null) {
+            chatAdapter.selectedMessage?.let(::refreshSelectedMessageDetails)
+        }
+        if (lastIndex != null) {
+            if (!isChatTouched && !shouldShowButton()) {
+                _binding?.recyclerView?.scrollToPosition(lastIndex)
+            }
+            updateHistoryVisibility()
+        }
+    }
+
+    private fun refreshSelectedMessageDetails(selected: ChatMessage) {
+        updateButtons(selected)
+        renderDetails(viewModel.uiState.value.user, selected)
     }
 
     private fun shouldShowButton(): Boolean {
-        val offset = binding.recyclerView.computeVerticalScrollOffset()
-        if (offset < 0) return false
-        val extent = binding.recyclerView.computeVerticalScrollExtent()
-        val range = binding.recyclerView.computeVerticalScrollRange()
-        val percentage = (100f * offset / (range - extent).toFloat())
-        return percentage < 100f
+        return _binding?.recyclerView?.canScrollVertically(1) == true
     }
 
     override fun onDestroyView() {
         super.onDestroyView()
+        _binding?.recyclerView?.adapter = null
+        adapter?.messageClickListener = null
+        adapter = null
         requestedAvatarUrl = null
         requestedBannerUrl = null
+        pendingReplyPreview = null
         _binding = null
     }
 
@@ -696,8 +755,8 @@ class MessageClickedDialog : BottomSheetDialogFragment() {
         val imageUrl = badge.url4x ?: badge.url3x ?: badge.url2x ?: badge.url1x
         val badgeName = buildBadgeLabel(badge)
         return LinearLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
-                marginEnd = dp(6)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                marginEnd = dp(2)
             }
             gravity = Gravity.CENTER
             background = context.getDrawable(android.R.color.transparent)

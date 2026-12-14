@@ -6,4 +6,5 @@ class Reply(
     val userName: String? = null,
     val message: String? = null,
     val emotes: List<ChatEmote>? = null,
-)
+    val userId: String? = null,
+)

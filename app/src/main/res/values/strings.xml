@@ -32,7 +32,6 @@
     <string name="downloading">Downloading...</string>
     <string name="downloaded">Download complete</string>
     <string name="uploaded_date">Uploaded %s</string>
-    <string name="downloaded_date">Downloaded %s</string>
     <string name="log_in">Log in</string>
     <string name="log_out">Log out</string>
     <string name="specify_time">Specify time</string>
@@ -92,6 +91,8 @@
     <string name="stream_ended">The stream has ended.</string>
     <string name="view_channel">View Channel</string>
     <string name="download_pending">Pending</string>
+    <string name="download_paused">Paused</string>
+    <string name="download_failed">Failed</string>
     <string name="downloading_progress">Downloading: %d%%</string>
     <string name="pause">Pause</string>
     <string name="play">Play</string>
@@ -149,7 +150,6 @@
     <string name="playback_speed">Playback speed</string>
     <string name="hold_to_speed">Hold-to-play speed</string>
     <string name="quality">Quality</string>
-    <string name="saved_value">Saved value</string>
     <string name="video_type_archive">Past broadcast</string>
     <string name="video_type_highlight">Highlight</string>
     <string name="video_type_upload">Upload</string>
@@ -732,9 +732,10 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="opening_stream">Opening stream…</string>
     <string name="no_file_explorer">No file explorer found</string>
     <string name="chat_downloading_progress">Chat: %d%%</string>
+    <string name="chat_finalizing">Saving chat…</string>
+    <string name="video_download_size_progress">Video: %1$d%% · %2$.1f MB</string>
     <string name="change_chat_file">Change chat file</string>
     <string name="download_queued">Queued</string>
-    <string name="download_blocked">Waiting for Internet connection</string>
     <string name="download_blocked_wifi">Waiting for Wi-Fi connection</string>
     <string name="download_wifi_only">Download using Wi-Fi only</string>
     <string name="download_waiting_for_stream">Waiting for stream</string>
@@ -774,7 +775,7 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="update_check_frequency_daily">Daily (once a day)</string>
     <string name="update_check_frequency_weekly">Weekly (every 7 days)</string>
     <string name="update_check_frequency_monthly">Monthly (every 30 days)</string>
-    <string name="update_remind_later">Remind me later</string>
+    <string name="update_remind_later">At next check</string>
     <string name="update_skip_version">Skip this update</string>
     <string name="update_action_update">Update</string>
     <string name="update_whats_new">What’s new</string>
@@ -798,8 +799,14 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="live_notification_channels_disable_all">Disable all</string>
     <string name="live_notification_channels_disable_all_message">Turn off live notifications for every channel?</string>
     <string name="live_notification_channels_disable_all_count_message">Turn off live notifications for all %1$d enabled channels?</string>
-    <string name="live_notification_channels_enabled_all_snackbar">Enabled live notifications for all channels</string>
-    <string name="live_notification_channels_disabled_all_snackbar">Disabled live notifications for all channels</string>
+    <plurals name="live_notification_channels_enabled_all_snackbar">
+        <item quantity="one">Saved alerts for %1$d channel</item>
+        <item quantity="other">Saved alerts for %1$d channels</item>
+    </plurals>
+    <plurals name="live_notification_channels_disabled_all_snackbar">
+        <item quantity="one">Turned off alerts for %1$d channel</item>
+        <item quantity="other">Turned off alerts for %1$d channels</item>
+    </plurals>
     <string name="live_notification_channels_restored_snackbar">Restored previous notification settings</string>
     <string name="undo">Undo</string>
     <string name="live_notification_channels_empty">No channels yet. Follow channels, or enable notifications from a channel page, to manage them here.</string>
@@ -812,7 +819,7 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="live_notification_channels_permission_denied">Notification permission denied — enable it in system settings to get live notifications.</string>
     <string name="daily_rewards_category">Daily rewards &amp; tracking</string>
     <string name="kick_daily_rewards_enabled_title">Enable daily rewards &amp; watch tracking</string>
-    <string name="kick_daily_rewards_enabled_summary">Send watch telemetry to earn daily rewards, streaks, and claim prizes. Turn off to watch streams anonymously without tracking.</string>
+    <string name="kick_daily_rewards_enabled_summary">Report watch time to Kick to earn daily rewards and streaks. Turning this off stops watch-time reporting and progress.</string>
     <string name="reward_auto_claim">Auto-claim Kick rewards</string>
     <string name="reward_auto_claim_summary">Automatically claims your daily reward and finished drops. Requires a kick.com login done inside the app.</string>
     <string name="reward_claim_notifications">Notify about claimed rewards</string>
@@ -1246,7 +1253,7 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="welcome_offers_bullet3">• Daily Rewards: Auto-tracks watch time &amp; drops progress</string>
     <string name="welcome_section_account_title">Guest vs. Logged-In</string>
     <string name="welcome_account_bullet1">• Guest: Watch all streams, PiP, local bookmarks</string>
-    <string name="welcome_account_bullet2">• Logged-In: Chat &amp; emotes, cloud sync, live alerts</string>
+    <string name="welcome_account_bullet2">• Log in to chat and import follows. Some rewards also need a kick.com session in the app.</string>
     <string name="welcome_section_security_title">Honest Security &amp; Privacy</string>
     <string name="welcome_security_bullet1">• Safe Login: Direct OAuth (PKCE) on kick.com</string>
     <string name="welcome_security_bullet2">• Zero Leaks: Xtra never sees your password or 2FA</string>
@@ -1382,4 +1389,44 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="cd_scroll_to_top">Scroll to top</string>
     <string name="followed_videos_partial_failure">Some channels could not be refreshed. Showing available videos.</string>
     <string name="kick_follow_update_failed_channel">Could not update follow for %1$s.</string>
+    <string name="save_default_order">Save default order</string>
+    <string name="refresh_failed">Refresh failed. Pull down to retry.</string>
+    <string name="load_failed_retry">Could not load. Tap to retry.</string>
+    <string name="tag_no_comma">Enter one tag without commas.</string>
+    <string name="save_filters_hint">Save filters from Popular → Sort.</string>
+    <string name="download_added_date">Added %s</string>
+    <string name="chat_download_failed">Chat failed · Retry from menu</string>
+    <string name="chat_download_incomplete">Chat incomplete</string>
+    <string name="download_access_lost">Restore folder access in download settings.</string>
+    <string name="download_incomplete">Download incomplete</string>
+    <string name="download_unreadable">Cannot read the file. Check storage access.</string>
+    <string name="chat_draft_failed">Message delivery unconfirmed</string>
+    <string name="load_older_replies">Load older replies</string>
+    <string name="reply_thread_title">Reply thread</string>
+    <string name="open_reply_thread_action">Open reply thread</string>
+    <string name="message_copied">Message copied</string>
+    <string name="command_user">Tap a name in chat to open the user card.</string>
+    <string name="command_mods">The moderator list is unavailable here.</string>
+    <string name="command_vips">The VIP list is unavailable here.</string>
+    <string name="command_category">Change categories in the Kick streamer dashboard.</string>
+    <string name="drops_claiming">Claiming…</string>
+    <string name="drops_no_match">No matching campaigns. Tap to clear filters.</string>
+    <string name="clip_preview_unavailable">Preview unavailable or expired. Retry to start a new clip with this title.</string>
+    <string name="clip_save_uncertain">Check your clips before saving again.</string>
+    <string name="notifications_blocked">Notifications blocked</string>
+    <string name="alerts_reactivated">This also turns alerts back on for your other enabled channels.</string>
+    <string name="notifications_sync_pending">Saved locally. Push sync is pending.</string>
+    <string name="live_widget_cached">Cached · %1$s</string>
+    <string name="live_widget_no_follows">No channels followed yet</string>
+    <string name="live_widget_failed">Couldn’t refresh</string>
+    <string name="seek_duration_range">Enter 1–300 seconds</string>
+    <string name="quality_search_terms">resolution bitrate</string>
+    <string name="links_search_terms">default browser</string>
+    <string name="restore_database">App database</string>
+    <string name="restore_both">Settings and app database</string>
+    <string name="restore_confirm">Compatible backup. The following will be replaced and the app will restart.\n\n%1$s</string>
+    <string name="login_denied">Login cancelled. You can keep watching as a guest.</string>
+    <string name="login_expired">This login link is no longer valid. Start login again.</string>
+    <string name="update_verifying">Verifying update…</string>
+    <string name="update_preparing_install">Preparing installation…</string>
 </resources>

@@ -103,6 +103,7 @@ class VideoSearchFragment : PagedListFragment(), Searchable, Scrollable {
 
     override fun initialize() {
         with(binding) {
+            val emptyText = nothingHere.text
             viewLifecycleOwner.lifecycleScope.launch {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
                     viewModel.flow.collectLatest { pagingData ->
@@ -114,6 +115,7 @@ class VideoSearchFragment : PagedListFragment(), Searchable, Scrollable {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
                     pagingAdapter.loadStateFlow.collectLatest { loadState ->
                         progressBar.isVisible = loadState.refresh is LoadState.Loading && pagingAdapter.itemCount == 0
+                        showLoadResult(pagingAdapter, loadState.refresh, emptyText)
                         nothingHere.isVisible = loadState.refresh !is LoadState.Loading && pagingAdapter.itemCount == 0 && viewModel.query.value.isNotBlank()
                         if (viewModel.query.value.isBlank() && requireContext().prefs().getBoolean(AppConstants.UI_STORE_RECENT_SEARCHES, true)) {
                             recyclerView.adapter = recentSearchAdapter

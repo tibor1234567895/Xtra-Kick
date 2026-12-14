@@ -52,6 +52,7 @@ import com.xtrakick.app.util.KickOAuthConfig
 import com.xtrakick.app.util.WebSocketRuntime
 import com.xtrakick.app.util.chat.ChatAdapterUtils
 import com.xtrakick.app.util.chat.ChatListParityUtils
+import com.xtrakick.app.util.chat.ChatReplyThreadUtils
 import com.xtrakick.app.util.chat.ChatReplayPacing
 import com.xtrakick.app.util.chat.KickCentrifugoChatWebSocket
 import com.xtrakick.app.util.chat.KickChatSendErrorMapper
@@ -61,6 +62,7 @@ import com.xtrakick.app.util.chat.StvEventApiUtils
 import com.xtrakick.app.util.chat.StvEventApiWebSocket
 import com.xtrakick.app.util.chat.WebSocketDisconnectUtils
 import com.xtrakick.app.util.chat.matchesTargetMessageId
+import com.xtrakick.app.util.m3u8.ReplayTimeline
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -71,6 +73,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -91,6 +94,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
@@ -295,11 +299,17 @@ class ChatViewModel @Inject constructor(
     private var kickReplayFallbackEnabled = false
     private var kickReplayIsClip = false
     private var kickReplayIsPlaying: () -> Boolean = { false }
+    private var kickReplaySpeed: () -> Float? = { null }
     private var kickReplayFallbackChannelId: String? = null
     private var kickReplayFallbackChannelLogin: String? = null
     private var kickReplayFallbackStartTimeMs: Long? = null
     private var kickReplayFallbackUrl: String? = null
-    private var kickReplayResolvedStartTimeMs: Long? = null
+    private var clipPlaylistStartMs: Long? = null
+    private var activeReplayTimeline: ReplayTimeline? = null
+    private var activeKickReplayOriginMs: Long? = null
+    private var vodTimelineUrl: String? = null
+    private var vodTimeline: Deferred<ReplayTimeline?>? = null
+    private var vodTimelineRetries = 0
     private var kickReplayFallbackGetCurrentPosition: (() -> Long?)? = null
     private var kickReplaySessionKey: String? = null
     private var kickReplayLastPlaybackPositionMs: Long? = null
@@ -364,7 +374,6 @@ class ChatViewModel @Inject constructor(
 
     /** Messages to release per tick for [kickReplayPacingBucketMs]. */
     private var kickReplayPacingPerTick = 1
-    private val kickReplyThreadHistoryWindowMs = 6L * 60L * 60L * 1000L
     private val kickRealtimeChatroomIdPrefix = "kick_realtime_chatroom_id"
     private val verifiedKickChatroomIds = mutableMapOf<String, Pair<Long, String>>()
     private val kickPreferredMessageSourcePrefix = "kick_preferred_message_source"
@@ -951,6 +960,16 @@ class ChatViewModel @Inject constructor(
         return (!userId.isNullOrBlank() && keys.contains("id:$userId")) ||
             (!userLogin.isNullOrBlank() && keys.contains("login:${userLogin.lowercase(Locale.ROOT)}")) ||
             (!userName.isNullOrBlank() && keys.contains("name:${userName.lowercase(Locale.ROOT)}"))
+    }
+
+    internal fun visibleThreadMessage(message: ChatMessage): ChatMessage? {
+        if (isMutedMessage(message)) return null
+        val visible = applyKnownDeletion(message)
+        val quote = visible.reply ?: return visible
+        if (isMutedUser(quote.userId, quote.userLogin, quote.userName) || isMessageIdDeleted(quote.threadParentId)) {
+            return visible.copyContent(reply = Reply(threadParentId = quote.threadParentId))
+        }
+        return visible
     }
 
     private fun isMutedMessage(message: ChatMessage): Boolean {
@@ -1870,14 +1889,17 @@ class ChatViewModel @Inject constructor(
         val previewEmotes = replyParent?.emotes ?: reply.emotes
         val effectiveReplyParent = replyParent ?: ChatMessage(
             id = reply.threadParentId,
+            userId = reply.userId,
             userLogin = reply.userLogin,
             userName = reply.userName,
             message = previewMessage,
             emotes = previewEmotes,
             timestamp = message.timestamp,
         )
+        if (isMutedMessage(effectiveReplyParent) || isMessageIdDeleted(reply.threadParentId)) return null
         val previewReply = Reply(
             threadParentId = reply.threadParentId,
+            userId = effectiveReplyParent.userId,
             userLogin = effectiveReplyParent.userLogin,
             userName = effectiveReplyParent.userName,
             message = previewMessage,
@@ -1917,38 +1939,6 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    private fun filterKickThreadMessages(messages: List<ChatMessage>, selectedMessage: ChatMessage, threadParentId: String): List<ChatMessage> {
-        val sorted = messages
-            .filter { !it.isReply }
-            .sortedBy { it.timestamp ?: Long.MAX_VALUE }
-        if (sorted.isEmpty()) return emptyList()
-        val knownIds = linkedSetOf(threadParentId).apply {
-            selectedMessage.id?.let(::add)
-            selectedMessage.reply?.threadParentId?.let(::add)
-        }
-        val addedKeys = linkedSetOf<String>()
-        val threadMessages = mutableListOf<ChatMessage>()
-        var changed: Boolean
-        do {
-            changed = false
-            sorted.forEach { message ->
-                val include = message.id == threadParentId ||
-                    message.id == selectedMessage.id ||
-                    message.reply?.threadParentId?.let { it in knownIds } == true
-                if (!include) return@forEach
-                val key = kickMessageKey(message)
-                if (!addedKeys.add(key)) return@forEach
-                threadMessages += message
-                message.id?.let { id ->
-                    if (knownIds.add(id)) {
-                        changed = true
-                    }
-                }
-            }
-        } while (changed)
-        return threadMessages
-    }
-
     private fun resetKickReplayPendingQueue() {
         kickReplayPendingMessages.clear()
         kickReplayPendingKeys.clear()
@@ -1963,12 +1953,12 @@ class ChatViewModel @Inject constructor(
         return ChatReplayPacing.perTickRelease(bucketSize, kickReplayEmitIntervalMs)
     }
 
-    private fun queueKickReplayMessages(messages: List<ChatMessage>, minAllowedTimestampMs: Long? = null): KickClipQueueStats {
+    private fun queueKickReplayMessages(messages: List<ChatMessage>, section: ReplayTimeline.Section): KickClipQueueStats {
         var queued = 0
         var alreadyEmitted = 0
         var alreadyQueued = 0
         messages.forEach { message ->
-            if (minAllowedTimestampMs != null && message.timestamp != null && message.timestamp < minAllowedTimestampMs) {
+            if (message.timestamp != null && !section.accepts(message.timestamp)) {
                 return@forEach
             }
             val key = kickMessageKey(message)
@@ -2339,40 +2329,148 @@ class ChatViewModel @Inject constructor(
         return null
     }
 
+    data class ThreadPage(
+        val messages: List<ChatMessage>,
+        val nextCursor: String?,
+        val hadError: Boolean = false,
+        val unmatchedReplies: List<ChatMessage> = emptyList(),
+    )
+
     suspend fun loadKickReplyThreadHistory(
         channelId: String?,
         channelLogin: String?,
         selectedMessage: ChatMessage,
-        historyStartTimeMs: Long,
-    ): List<ChatMessage> {
-        if (channelLogin.isNullOrBlank()) {
-            return emptyList()
+        knownThreadIds: Set<String> = emptySet(),
+        cursor: String,
+        isLive: Boolean = true,
+        stopAtTimestampMs: Long? = null,
+    ): ThreadPage {
+        val seedIds = ChatReplyThreadUtils.seedIdsFor(selectedMessage, knownThreadIds)
+        if (seedIds.isEmpty()) return ThreadPage(emptyList(), null)
+        // Offline downloaded chat files have no live cursor history; VODs without an epoch start
+        // time cannot translate relative ms offsets into UTC Kick history cursors.
+        val replayStartMs = if (!isLive) resolveKickReplayHistoryOriginMs() else null
+        if (!isLive && replayStartMs == null) return ThreadPage(emptyList(), null)
+
+        val source = channelLogin?.takeIf { it.isNotBlank() }?.let { kickRepository.getChatHistoryId(it) }
+            ?: channelId?.takeIf { it.isNotBlank() } ?: return ThreadPage(emptyList(), cursor, hadError = true)
+
+        val timeline = activeReplayTimeline.takeUnless { isLive || kickReplayIsClip }
+        val effectiveStopAtUtcMs = stopAtTimestampMs?.let { ts ->
+            if (replayStartMs != null) replayHistoryUtc(ts, replayStartMs, timeline) else ts
         }
-        val threadParentId = selectedMessage.reply?.threadParentId ?: selectedMessage.id ?: return emptyList()
-        val resolvedChannelId = channelId?.takeIf { it.isNotBlank() }
-            ?: kickRepository.getChannel(channelLogin).id?.toString()
-            ?: return emptyList()
-        val messageSources = resolveKickMessageSources(resolvedChannelId, channelLogin)
-        val historyMessages = fetchKickMessages(
-            messageSources = messageSources,
-            channelId = resolvedChannelId,
-            channelLogin = channelLogin
-        ).ifEmpty {
-            fetchKickLiveHistoryMessages(
-                messageSources = messageSources,
-                channelId = resolvedChannelId,
-                channelLogin = channelLogin
-            ).orEmpty().ifEmpty {
-                fetchKickHistoryMessages(
-                    messageSources = messageSources,
-                    startTime = formatIso8601Utc(historyStartTimeMs.coerceAtLeast(0L)),
-                    channelId = resolvedChannelId,
-                    channelLogin = channelLogin,
-                    debugPhase = "reply_thread"
-                )
+
+        val fetchedRaw = mutableListOf<ChatMessage>()
+        val seen = mutableSetOf<String>()
+        var next: String? = cursor
+        var reachedRootBound = false
+        var failedCursor: String? = null
+        var firstError: Exception? = null
+
+        // Follow the server cursor across dense windows instead of advancing by six hours.
+        while (next != null && seen.size < 4) {
+            val request = next
+            seen.add(request)
+            val page = try {
+                kickRepository.getChatHistory(source, "", request)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failedCursor = request
+                firstError = e
+                break
+            }
+            val rawPage = mapKickMessages(page.messages, currentKickChatroomId ?: "channel:$source")
+            val mapped = if (timeline == null) rawPage else rawPage.filter { row ->
+                row.timestamp?.let { timeline.sectionForTimestamp(it) != null } ?: true
+            }
+            fetchedRaw += mapped
+            val candidateNext = page.cursor?.takeIf { it.isNotBlank() && page.messages.isNotEmpty() }
+            if (candidateNext != null && candidateNext in seen) {
+                if (fetchedRaw.isEmpty()) return ThreadPage(emptyList(), request, hadError = true)
+                next = null
+                break
+            }
+            next = candidateNext
+
+            // Stop early once we have scanned strictly past a known resolved root timestamp
+            // (preserving same-second messages) or resolved every parent link up to a real root.
+            val oldestPageUtcMs = rawPage.mapNotNull { it.timestamp }.minOrNull()
+            if (effectiveStopAtUtcMs != null && oldestPageUtcMs != null && oldestPageUtcMs < effectiveStopAtUtcMs) {
+                reachedRootBound = true
+                next = null
+                break
+            }
+            val probe = ChatReplyThreadUtils.resolveThread(
+                candidates = fetchedRaw.distinctBy(::kickMessageKey),
+                selectedMessage = null,
+                extraSeedIds = seedIds,
+                includeSyntheticRoot = false,
+            )
+            val resolvedRoot = probe.messages.firstOrNull()
+            if (resolvedRoot != null &&
+                resolvedRoot.reply?.threadParentId.isNullOrBlank() &&
+                !ChatReplyThreadUtils.hasUnresolvedParent(probe.messages)
+            ) {
+                val rootUtcMs = resolvedRoot.timestamp
+                if (rootUtcMs != null && (oldestPageUtcMs == null || oldestPageUtcMs <= rootUtcMs)) {
+                    reachedRootBound = true
+                    next = null
+                    break
+                }
             }
         }
-        return filterKickThreadMessages(historyMessages, selectedMessage, threadParentId)
+
+        val normalized = if (replayStartMs != null) {
+            fetchedRaw.map { row ->
+                val section = row.timestamp?.let { timeline?.sectionForTimestamp(it) }
+                if (section == null) row.withRelativeReplayTimestamp(replayStartMs)
+                else row.copyContent(timestamp = (requireNotNull(row.timestamp) - section.originMs).coerceAtLeast(section.startMs))
+            }
+        } else {
+            fetchedRaw
+        }
+        val visibleRows = normalized.mapNotNull(::visibleThreadMessage)
+        val filtered = ChatReplyThreadUtils.resolveThread(
+            candidates = visibleRows.distinctBy(::kickMessageKey),
+            selectedMessage = null,
+            extraSeedIds = seedIds,
+            includeSyntheticRoot = false,
+        ).messages
+        if (firstError != null && filtered.isEmpty()) {
+            throw firstError
+        }
+        val resultCursor = when {
+            reachedRootBound -> null
+            firstError != null -> failedCursor
+            else -> next
+        }
+        // Descendants can precede their connecting parent by several batches.
+        val matched = filtered.toHashSet()
+        val unmatched = if (resultCursor == null) emptyList() else visibleRows.filter {
+            !it.isReply && !it.reply?.threadParentId.isNullOrBlank() && it !in matched
+        }
+        return ThreadPage(filtered, resultCursor, hadError = firstError != null, unmatchedReplies = unmatched)
+    }
+
+    private fun resolveKickReplayHistoryOriginMs(): Long? =
+        activeKickReplayOriginMs?.takeIf { it > 0L }
+            ?: clipPlaylistStartMs?.takeIf { kickReplayIsClip && it > 0L }
+            ?: kickReplayFallbackStartTimeMs?.takeIf { it > 0L }
+
+    private fun replayHistoryUtc(positionMs: Long, fallback: Long, timeline: ReplayTimeline?): Long =
+        if (positionMs >= 100_000_000_000L) positionMs
+        else timeline?.sectionAt(positionMs)?.timestampAt(positionMs) ?: (fallback + positionMs)
+
+    internal fun buildKickReplyHistoryCursor(timestampMs: Long?, isLive: Boolean): String? {
+        if (isLive) {
+            val epochMs = timestampMs?.takeIf { it >= 100_000_000_000L } ?: System.currentTimeMillis()
+            return ((epochMs + 1L) * 1000L).toString()
+        }
+        val replayStartMs = resolveKickReplayHistoryOriginMs() ?: return null
+        val relativeMs = timestampMs ?: return null
+        val utcMs = replayHistoryUtc(relativeMs, replayStartMs, activeReplayTimeline.takeUnless { kickReplayIsClip })
+        return ((utcMs + 1L) * 1000L).toString()
     }
 
     /**
@@ -2385,22 +2483,49 @@ class ChatViewModel @Inject constructor(
      */
     private suspend fun appendChatMessagesInBulk(messages: List<ChatMessage>, replaceMessages: Boolean = false) {
         if (messages.isEmpty() && !replaceMessages) return
+        var needsFullRefresh = replaceMessages
         val appended = synchronized(rawChatMessages) {
             if (replaceMessages) clearChatBuffers(rawChatMessages, chatMessages)
-            val left = messageLimit - rawChatMessages.size
-            if (left > 0) {
-                val items = messages.takeLast(left)
+            val items = messages.takeLast(messageLimit)
+            if (!replaceMessages && rawChatMessages.size + items.size > messageLimit) {
+                val overflow = (rawChatMessages.size + items.size) - messageLimit
+                val evictedCount = overflow.coerceAtMost(rawChatMessages.size)
+                if (evictedCount > 0) {
+                    val evicted = ArrayList(rawChatMessages.subList(0, evictedCount))
+                    rawChatMessages.subList(0, evictedCount).clear()
+                    synchronized(chatMessages) {
+                        var visibleEvicted = 0
+                        for (msg in evicted) {
+                            if (visibleEvicted < chatMessages.size && chatMessages[visibleEvicted] === msg) {
+                                visibleEvicted++
+                            }
+                        }
+                        if (visibleEvicted > 0) {
+                            chatMessages.subList(0, visibleEvicted).clear()
+                        } else if (chatMessages.size + items.size > messageLimit) {
+                            val chatOverflow = (chatMessages.size + items.size - messageLimit).coerceAtMost(chatMessages.size)
+                            if (chatOverflow > 0) chatMessages.subList(0, chatOverflow).clear()
+                        }
+                    }
+                    needsFullRefresh = true
+                }
+            }
+            if (items.isNotEmpty()) {
                 rawChatMessages.addAll(items)
                 val visibleItems = items.filterNot(::isMutedMessage)
                 synchronized(chatMessages) {
                     val insertStart = chatMessages.size
                     chatMessages.addAll(visibleItems)
+                    if (chatMessages.size > messageLimit) {
+                        chatMessages.subList(0, chatMessages.size - messageLimit).clear()
+                        needsFullRefresh = true
+                    }
                     ChatListParityUtils.ensureVisualParitySlots(chatMessages)
                     visibleItems to insertStart
                 }
             } else null
         }
-        if (replaceMessages) {
+        if (needsFullRefresh) {
             refreshMessages.emit(Unit)
         } else {
             appended?.takeIf { it.first.isNotEmpty() }?.let { appendMessages.emit(it) }
@@ -3005,6 +3130,31 @@ class ChatViewModel @Inject constructor(
             normalized.contains("broken pipe")
     }
 
+    // Keep an in-flight playlist read across rapid seeks, but never reuse it for another recording.
+    private fun vodTimelineFor(url: String, retry: Boolean = false): Deferred<ReplayTimeline?> {
+        if (url != vodTimelineUrl) {
+            vodTimelineRetries = 0
+        } else if (!retry) {
+            vodTimeline?.let { return it }
+        }
+        vodTimeline?.cancel()
+        vodTimelineUrl = url
+        return viewModelScope.async {
+            try {
+                kickRepository.getVodReplayTimeline(url)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }.also { vodTimeline = it }
+    }
+
+    private fun cancelReplayPhase(sessionKey: String, phase: String, cause: CancellationException): Nothing {
+        logKickReplayChat(stage = "cancelled", sessionKey = sessionKey) { "phase=$phase" }
+        throw cause
+    }
+
     private fun startKickReplayChat(
         channelId: String,
         channelLogin: String,
@@ -3014,7 +3164,8 @@ class ChatViewModel @Inject constructor(
         getCurrentPosition: () -> Long?,
         showClipStartMarker: Boolean = true,
         forceNewSession: Boolean = false,
-        seekPosition: Long? = null
+        seekPosition: Long? = null,
+        preserveMessages: Boolean = false,
     ) {
         val previousPlaybackPositionMs = kickReplayLastPlaybackPositionMs
         val currentPlaybackPositionMs = seekPosition
@@ -3025,18 +3176,19 @@ class ChatViewModel @Inject constructor(
         logKickReplayChat(stage = "session_start", sessionKey = sessionKey) {
             "channelId=$channelId channelLogin=$channelLogin replayStartMs=$replayStartTimeMs " +
                 "isNewSession=$isNewSession currentPositionMs=$currentPlaybackPositionMs previousPositionMs=$previousPlaybackPositionMs " +
-                "isSeek=$isSeek forceNewSession=$forceNewSession"
+                "isSeek=$isSeek forceNewSession=$forceNewSession preserveMessages=$preserveMessages"
         }
         val isDifferentSession = kickReplaySessionKey != sessionKey
         if (isDifferentSession) {
             kickReplayMessageSources = null
-            kickReplayResolvedStartTimeMs = null
+            clipPlaylistStartMs = null
         }
         kickReplaySessionKey = sessionKey
         kickReplayLastPlaybackPositionMs = currentPlaybackPositionMs
         stopLiveChat()
         resetKickReplayPendingQueue()
-        if (isNewSession) {
+        val replaceExistingMessages = isNewSession && !preserveMessages
+        if (replaceExistingMessages) {
             synchronized(kickMessageIds) {
                 kickMessageIds.clear()
             }
@@ -3058,14 +3210,13 @@ class ChatViewModel @Inject constructor(
                     .filter { source -> source.isNotBlank() && source.all(Char::isDigit) }
                     .ifEmpty { listOf(channelId.trim()) }
             }
-            val resolvedReplayStartTimeMs = kickReplayResolvedStartTimeMs ?: runCatching {
-                kickReplayUrl?.let { clipUrl -> kickRepository.getClipPlaylistStartTimeMs(clipUrl) }
-            }.getOrNull()?.also { kickReplayResolvedStartTimeMs = it }
-            val effectiveReplayStartTimeMs = resolvedReplayStartTimeMs ?: replayStartTimeMs
-            if (resolvedReplayStartTimeMs != null && resolvedReplayStartTimeMs != replayStartTimeMs) {
-                logKickReplayChat(stage = "replay_start_override", sessionKey = sessionKey) {
-                    "from=$replayStartTimeMs to=$resolvedReplayStartTimeMs clipUrl=$kickReplayUrl"
-                }
+            val vodUrl = kickReplayUrl?.takeIf { !kickReplayIsClip && it.substringBefore('?').endsWith(".m3u8", true) }
+            val timeline = vodUrl?.let { vodTimelineFor(it).await() }
+            ensureCurrentGeneration()
+            if (kickReplayIsClip && kickReplayUrl != null && clipPlaylistStartMs == null) {
+                val clipStart = runCatching { kickRepository.getClipPlaylistStartTimeMs(kickReplayUrl) }.getOrNull()
+                ensureCurrentGeneration()
+                clipPlaylistStartMs = clipStart
             }
             val initialPlaybackPositionMs = if (seekPosition != null) {
                 currentPlaybackPositionMs
@@ -3076,7 +3227,15 @@ class ChatViewModel @Inject constructor(
                     sessionKey = sessionKey
                 )
             }
-            val initialPlaybackTimestampMs = effectiveReplayStartTimeMs + initialPlaybackPositionMs
+            val clipStartMs = clipPlaylistStartMs.takeIf { kickReplayIsClip }
+            val section = timeline?.sectionAt(initialPlaybackPositionMs)
+                ?: ReplayTimeline.Section(0, clipStartMs ?: replayStartTimeMs)
+            activeReplayTimeline = timeline
+            activeKickReplayOriginMs = section.originMs.takeIf { it > 0L }
+            val initialPlaybackTimestampMs = section.timestampAt(initialPlaybackPositionMs)
+            logKickReplayChat(stage = "replay_clock", sessionKey = sessionKey) {
+                "playlist=${timeline != null} sectionMs=${section.startMs} positionMs=$initialPlaybackPositionMs playbackTs=$initialPlaybackTimestampMs"
+            }
             
             val kickMessageSources = messageSources.await()
             ensureCurrentGeneration()
@@ -3087,6 +3246,7 @@ class ChatViewModel @Inject constructor(
             }
             if (isNewSession) {
                 ensureCurrentGeneration()
+                val justAfterGap = section.startMs > 0 && initialPlaybackPositionMs - section.startMs < 1_000
                 val preloadMessages = try {
                     fetchKickPreloadHistoryMessages(
                         messageSources = kickMessageSources,
@@ -3094,13 +3254,10 @@ class ChatViewModel @Inject constructor(
                         channelId = channelId,
                         channelLogin = channelLogin,
                         debugSessionKey = sessionKey,
-                        maxPages = 4
+                        maxPages = if (justAfterGap) 1 else 4
                     )
                 } catch (e: CancellationException) {
-                    logKickReplayChat(stage = "cancelled", sessionKey = sessionKey) {
-                        "phase=preload"
-                    }
-                    throw e
+                    cancelReplayPhase(sessionKey, "preload", e)
                 } catch (e: Exception) {
                     logKickReplayChat(stage = "error", sessionKey = sessionKey) {
                         "phase=preload error=${e::class.java.simpleName}:${e.message}"
@@ -3108,7 +3265,9 @@ class ChatViewModel @Inject constructor(
                     emptyList()
                 }
                 ensureCurrentGeneration()
-                val initialMessages = preloadMessages.toMutableList()
+                val initialMessages = preloadMessages.filterTo(mutableListOf()) {
+                    section.startMs == 0L || it.timestamp?.let(section::accepts) == true
+                }
                 if (showClipStartMarker) {
                     initialMessages += ChatMessage(
                         id = "kick_clip_start:$sessionKey",
@@ -3118,7 +3277,12 @@ class ChatViewModel @Inject constructor(
                         "type=clip_chat_start"
                     }
                 }
-                val stats = emitKickMessages(initialMessages, effectiveReplayStartTimeMs, asBulk = true, replaceMessages = true)
+                val stats = emitKickMessages(
+                    initialMessages,
+                    section.originMs,
+                    asBulk = true,
+                    replaceMessages = replaceExistingMessages,
+                )
                 logKickReplayChat(stage = "emit", sessionKey = sessionKey) {
                     "phase=preload startPositionMs=$initialPlaybackPositionMs playbackTs=$initialPlaybackTimestampMs " +
                         "${messageRangeSummary(preloadMessages)} total=${stats.total} emitted=${stats.emitted} deduped=${stats.deduped}"
@@ -3135,7 +3299,38 @@ class ChatViewModel @Inject constructor(
             // this scope's main dispatcher, so they interleave only at suspension points - none of
             // which sit inside the queue reads and writes.
             var activeSeekAnchorMs: Long? = seekPosition
+            fun replayPosition(rawPosition: Long): Long {
+                val position = activeSeekAnchorMs?.let { anchor ->
+                    val ageMs = SystemClock.elapsedRealtime() - jobStartElapsedMs
+                    val resolved = resolveAnchoredReplayPosition(rawPosition, anchor, ageMs)
+                    if (resolved == rawPosition) activeSeekAnchorMs = null
+                    resolved
+                } ?: rawPosition
+                // Crossing a recording gap invalidates buffered messages and in-flight requests,
+                // while natural forward gap crossing keeps existing visible chat scrollback intact.
+                val seeked = isKickReplaySeek(position, kickReplayLastPlaybackPositionMs)
+                if (position !in section || seeked) {
+                    startReplayChatLoad(position, forceNewSession = true, preserveMessages = !seeked)
+                    ensureCurrentGeneration()
+                }
+                kickReplayLastPlaybackPositionMs = position
+                return position
+            }
             coroutineScope {
+                if (vodUrl != null && timeline == null) launch {
+                    // Keep metadata-based chat running while recovering a failed playlist read.
+                    while (vodTimelineRetries < 2) {
+                        delay(if (vodTimelineRetries == 0) 5_000L else 30_000L)
+                        ChatReplayPacing.awaitPlayback(kickReplayIsPlaying, kickReplayPollIntervalMs)
+                        ensureCurrentGeneration()
+                        vodTimelineRetries++
+                        if (vodTimelineFor(vodUrl, retry = true).await() != null) {
+                            ensureCurrentGeneration()
+                            restartKickReplayAtPlayer()
+                            break
+                        }
+                    }
+                }
                 launch {
                     while (currentCoroutineContext().isActive) {
                         try {
@@ -3147,48 +3342,22 @@ class ChatViewModel @Inject constructor(
                                 delay(kickReplayEmitIntervalMs)
                                 continue
                             }
-                            val anchor = activeSeekAnchorMs
-                            val position = if (anchor != null) {
-                                val anchorAgeMs = SystemClock.elapsedRealtime() - jobStartElapsedMs
-                                val resolved = resolveAnchoredReplayPosition(
-                                    rawPositionMs = rawPosition,
-                                    seekAnchorMs = anchor,
-                                    anchorAgeMs = anchorAgeMs
-                                )
-                                if (resolved == rawPosition) {
-                                    activeSeekAnchorMs = null
-                                }
-                                resolved
-                            } else {
-                                rawPosition
-                            }
-                            val previousPosition = kickReplayLastPlaybackPositionMs
-                            kickReplayLastPlaybackPositionMs = position
-                            if (isKickReplaySeek(position, previousPosition)) {
-                                // The explicit seek never arrived: reload from the new playhead
-                                // so a jump cannot leave old messages frozen. This bumps the
-                                // generation, so this loop exits at the ensure below.
-                                startReplayChatLoad(position, forceNewSession = true)
-                                ensureCurrentGeneration()
-                            }
-                            val playbackTimestampMs = effectiveReplayStartTimeMs + position
-                            val dueStats = emitDueKickReplayMessages(playbackTimestampMs + kickReplayEmitLeadMs, effectiveReplayStartTimeMs)
+                            val position = replayPosition(rawPosition)
+                            val playbackTimestampMs = section.timestampAt(position)
+                            val dueStats = emitDueKickReplayMessages(playbackTimestampMs + kickReplayEmitLeadMs, section.originMs)
                             if (dueStats.total > 0) {
                                 logKickReplayChat(stage = "emit_due", sessionKey = sessionKey) {
                                     "rawPositionMs=$rawPosition positionMs=$position playbackTs=$playbackTimestampMs total=${dueStats.total} emitted=${dueStats.emitted} deduped=${dueStats.deduped} pending=${kickReplayPendingMessages.size}"
                                 }
                             }
                         } catch (e: CancellationException) {
-                            logKickReplayChat(stage = "cancelled", sessionKey = sessionKey) {
-                                "phase=emit"
-                            }
-                            throw e
+                            cancelReplayPhase(sessionKey, "emit", e)
                         } catch (e: Exception) {
                             logKickReplayChat(stage = "error", sessionKey = sessionKey) {
                                 "phase=emit error=${e::class.java.simpleName}:${e.message}"
                             }
                         }
-                        delay(kickReplayEmitIntervalMs)
+                        delay(ChatReplayPacing.replayTickMs(kickReplayEmitIntervalMs, kickReplaySpeed()))
                     }
                 }
                 launch {
@@ -3202,22 +3371,8 @@ class ChatViewModel @Inject constructor(
                                 delay(kickReplayPollIntervalMs)
                                 continue
                             }
-                            val anchor = activeSeekAnchorMs
-                            val position = if (anchor != null) {
-                                val anchorAgeMs = SystemClock.elapsedRealtime() - jobStartElapsedMs
-                                val resolved = resolveAnchoredReplayPosition(
-                                    rawPositionMs = rawPosition,
-                                    seekAnchorMs = anchor,
-                                    anchorAgeMs = anchorAgeMs
-                                )
-                                if (resolved == rawPosition) {
-                                    activeSeekAnchorMs = null
-                                }
-                                resolved
-                            } else {
-                                rawPosition
-                            }
-                            val playbackTimestampMs = effectiveReplayStartTimeMs + position
+                            val position = replayPosition(rawPosition)
+                            val playbackTimestampMs = section.timestampAt(position)
                             // Fetch from the deepest point already buffered rather than from the
                             // playhead, so each poll extends the buffer instead of re-requesting
                             // the window we are currently playing out.
@@ -3251,7 +3406,7 @@ class ChatViewModel @Inject constructor(
                                 minTimestampMs = playbackTimestampMs,
                             )
                             ensureCurrentGeneration()
-                            val queueStats = queueKickReplayMessages(timelineMessages, minAllowedTimestampMs = effectiveReplayStartTimeMs)
+                            val queueStats = queueKickReplayMessages(timelineMessages, section)
                             if (queueStats.queued > 0 || queueStats.alreadyQueued > 0) {
                                 logKickReplayChat(stage = "queue", sessionKey = sessionKey) {
                                     "phase=timeline ${messageRangeSummary(timelineMessages)} total=${queueStats.total} queued=${queueStats.queued} alreadyEmitted=${queueStats.alreadyEmitted} alreadyQueued=${queueStats.alreadyQueued} pending=${kickReplayPendingMessages.size}"
@@ -3264,10 +3419,7 @@ class ChatViewModel @Inject constructor(
                             }
                             delay(nextDelay)
                         } catch (e: CancellationException) {
-                            logKickReplayChat(stage = "cancelled", sessionKey = sessionKey) {
-                                "phase=timeline"
-                            }
-                            throw e
+                            cancelReplayPhase(sessionKey, "timeline", e)
                         } catch (e: Exception) {
                             logKickReplayChat(stage = "error", sessionKey = sessionKey) {
                                 "phase=timeline error=${e::class.java.simpleName}:${e.message}"
@@ -3900,6 +4052,7 @@ class ChatViewModel @Inject constructor(
     fun stopLiveChat() {
         lastLiveDisconnectElapsedRealtimeMs = SystemClock.elapsedRealtime()
         chatSessionGeneration++
+        failedDraft.value = null
         markIntentionalChatDisconnect()
         if (applicationContext.prefs().getBoolean(AppConstants.DEBUG_WEBSOCKET_INFO, false)) {
             Log.d("WebSocketRuntime", "disconnect chat snapshot(before)=${WebSocketRuntime.snapshot()}")
@@ -5150,6 +5303,9 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    data class FailedDraft(val text: String, val replyId: String?, val replyLabel: String?, val channelId: String?, val login: String?)
+    val failedDraft = MutableStateFlow<FailedDraft?>(null)
+
     fun send(
         message: CharSequence,
         replyId: String?,
@@ -5157,6 +5313,7 @@ class ChatViewModel @Inject constructor(
         channelId: String?,
         channelLogin: String?,
         useApiCommands: Boolean,
+        replyLabel: String? = null,
     ) {
         val command = message.trimStart().takeWhile { !it.isWhitespace() }.toString()
         if (command.equals("/w", true) || command.equals("/whisper", true)) {
@@ -5166,7 +5323,7 @@ class ChatViewModel @Inject constructor(
             return
         }
         if (replyId != null) {
-            sendMessage(message, networkLibrary, channelId, channelLogin, replyId)
+            sendMessage(message, networkLibrary, channelId, channelLogin, replyId, replyLabel)
         } else if (useApiCommands && message.startsWith("/")) {
             try {
                 slashCommandDispatcher.dispatch(message, networkLibrary, channelId, channelLogin)
@@ -5178,17 +5335,23 @@ class ChatViewModel @Inject constructor(
         } else if (!useApiCommands && (message.toString() == "/dc" || message.toString() == "/disconnect")) {
             disconnect()
         } else {
-            sendMessage(message, networkLibrary, channelId, channelLogin)
+            sendMessage(message, networkLibrary, channelId, channelLogin, replyLabel = replyLabel)
         }
     }
 
-    private fun sendMessage(message: CharSequence, networkLibrary: String?, channelId: String?, channelLogin: String?, replyId: String? = null) {
+    private fun sendMessage(message: CharSequence, networkLibrary: String?, channelId: String?, channelLogin: String?, replyId: String? = null, replyLabel: String? = null) {
         val content = encodeKickChatMessage(message.toString(), kickEmoteTokenMap)
         val sessionGeneration = chatSessionGeneration
-        try {
-            viewModelScope.launch {
-                if (sessionGeneration != chatSessionGeneration) return@launch
-                val optimisticLocalId = insertOptimisticMessage(content, replyId)
+        viewModelScope.launch {
+            if (sessionGeneration != chatSessionGeneration) return@launch
+            val optimisticLocalId = insertOptimisticMessage(content, replyId)
+            suspend fun recoverDraft() {
+                rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                if (sessionGeneration == chatSessionGeneration) {
+                    failedDraft.value = FailedDraft(message.toString(), replyId, replyLabel, channelId, channelLogin)
+                }
+            }
+            try {
                 // NOTE: chatRestriction is advisory only (input hint + timeline notice).
                 // Never hard-block sends on local follow/sub/ban state: the relationship
                 // fetch returns an empty default on any network failure, which previously
@@ -5205,7 +5368,7 @@ class ChatViewModel @Inject constructor(
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     logChatSendFailure(e, "token", content)
-                    rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                    recoverDraft()
                     if (KickAuthRequestException.isBackendUnavailable(e)) {
                         emitChatSendError(applicationContext.getString(R.string.kick_oauth_backend_unreachable), sessionGeneration)
                     } else if (KickAuthRequestException.isSessionUnusable(e)) {
@@ -5220,12 +5383,12 @@ class ChatViewModel @Inject constructor(
                 }
                 val broadcasterId = resolveKickBroadcasterUserId(channelId, channelLogin)
                 if (!accessToken.isNullOrBlank() && broadcasterId != null) {
-                    runCatching {
+                    runCatchingPreserveCancellation {
                         kickRepository.sendChatMessage(accessToken, broadcasterId, content, replyId, chatroomId)
                     }.onSuccess { response ->
                         if (response.data?.isSent == false) {
-                            rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                            reportKickChatSendFailure(java.io.IOException(response.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration, sentContent = content)
+                            recoverDraft()
+                            reportKickChatSendFailure(IOException(response.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration, sentContent = content)
                             return@launch
                         }
                         handleOptimisticHttpSuccess(optimisticLocalId, response.data?.messageId, sessionGeneration)
@@ -5236,14 +5399,13 @@ class ChatViewModel @Inject constructor(
                             logChatSendFailure(initialError, "initial", content)
                             val refreshBeforeRetry = tokenPrefs.getString(AppConstants.KICK_REFRESH_TOKEN, null)
                             var refreshFailureMessage: String? = null
-                            val retryToken = try {
+                            val retryToken = runCatchingPreserveCancellation {
                                 getKickAccessTokenForChatSend(
                                     forceRefresh = true,
                                     expectedAccessToken = accessToken,
                                     propagateFailure = true,
                                 )
-                            } catch (refreshError: Exception) {
-                                if (refreshError is CancellationException) throw refreshError
+                            }.getOrElse { refreshError ->
                                 logChatSendFailure(refreshError, "refresh", content)
                                 refreshFailureMessage = when {
                                     KickAuthRequestException.isBackendUnavailable(refreshError) ->
@@ -5259,12 +5421,12 @@ class ChatViewModel @Inject constructor(
                             }
                             if (!retryToken.isNullOrBlank()) {
                                 val retryRefreshToken = tokenPrefs.getString(AppConstants.KICK_REFRESH_TOKEN, null)
-                                runCatching {
+                                runCatchingPreserveCancellation {
                                     kickRepository.sendChatMessage(retryToken, broadcasterId, content, replyId, chatroomId)
                                 }.onSuccess { retryResponse ->
                                     if (retryResponse.data?.isSent == false) {
-                                        rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
-                                        reportKickChatSendFailure(java.io.IOException(retryResponse.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration, sentContent = content)
+                                        recoverDraft()
+                                        reportKickChatSendFailure(IOException(retryResponse.message ?: "Message rejected"), channelLogin, channelId, sessionGeneration, sentContent = content)
                                         return@launch
                                     }
                                     handleOptimisticHttpSuccess(optimisticLocalId, retryResponse.data?.messageId, sessionGeneration)
@@ -5275,7 +5437,7 @@ class ChatViewModel @Inject constructor(
                                     ) {
                                         clearChatAuthIfCurrent(retryToken, retryRefreshToken)
                                     }
-                                    rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                                    recoverDraft()
                                     reportKickChatSendFailure(retryError, channelLogin, channelId, sessionGeneration, sentContent = content)
                                 }
                             } else {
@@ -5286,17 +5448,17 @@ class ChatViewModel @Inject constructor(
                                     clearChatAuthIfCurrent(accessToken, refreshBeforeRetry)
                                     refreshFailureMessage = applicationContext.getString(R.string.token_expired)
                                 }
-                                rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                                recoverDraft()
                                 emitChatSendError(refreshFailureMessage, sessionGeneration)
                             }
                         } else {
                             logChatSendFailure(initialError, "initial", content)
-                            rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                            recoverDraft()
                             reportKickChatSendFailure(initialError, channelLogin, channelId, sessionGeneration, sentContent = content)
                         }
                     }
                 } else {
-                    rollbackOptimisticMessage(optimisticLocalId, sessionGeneration)
+                    recoverDraft()
                     val reason = if (accessToken.isNullOrBlank()) {
                         applicationContext.getString(R.string.token_expired)
                     } else {
@@ -5304,9 +5466,12 @@ class ChatViewModel @Inject constructor(
                     }
                     emitChatSendError(reason, sessionGeneration)
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                recoverDraft()
+                emitChatSendError(formatKickChatSendError(e), sessionGeneration)
             }
-        } catch (e: Exception) {
-
         }
         val usedEmotes = hashSetOf<RecentEmote>()
         val currentTime = System.currentTimeMillis()
@@ -5475,6 +5640,7 @@ class ChatViewModel @Inject constructor(
         stopReplayChat()
         kickReplayIsClip = isClipReplay
         kickReplayIsPlaying = isPlaybackPlaying
+        kickReplaySpeed = getCurrentSpeed
         if (!chatUrl.isNullOrBlank()) {
             logKickReplayChat(stage = "fallback_disabled", sessionKey = kickReplaySessionKey) {
                 "reason=chat_url_present"
@@ -5534,17 +5700,29 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    fun updateKickReplayStartTime(startTime: String?) {
-        val newTimeMs = startTime?.let { KickApiHelper.parseIso8601DateUTC(it) } ?: return
-        if (kickReplayFallbackStartTimeMs != newTimeMs) {
-            kickReplayFallbackStartTimeMs = newTimeMs
-            if (kickReplayFallbackEnabled) {
-                startReplayChatLoad(seekPosition = kickReplayLastPlaybackPositionMs ?: kickReplayFallbackGetCurrentPosition?.invoke())
-            }
-        }
+    private fun restartKickReplayAtPlayer() {
+        val position = kickReplayFallbackGetCurrentPosition?.invoke() ?: kickReplayLastPlaybackPositionMs ?: 0L
+        startReplayChatLoad(position.coerceAtLeast(0L), forceNewSession = true)
     }
 
-    fun startReplayChatLoad(seekPosition: Long? = null, forceNewSession: Boolean = false) {
+    fun updateKickReplayUrl(url: String) {
+        if (!kickReplayFallbackEnabled || kickReplayIsClip || kickReplayFallbackUrl == url) return
+        kickReplayFallbackUrl = url
+        restartKickReplayAtPlayer()
+    }
+
+    fun updateKickReplayStartTime(startTime: String?) {
+        val newTimeMs = startTime?.let { KickApiHelper.parseIso8601DateUTC(it) } ?: return
+        if (kickReplayFallbackStartTimeMs == newTimeMs) return
+        kickReplayFallbackStartTimeMs = newTimeMs
+        if (kickReplayFallbackEnabled) restartKickReplayAtPlayer()
+    }
+
+    fun startReplayChatLoad(
+        seekPosition: Long? = null,
+        forceNewSession: Boolean = false,
+        preserveMessages: Boolean = false,
+    ) {
         if (kickReplayFallbackEnabled) {
             val channelId = kickReplayFallbackChannelId
             val channelLogin = kickReplayFallbackChannelLogin
@@ -5564,7 +5742,7 @@ class ChatViewModel @Inject constructor(
                     return
                 }
                 logKickReplayChat(stage = "startReplayChatLoad", sessionKey = kickReplaySessionKey) {
-                    "restarting_fallback channelId=$channelId seekPosition=$seekPosition forceNewSession=$forceNewSession"
+                    "restarting_fallback channelId=$channelId seekPosition=$seekPosition forceNewSession=$forceNewSession preserveMessages=$preserveMessages"
                 }
                 startKickReplayChat(
                     channelId = channelId,
@@ -5575,7 +5753,8 @@ class ChatViewModel @Inject constructor(
                     getCurrentPosition = getCurrentPosition,
                     showClipStartMarker = kickReplayIsClip && (seekPosition == null || seekPosition == 0L),
                     forceNewSession = forceNewSession,
-                    seekPosition = seekPosition
+                    seekPosition = seekPosition,
+                    preserveMessages = preserveMessages,
                 )
             }
         } else {
@@ -5603,6 +5782,7 @@ class ChatViewModel @Inject constructor(
         clearPredictionState(resetUsedId = true)
         kickReplayFallbackEnabled = true
         kickReplayIsPlaying = isPlaybackPlaying
+        kickReplaySpeed = getCurrentSpeed
         kickReplayFallbackChannelId = channelId
         kickReplayFallbackChannelLogin = channelLogin
         kickReplayFallbackStartTimeMs = replayStartTimeMs
@@ -5658,6 +5838,12 @@ class ChatViewModel @Inject constructor(
 
     fun stopReplayChat() {
         kickReplayGeneration.incrementAndGet()
+        vodTimeline?.cancel()
+        vodTimeline = null
+        vodTimelineUrl = null
+        vodTimelineRetries = 0
+        activeReplayTimeline = null
+        activeKickReplayOriginMs = null
         if (kickReplayFallbackEnabled) {
             val hadKickChatJob = kickChatJob != null
             if (hadKickChatJob) {

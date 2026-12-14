@@ -37,10 +37,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 @EntryPoint
 @InstallIn(SingletonComponent::class)
@@ -74,40 +76,44 @@ class LiveChannelsRemoteViewsFactory(
     private val pendingAvatars = ConcurrentHashMap.newKeySet<String>()
     private val avatarSemaphore = Semaphore(4)
     private val refreshLock = Any()
+    private val avatarReloadPending = AtomicBoolean(false)
     private var avatarRefreshJob: Job? = null
 
     override fun onCreate() {}
 
     override fun onDataSetChanged() {
         val force = LiveChannelsWidgetProvider.consumeRefreshRequest(appWidgetId)
-        var refreshedSuccessfully = false
-        try {
-            val result = runCatching {
-                runBlocking {
-                    kotlinx.coroutines.withTimeout(15_000L) {
-                        repository.loadLiveFollowed(forceRefresh = force)
-                    }
-                }
-            }.getOrNull()
-            if (result != null && result.networkSucceeded) {
-                streams = result.items
-                refreshedSuccessfully = true
-            } else {
-                streams = repository.peekCache(maxAgeMs = TimeUnit.HOURS.toMillis(24))
+        val isAvatarReload = avatarReloadPending.getAndSet(false)
+        if (!force && isAvatarReload) return
+        val result = runCatching {
+            runBlocking {
+                withTimeout(15_000L) { repository.loadLiveFollowed(forceRefresh = force) }
             }
-        } finally {
-            if (force) {
-                if (refreshedSuccessfully) {
-                    LiveChannelsWidgetProvider.showRefreshedFeedback(context, appWidgetId)
-                } else {
-                    LiveChannelsWidgetProvider.resetWidgetHeader(context, appWidgetId)
-                }
-            }
+        }.getOrNull()
+        val success = result?.networkSucceeded == true
+        val cached = if (!success) repository.cachedSnapshot(TimeUnit.HOURS.toMillis(24)) else null
+        streams = if (success) result.items else cached?.items.orEmpty()
+        val emptyLabel = when {
+            !success -> R.string.live_widget_failed
+            streams.isEmpty() && runCatching { runBlocking { !repository.hasFollows() } }.getOrDefault(false) ->
+                R.string.live_widget_no_follows
+            else -> R.string.live_widget_empty
         }
+        val title = when {
+            success -> context.getString(R.string.live_widget_title)
+            cached != null -> context.getString(R.string.live_widget_cached,
+                android.text.format.DateFormat.getTimeFormat(context).format(java.util.Date(cached.cachedAt)))
+            context.getSystemService(android.net.ConnectivityManager::class.java)?.activeNetwork == null ->
+                context.getString(R.string.no_connection)
+            else -> context.getString(R.string.live_widget_failed)
+        }
+        LiveChannelsWidgetProvider.showResult(context, appWidgetId, title, emptyLabel)
+        if (force && success) LiveChannelsWidgetProvider.showRefreshedFeedback(context, appWidgetId)
     }
 
     override fun onDestroy() {
         LiveChannelsWidgetProvider.flushPendingHeaderReset(context, appWidgetId)
+        avatarReloadPending.set(false)
         avatarScope.cancel()
         avatars.evictAll()
         avatarRetryAfter.evictAll()
@@ -190,6 +196,7 @@ class LiveChannelsRemoteViewsFactory(
                         if (avatarRefreshJob?.isActive != true) {
                             avatarRefreshJob = avatarScope.launch {
                                 delay(250L)
+                                avatarReloadPending.set(true)
                                 LiveChannelsWidgetProvider.notifyDataChanged(context)
                             }
                         }

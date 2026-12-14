@@ -8,7 +8,6 @@ import androidx.appcompat.widget.SearchView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.doOnLayout
 import androidx.core.view.updateLayoutParams
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.viewModels
@@ -20,14 +19,12 @@ import androidx.navigation.fragment.findNavController
 import androidx.navigation.ui.AppBarConfiguration
 import androidx.navigation.ui.setupWithNavController
 import androidx.recyclerview.widget.RecyclerView
-import androidx.viewpager2.widget.ViewPager2
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.DialogUserResultBinding
 import com.xtrakick.app.databinding.FragmentSearchBinding
 import com.xtrakick.app.ui.channel.ChannelPagerFragmentDirections
 import com.xtrakick.app.ui.common.BaseNetworkFragment
 import com.xtrakick.app.ui.common.FragmentHost
-import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.getAlertDialogBuilder
 import com.xtrakick.app.util.prefs
@@ -35,6 +32,7 @@ import com.xtrakick.app.util.reduceDragSensitivity
 import com.xtrakick.app.util.observeLift
 import com.google.android.material.tabs.TabLayout
 import com.google.android.material.tabs.TabLayoutMediator
+import com.xtrakick.app.ui.common.observeSortPage
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -101,29 +99,18 @@ class SearchPagerFragment : BaseNetworkFragment(), FragmentHost {
             }
             val adapter = SearchPagerAdapter(this@SearchPagerFragment, tabs)
             viewPager.adapter = adapter
-            viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-                override fun onPageSelected(position: Int) {
-                    (currentFragment as? Searchable)?.search(binding.searchView.query.toString())
-                    viewPager.doOnLayout {
-                        childFragmentManager.findFragmentByTag("f${position}")?.let { fragment ->
-                            if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
-                                fragment.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
-                                    stopObservingLift?.invoke()
-                                    stopObservingLift = appBar.observeLift(it)
-                                }
-                            } else {
-                                appBar.setLiftable(false)
-                                appBar.background = null
-                            }
-                            if (fragment is Sortable) {
-                                fragment.setupSortBar(sortBar)
-                            } else {
-                                sortBar.root.visibility = View.GONE
-                            }
-                        }
+            observeSortPage(viewPager, sortBar) { fragment ->
+                (fragment as? Searchable)?.search(binding.searchView.query.toString())
+                if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
+                    fragment.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
+                        stopObservingLift?.invoke()
+                        stopObservingLift = appBar.observeLift(it)
                     }
+                } else {
+                    appBar.setLiftable(false)
+                    appBar.background = null
                 }
-            })
+            }
             if (firstLaunch) {
                 val defaultItem = tabList.find { it.split(':')[1] != "0" }?.split(':')[0] ?: "2"
                 viewPager.setCurrentItem(

@@ -414,6 +414,41 @@ class KickVideoThumbnailResolutionTest {
     }
 
     @Test
+    fun vodRefreshUsesOnePlaybackRequestWhenIngestionIdIsKnownAndRespectsDenial() = runBlocking {
+        val id = "01a214cb-42f8-75cd-b00f-f083ea893dfd"
+        val legacy = "6060da49-216a-4828-ac41-62d307ce8825"
+        suspend fun refresh() = repository.refreshVodPlaybackUrl(id, "140270814", legacy, "xqc", "668")
+        val url = "https://stream.kick.com/recording/master.m3u8?token=test"
+        assertEquals(url, refresh())
+        assertEquals(url, refresh())
+        val apiPaths = requests.map { it.url.encodedPath }.filter { it.startsWith("/api/") }
+        assertEquals(List(2) { "/api/v1/stream/$id/playback" }, apiPaths)
+        playbackStatus = 403
+        assertNull(refresh())
+        playbackStatus = 200
+        modernPlaybackOnly = true
+        assertEquals(url, repository.refreshVodPlaybackUrl(null, "140270814", legacy, "xqc", "668"))
+    }
+
+    @Test
+    fun downloadResolvesEmptyListingSourceAndPreservesSignedUrl() = runBlocking {
+        modernPlaybackOnly = true
+        assertEquals(
+            "https://stream.kick.com/recording/master.m3u8?token=test",
+            repository.getVodDownloadUrl("140270814", "xqc", "668")
+        )
+        playbackStatus = 403
+        assertNull(repository.getVodDownloadUrl("140270814", "xqc", "668"))
+    }
+
+    @Test
+    fun downloadFallsBackToMatchingLegacyRecording() = runBlocking {
+        playbackStatus = 404
+        val url = repository.getVodDownloadUrl("140270814", "xqc", "668")
+        assertTrue(url?.endsWith("/grz1HiLuGURr/media/hls/master.m3u8") == true)
+    }
+
+    @Test
     fun playbackEndpointOpensLegacyAndCurrentLinksUsingTheSameSavedBroadcast() = runBlocking {
         modernPlaybackOnly = true
         val ids = listOf("140270814", "6060da49-216a-4828-ac41-62d307ce8825", "01a214cb-42f8-75cd-b00f-f083ea893dfd")

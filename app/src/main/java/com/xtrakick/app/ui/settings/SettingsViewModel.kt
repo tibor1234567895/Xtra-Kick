@@ -39,11 +39,14 @@ import com.xtrakick.app.util.m3u8.PlaylistUtils
 import com.xtrakick.app.util.m3u8.Segment
 import dagger.Lazy
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.BufferOverflow
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
@@ -101,6 +104,9 @@ class SettingsViewModel @Inject constructor(
     val leftoverDeleted = MutableSharedFlow<Long>()
     val backupStatus = MutableSharedFlow<String>()
     val restoreStatus = MutableSharedFlow<String>()
+    class RestorePreview(val scope: Int, val answer: CompletableDeferred<Boolean> = CompletableDeferred())
+    val restorePreview = MutableStateFlow<RestorePreview?>(null)
+    private var restoreJob: Job? = null
 
     /**
      * Files under app storage are unreachable by file managers on Android 11+, so a download
@@ -633,7 +639,8 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun restoreSettings(list: List<String>, networkLibrary: String?, kickWebHeaders: Map<String, String>, kickPublicApiHeaders: Map<String, String>) {
-        viewModelScope.launch(Dispatchers.IO) {
+        if (restoreJob?.isActive == true) return
+        restoreJob = viewModelScope.launch(Dispatchers.IO) {
             var tmpZipPrefs: File? = null
             var tmpZipDb: File? = null
             var preparedDb: File? = null
@@ -694,6 +701,22 @@ class SettingsViewModel @Inject constructor(
                         }
                     }
                 }
+                stagedDatabase?.let {
+                    SettingsBackupRestore.validateDatabase(applicationContext, it, appDatabase.openHelper.readableDatabase.version)
+                }
+                val scope = when {
+                    restoredPreferences == null -> R.string.restore_database
+                    stagedDatabase == null -> R.string.settings
+                    else -> R.string.restore_both
+                }
+                val preview = RestorePreview(scope)
+                restorePreview.value = preview
+                val confirmed = try {
+                    preview.answer.await()
+                } finally {
+                    restorePreview.value = null
+                }
+                if (!confirmed) return@launch
                 SettingsBackupRestore.apply(applicationContext, appDatabase, applicationContext.prefs(),
                     restoredPreferences, stagedDatabase, onDatabaseClosed = { restartRequired = true })
                 restoreSucceeded = true

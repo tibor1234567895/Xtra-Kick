@@ -30,6 +30,7 @@ class ChatMessage(
         timestamp: Long? = this.timestamp,
         isDeleted: Boolean = this.isDeleted,
         isPending: Boolean = this.isPending,
+        reply: Reply? = this.reply,
     ): ChatMessage = ChatMessage(
         id = id,
         userId = userId,

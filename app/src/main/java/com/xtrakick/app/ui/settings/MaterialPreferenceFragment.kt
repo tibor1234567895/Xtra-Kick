@@ -29,7 +29,9 @@ import com.google.android.material.color.MaterialColors
 abstract class MaterialPreferenceFragment : PreferenceFragmentCompat() {
 
     override fun onDisplayPreferenceDialog(preference: Preference) {
-        if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_MATERIAL3, true)) {
+        if (preference.key == AppConstants.PLAYER_REWIND || preference.key == AppConstants.PLAYER_FORWARD ||
+            requireContext().prefs().getBoolean(AppConstants.UI_THEME_MATERIAL3, true)
+        ) {
             when (preference) {
                 is ListPreference -> showPreferenceDialog(preference, MaterialListPreference())
                 is MultiSelectListPreference -> showPreferenceDialog(preference, MaterialMultiSelectListPreference())

@@ -53,10 +53,12 @@ class ShownNotificationsRepository @Inject constructor(
     private val notificationUsersRepository: NotificationUsersRepository,
     private val localFollowChannelRepository: LocalFollowChannelRepository,
 ) {
-    private val liveNotificationLock = Any()
-
+    private fun remember(rows: List<ShownNotification>) {
+        synchronized(liveNotificationLock) { shownNotificationsDao.insertList(rows) }
+    }
     suspend fun getNewKickStreams(
         notificationUsersRepository: NotificationUsersRepository,
+        markSeenOnly: Boolean = false,
     ): List<Stream> = withContext(Dispatchers.IO) {
         val users = notificationUsersRepository.loadUsers()
         val channelIds = users
@@ -208,30 +210,16 @@ class ShownNotificationsRepository @Inject constructor(
                 ) ?: group.first()
             }
 
-        val oldList = shownNotificationsDao.getAll()
-        val oldByKey = oldList.associateBy { it.channelId }
-        val oldByLower = oldList.associateBy { it.channelId.lowercase() }
         val nowMs = System.currentTimeMillis()
-
-        // Prune only ancient sessions (older than 48 hours) so rows don't grow indefinitely.
-        // Never prune active or recent sessions by subscription key.
-        oldList.filter { item -> item.startedAt < nowMs - STALE_ROW_PRUNE_MS }.let {
-            if (it.isNotEmpty()) shownNotificationsDao.deleteList(it)
-        }
+        shownNotificationsDao.prune(nowMs - STALE_ROW_PRUNE_MS)
+        val previous = shownNotificationsDao.getAll()
+        val oldByKey = previous.associate { it.channelId to it.startedAt }
+        val oldByLower = previous.groupingBy { it.channelId.lowercase() }
+            .fold(0L) { latest, item -> maxOf(latest, item.startedAt) }
 
         val inputKeysByBroadcaster = mutableMapOf<String, MutableSet<String>>()
         keyToBroadcasterUserId.forEach { (inputKey, broadcasterId) ->
             inputKeysByBroadcaster.getOrPut(broadcasterId) { mutableSetOf() }.add(inputKey)
-        }
-        fun oldRowFor(channelId: String, login: String?): ShownNotification? {
-            oldByKey[channelId]?.let { return it }
-            oldByLower[channelId.lowercase()]?.let { return it }
-            login?.let { oldByKey[it] ?: oldByLower[it.lowercase()] }?.let { return it }
-            inputKeysByBroadcaster[channelId]?.forEach { alias ->
-                oldByKey[alias]?.let { return it }
-                oldByLower[alias.lowercase()]?.let { return it }
-            }
-            return null
         }
 
         val newStreams = mutableSetOf<String>()
@@ -242,25 +230,27 @@ class ShownNotificationsRepository @Inject constructor(
             val cid = stream.channelId ?: continue
             val startedAt = stream.startedAt?.takeUnless { it.isBlank() }
                 ?.let { KickApiHelper.parseIso8601DateUTC(it) } ?: continue
-
-            // Record all alias rows so push/poll/watch share the same knowledge
-            val aliasKeys = listOfNotNull(cid, stream.channelLogin, stream.channelLogin?.lowercase()).distinct()
-            aliasKeys.forEach { key ->
-                allLiveRowsToPersist.add(ShownNotification(key, startedAt))
-            }
-
-            val old = oldRowFor(cid, stream.channelLogin)
-            val alreadyShown = shouldSuppressEvent(old?.startedAt, startedAt, nowMs)
+            val aliasKeys = (listOfNotNull(cid, stream.channelLogin, stream.channelLogin?.lowercase()) +
+                inputKeysByBroadcaster[cid].orEmpty()).distinct()
+            val latest = aliasKeys.mapNotNull { oldByLower[it.lowercase()] }.maxOrNull()
+            val alreadyShown = shouldSuppressEvent(latest, startedAt, nowMs)
             val isTooOldToAlert = !isStreamStartFresh(startedAt, nowMs)
             val activelyWatching = isActivelyWatching(cid, stream.channelLogin, active, nowMs)
 
-            if (!alreadyShown && !isTooOldToAlert && !activelyWatching) {
+            val suppressed = markSeenOnly || alreadyShown || isTooOldToAlert
+            if (!suppressed && !activelyWatching) {
                 newStreams.add(cid)
+            } else {
+                for (key in aliasKeys) {
+                    if ((oldByKey[key] ?: 0L) < startedAt) {
+                        allLiveRowsToPersist.add(ShownNotification(key, startedAt))
+                    }
+                }
             }
         }
 
         if (allLiveRowsToPersist.isNotEmpty()) {
-            shownNotificationsDao.insertList(allLiveRowsToPersist)
+            remember(allLiveRowsToPersist)
         }
 
         list.filter { it.channelId in newStreams }
@@ -292,19 +282,23 @@ class ShownNotificationsRepository @Inject constructor(
             channelLogin?.trim()?.lowercase()?.takeIf { it.isNotBlank() },
         ).distinct()
         if (keys.isNotEmpty()) {
-            shownNotificationsDao.insertList(keys.map { ShownNotification(it, sessionTime) })
+            remember(keys.map { ShownNotification(it, sessionTime) })
         }
     }
 
     suspend fun saveList(list: List<ShownNotification>) = withContext(Dispatchers.IO) {
-        shownNotificationsDao.insertList(list)
+        remember(list)
     }
 
     suspend fun deleteAll() = withContext(Dispatchers.IO) {
-        shownNotificationsDao.deleteAll()
+        synchronized(liveNotificationLock) { shownNotificationsDao.deleteAll() }
     }
 
-    suspend fun showLiveNotifications(context: Context, streams: List<Stream>) = withContext(Dispatchers.IO) {
+    suspend fun showLiveNotifications(
+        context: Context,
+        streams: List<Stream>,
+        extraAliases: List<String> = emptyList(),
+    ) = withContext(Dispatchers.IO) {
         if (streams.isEmpty()) return@withContext
 
         val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -321,12 +315,16 @@ class ShownNotificationsRepository @Inject constructor(
             }
         }
 
+        if (!notificationManager.areNotificationsEnabled() ||
+            notificationManager.getNotificationChannel(channelId)?.importance == NotificationManager.IMPORTANCE_NONE
+        ) return@withContext
+
         val iconSize = runCatching {
             context.resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_width).takeIf { it > 0 }
         }.getOrNull() ?: 128
         val uiNameDisplay = context.prefs().getString(AppConstants.UI_NAME_DISPLAY, "1")
 
-        val notifications = streams.map { stream ->
+        val candidates = streams.map { stream ->
             val notificationId = notificationIdFor(stream)
 
             val channelDisplayName = if (stream.channelLogin != null && !stream.channelLogin.equals(stream.channelName, true)) {
@@ -369,12 +367,10 @@ class ShownNotificationsRepository @Inject constructor(
             }.build()
             stream to notification
         }
-        synchronized(liveNotificationLock) {
-            val posted = notifications.associate { (stream, notification) ->
-                notificationIdFor(stream) to notification
-            }
-            updateLiveNotificationGroup(context, notificationManager, channelId, posted)
+        val notifications = postNewSessions(shownNotificationsDao, candidates, extraAliases) { posted, onPosted ->
+            updateLiveNotificationGroup(context, notificationManager, channelId, posted, onPosted)
         }
+        if (notifications.isEmpty()) return@withContext
 
         val artworkSlots = Semaphore(4)
         coroutineScope {
@@ -500,27 +496,16 @@ class ShownNotificationsRepository @Inject constructor(
         if (isActivelyWatching(canonicalId, cleanSlug, readActiveLiveChannel())) {
             Log.i(TAG, "dropping live event for $userIdStr/$cleanSlug from $source: already watching")
             val sessionTime = liveStartedAt ?: System.currentTimeMillis()
-            shownNotificationsDao.insertList(aliasKeys.map { ShownNotification(it, sessionTime) })
+            remember(aliasKeys.map { ShownNotification(it, sessionTime) })
             return@withContext
         }
         val nowMs = System.currentTimeMillis()
         if (liveStartedAt != null && !isStreamStartFresh(liveStartedAt, nowMs)) {
             Log.i(TAG, "dropping stale live event for $userIdStr/$cleanSlug from $source: started ${(nowMs - liveStartedAt) / 60000}m ago")
-            shownNotificationsDao.insertList(aliasKeys.map { ShownNotification(it, liveStartedAt) })
+            remember(aliasKeys.map { ShownNotification(it, liveStartedAt) })
             return@withContext
         }
-        // Cross-road dedupe: a row for this channel means this session already notified,
-        // no matter which road wrote it. Legacy rows keyed by the raw event ids count too.
-        val legacyKeys = listOfNotNull(userIdStr, channelIdStr).distinct()
-        val shown = shownNotificationsDao.getAll()
-        val shownByLower = shown.associateBy { it.channelId.lowercase() }
-        // Match exact keys plus slug variants in either casing: legacy rows may be keyed
-        // by slug while this event resolves to the numeric broadcaster id, or vice versa.
-        val existingStartedAt = (listOf(canonicalId) + legacyKeys + listOfNotNull(cleanSlug, resolution?.slug)).distinct()
-            .firstNotNullOfOrNull { key ->
-                shown.firstOrNull { it.channelId == key }?.startedAt
-                    ?: shownByLower[key.lowercase()]?.startedAt
-            }
+        val existingStartedAt = shownNotificationsDao.newest(aliasKeys)
         if (shouldSuppressEvent(existingStartedAt, liveStartedAt, nowMs)) {
             Log.i(TAG, "dropping duplicate live event for $userIdStr/$cleanSlug from $source: already shown")
             return@withContext
@@ -549,18 +534,52 @@ class ShownNotificationsRepository @Inject constructor(
             startedAt = liveStartedAt?.let { java.time.Instant.ofEpochMilli(it).toString() },
             profileImageUrl = effectiveAvatar,
         )
-        val sessionTime = liveStartedAt ?: nowMs
-        shownNotificationsDao.insertList(aliasKeys.map { ShownNotification(it, sessionTime) })
-        Log.i(TAG, "posting live event for $userIdStr/$cleanSlug from $source (canonical=$canonicalId)")
-        showLiveNotifications(context, listOf(stream))
+        showLiveNotifications(context, listOf(stream), aliasKeys)
     }
 
     companion object {
+        private val liveNotificationLock = Any()
+
+        // Network and artwork requests stay outside the lock. Commit each child
+        // after notify succeeds so a failed post can be retried independently.
+        internal fun postNewSessions(
+            shownNotificationsDao: ShownNotificationsDao,
+            candidates: List<Pair<Stream, Notification>>,
+            extraAliases: List<String>,
+            post: (Map<Int, Notification>, (Int) -> Unit) -> Unit,
+        ): List<Pair<Stream, Notification>> =
+            synchronized(liveNotificationLock) {
+                val now = System.currentTimeMillis()
+                val reserved = mutableSetOf<String>()
+                val pending = mutableMapOf<Int, List<ShownNotification>>()
+                val eligible = candidates.filter { (stream, _) ->
+                    val keys = (listOfNotNull(stream.channelId, stream.channelLogin, stream.channelLogin?.lowercase()) + extraAliases).distinct()
+                    val start = stream.startedAt?.let { KickApiHelper.parseIso8601DateUTC(it) }
+                    val id = notificationIdFor(stream)
+                    val duplicate = id in pending || keys.any { it.lowercase() in reserved }
+                    if (keys.isEmpty() || duplicate ||
+                        shouldSuppressEvent(shownNotificationsDao.newest(keys), start, now)) {
+                        false
+                    } else {
+                        keys.mapTo(reserved) { it.lowercase() }
+                        pending[id] = keys.map { ShownNotification(it, start ?: now) }
+                        true
+                    }
+                }
+                if (eligible.isEmpty()) return@synchronized emptyList()
+                val posted = eligible.associate { (stream, notification) -> notificationIdFor(stream) to notification }
+                post(posted) { id ->
+                    shownNotificationsDao.insertList(pending.getValue(id))
+                }
+                eligible
+            }
+
         internal fun updateLiveNotificationGroup(
             context: Context,
             manager: NotificationManager,
             channelId: String,
             posted: Map<Int, Notification> = emptyMap(),
+            onPosted: (Int) -> Unit = {},
         ) {
             val active = manager.activeNotifications.filter { it.notification.channelId == channelId }
             val children = active
@@ -585,6 +604,7 @@ class ShownNotificationsRepository @Inject constructor(
                         if (group != null && copiedSummaries.isNotEmpty()) builder.setSilent(true)
                     }
                     manager.notify(id, builder.build())
+                    if (id in posted) onPosted(id)
                 }
             }
             if (group == null) {

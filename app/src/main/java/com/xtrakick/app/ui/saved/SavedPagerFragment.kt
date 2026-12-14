@@ -10,7 +10,6 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.doOnLayout
 import androidx.core.view.updateLayoutParams
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.activityViewModels
@@ -19,12 +18,10 @@ import androidx.navigation.fragment.findNavController
 import androidx.navigation.ui.AppBarConfiguration
 import androidx.navigation.ui.setupWithNavController
 import androidx.recyclerview.widget.RecyclerView
-import androidx.viewpager2.widget.ViewPager2
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.FragmentMediaPagerBinding
 import com.xtrakick.app.ui.common.FragmentHost
 import com.xtrakick.app.ui.common.Scrollable
-import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.login.LoginActivity
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.ui.saved.downloads.DownloadsFragment
@@ -38,6 +35,7 @@ import com.xtrakick.app.util.observeLift
 import com.xtrakick.app.util.tokenPrefs
 import com.google.android.material.tabs.TabLayout
 import com.google.android.material.tabs.TabLayoutMediator
+import com.xtrakick.app.ui.common.observeSortPage
 import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
@@ -186,31 +184,20 @@ class SavedPagerFragment : Fragment(), Scrollable, FragmentHost {
             }
             val adapter = SavedPagerAdapter(this@SavedPagerFragment, tabs)
             viewPager.adapter = adapter
-            viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-                override fun onPageSelected(position: Int) {
-                    viewPager.doOnLayout {
-                        childFragmentManager.findFragmentByTag("f${position}")?.let { fragment ->
-                            if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
-                                fragment.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
-                                    stopObservingLift?.invoke()
-                                    stopObservingLift = appBar.observeLift(it)
-                                }
-                            } else {
-                                appBar.setLiftable(false)
-                                appBar.background = null
-                            }
-                            if (fragment is Sortable) {
-                                fragment.setupSortBar(sortBar)
-                            } else {
-                                sortBar.root.visibility = View.GONE
-                            }
-                            toolbar.menu.findItem(R.id.importFolders).isVisible = fragment is DownloadsFragment
-                            toolbar.menu.findItem(R.id.importFiles).isVisible = fragment is DownloadsFragment
-                            toolbar.menu.findItem(R.id.cleanLeftoverFiles).isVisible = fragment is DownloadsFragment
-                        }
+            observeSortPage(viewPager, sortBar) { fragment ->
+                if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
+                    fragment.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
+                        stopObservingLift?.invoke()
+                        stopObservingLift = appBar.observeLift(it)
                     }
+                } else {
+                    appBar.setLiftable(false)
+                    appBar.background = null
                 }
-            })
+                toolbar.menu.findItem(R.id.importFolders).isVisible = fragment is DownloadsFragment
+                toolbar.menu.findItem(R.id.importFiles).isVisible = fragment is DownloadsFragment
+                toolbar.menu.findItem(R.id.cleanLeftoverFiles).isVisible = fragment is DownloadsFragment
+            }
             if (firstLaunch) {
                 val defaultItem = tabList.find { it.split(':')[1] != "0" }?.split(':')[0] ?: "1"
                 viewPager.setCurrentItem(

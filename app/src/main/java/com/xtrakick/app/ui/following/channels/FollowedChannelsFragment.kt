@@ -27,6 +27,7 @@ import com.xtrakick.app.ui.common.Scrollable
 import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.following.KickFollowSync
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -87,7 +88,7 @@ class FollowedChannelsFragment : PagedListFragment(), Scrollable, Sortable, Foll
         }
     }
 
-    override fun setupSortBar(sortBar: SortBarBinding) {
+    override fun setupSortBar(sortBar: SortBarBinding, scope: CoroutineScope) {
         sortBar.root.visibility = View.VISIBLE
         sortBar.root.setOnClickListener {
             FollowedChannelsSortDialog.newInstance(
@@ -95,8 +96,8 @@ class FollowedChannelsFragment : PagedListFragment(), Scrollable, Sortable, Foll
                 order = viewModel.order,
             ).show(childFragmentManager, null)
         }
-        viewLifecycleOwner.lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+        scope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.sortText.collectLatest {
                     sortBar.sortText.text = it
                 }

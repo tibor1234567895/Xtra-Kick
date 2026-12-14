@@ -1,6 +1,9 @@
 package com.xtrakick.app.ui.settings
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -25,6 +28,7 @@ import com.xtrakick.app.SettingsNavGraphDirections
 import com.xtrakick.app.model.ui.SettingsSearchItem
 import com.xtrakick.app.ui.view.SafeLinearLayoutManager
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.playerDefaultQuality
 import com.xtrakick.app.util.prefs
 
 class SettingsSearchFragment : Fragment() {
@@ -87,6 +91,9 @@ class SettingsSearchFragment : Fragment() {
             })
         }
         (view as RecyclerView).adapter = adapter
+        val ctx = requireContext()
+        ctx.playerDefaultQuality(cellular = false)
+        ctx.playerDefaultQuality(cellular = true)
         if (preferences == null) {
             val list = mutableListOf<SettingsSearchItem>()
             val preferenceManager = PreferenceManager(requireContext())
@@ -121,6 +128,7 @@ class SettingsSearchFragment : Fragment() {
                 searchSources.add(searchSource(R.xml.developer_preferences, SettingsNavGraphDirections.actionGlobalDeveloperSettingsFragment(), R.string.developer_tokens))
             }
             fun collectPreferences(pref: Preference, navDirections: androidx.navigation.NavDirections, location: String) {
+                if (!pref.isVisible || !requireContext().settingAvailable(pref.key)) return
                 if (!BuildConfig.DEBUG && (pref.key == "nav_developer_settings" || pref.key == "nav_debug_settings")) {
                     return
                 }
@@ -161,11 +169,19 @@ class SettingsSearchFragment : Fragment() {
                             location = location,
                             key = pref.key,
                             title = pref.title,
-                            summary = pref.summary,
+                            summary = when (pref.key) {
+                                AppConstants.PLAYER_REWIND, AppConstants.PLAYER_FORWARD ->
+                                    getString(R.string.seconds_full, requireContext().prefs().getString(pref.key, "10"))
+                                else -> pref.summary
+                            },
                         ))
                     }
                 }
             }
+            preferenceManager.inflateFromResource(requireContext(), R.xml.root_preferences, null)
+                .findPreference<Preference>("action_open_supported_links")?.let {
+                    collectPreferences(it, SettingsNavGraphDirections.actionGlobalSettingsFragment(), getString(R.string.settings))
+                }
             searchSources.forEach { item ->
                 preferenceManager.inflateFromResource(requireContext(), item.first, null).let { root ->
                     collectPreferences(root, item.second, item.third)
@@ -183,7 +199,17 @@ class SettingsSearchFragment : Fragment() {
     fun search(query: String) {
         savedQuery = query
         if (query.isNotBlank()) {
-            preferences?.filter { it.title?.contains(query, true) == true || it.summary?.contains(query, true) == true }?.let { list ->
+            val term = query.trim()
+            preferences?.filter { item ->
+                val synonyms = when (item.key) {
+                    AppConstants.PLAYER_REWIND, AppConstants.PLAYER_FORWARD -> R.string.gestures_and_seeking
+                    AppConstants.PLAYER_DEFAULTQUALITY, AppConstants.PLAYER_DEFAULT_CELLULAR_QUALITY -> R.string.quality_search_terms
+                    "action_open_supported_links" -> R.string.links_search_terms
+                    else -> null
+                }
+                item.title?.contains(term, true) == true || item.summary?.contains(term, true) == true ||
+                    synonyms?.let { getString(it).contains(term, true) } == true
+            }?.let { list ->
                 adapter?.submitList(list)
             }
         } else {
@@ -193,6 +219,21 @@ class SettingsSearchFragment : Fragment() {
 
     override fun onDestroyView() {
         super.onDestroyView()
+        preferences = null
         (requireActivity() as? SettingsActivity)?.showSearchView(false)
     }
+}
+
+internal val pipSettingKeys = setOf(
+    AppConstants.PLAYER_PICTURE_IN_PICTURE, AppConstants.PIP_SHOW_AUDIO_ONLY, AppConstants.PIP_SHOW_MUTE,
+    AppConstants.PIP_REDUCED_VOLUME_LEVEL, AppConstants.PIP_UNMUTE_ON_FULLSCREEN,
+    AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_CLOSED, AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_LOCKED,
+)
+
+internal fun Context.settingAvailable(key: String?): Boolean = when (key) {
+    "action_open_supported_links", AppConstants.PLAYER_ROUNDED_CORNER_PADDING -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    AppConstants.UI_DRAW_BEHIND_CUTOUTS, AppConstants.PLAYER_AUDIO_COMPRESSOR_BUTTON -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+    in pipSettingKeys -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    else -> true
 }

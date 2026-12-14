@@ -1891,4 +1891,298 @@ class ChatLoadingTest {
         loadJob.join()
         assertNull(context.tokenPrefs().getString(AppConstants.KICK_CHAT_COLOR, null))
     }
+
+    @Test fun replyThreadHistoryHandlesVodCursorsEarlyRootStopAndMidBatchErrors() = runBlocking {
+        // 1) Cursor construction: live uses epoch ms; VOD without start returns null; VOD with start shifts to UTC.
+        val liveCursor = viewModel.buildKickReplyHistoryCursor(1_700_000_000_000L, isLive = true)
+        assertEquals("1700000000001000", liveCursor)
+
+        val replayStartField = ChatViewModel::class.java.getDeclaredField("kickReplayFallbackStartTimeMs").apply {
+            isAccessible = true
+        }
+        replayStartField.set(viewModel, null)
+        assertNull(viewModel.buildKickReplyHistoryCursor(60_000L, isLive = false))
+
+        val vodStartUtcMs = 1_700_000_000_000L
+        replayStartField.set(viewModel, vodStartUtcMs)
+        assertEquals("1700000060001000", viewModel.buildKickReplyHistoryCursor(60_000L, isLive = false))
+
+        // 2) Early stop when root is resolved on page 1 + VOD relative-ms normalization.
+        requests.clear()
+        val rootIso = "2023-11-14T22:13:50.000Z" // vodStartUtcMs + 30_000ms
+        val replyIso = "2023-11-14T22:14:20.000Z" // vodStartUtcMs + 60_000ms
+        sendHandler = { req ->
+            when {
+                req.url.encodedPath == "/api/v2/channels/test" ->
+                    sendResponse(req, 200, """{"id":42}""")
+                req.url.encodedPath == "/api/v1/chat/42/history" ->
+                    sendResponse(
+                        req,
+                        200,
+                        """{"data":{"cursor":"1700000020000000","messages":[
+                            {"id":"m1","content":"root msg","created_at":"$rootIso","sender":{"id":1,"username":"Alice","slug":"alice"}},
+                            {"id":"m2","content":"reply msg","created_at":"$replyIso","sender":{"id":2,"username":"Bob","slug":"bob"},
+                             "metadata":{"original_message":{"id":"m1","content":"root msg"},"original_sender":{"id":1,"username":"Alice"}}}
+                        ]}}""",
+                    )
+                else -> null
+            }
+        }
+        val selectedReply = ChatMessage(
+            id = "m2",
+            userLogin = "bob",
+            message = "reply msg",
+            reply = com.xtrakick.app.model.chat.Reply(threadParentId = "m1", userLogin = "alice", message = "root msg"),
+            timestamp = 60_000L,
+        )
+        val vodPage = viewModel.loadKickReplyThreadHistory(
+            channelId = "42",
+            channelLogin = "test",
+            selectedMessage = selectedReply,
+            knownThreadIds = setOf("m1", "m2"),
+            cursor = "1700000060001000",
+            isLive = false,
+        )
+        assertEquals(listOf("m1", "m2"), vodPage.messages.map { it.id })
+        assertEquals(30_000L, vodPage.messages[0].timestamp)
+        assertEquals(60_000L, vodPage.messages[1].timestamp)
+        assertNull(vodPage.nextCursor)
+        assertFalse(vodPage.hadError)
+        assertEquals(1, requests.count { it.url.encodedPath == "/api/v1/chat/42/history" })
+
+        // 3) Mid-batch error after unrelated page 1 MUST throw (never silently swallowed).
+        var historyAttempt = 0
+        sendHandler = { req ->
+            when {
+                req.url.encodedPath == "/api/v2/channels/test" ->
+                    sendResponse(req, 200, """{"id":42}""")
+                req.url.encodedPath == "/api/v1/chat/42/history" -> {
+                    historyAttempt += 1
+                    if (historyAttempt == 1) {
+                        sendResponse(
+                            req,
+                            200,
+                            """{"data":{"cursor":"cursor-page-2","messages":[
+                                {"id":"unrelated","content":"noise","created_at":"$replyIso","sender":{"id":9,"username":"Noise","slug":"noise"}}
+                            ]}}""",
+                        )
+                    } else {
+                        throw java.io.IOException("simulated timeout")
+                    }
+                }
+                else -> null
+            }
+        }
+        val thrown = runCatching {
+            viewModel.loadKickReplyThreadHistory(
+                channelId = "42",
+                channelLogin = "test",
+                selectedMessage = selectedReply,
+                knownThreadIds = setOf("m1", "m2"),
+                cursor = "cursor-page-1",
+                isLive = true,
+            )
+        }.exceptionOrNull()
+        assertTrue(thrown is java.io.IOException)
+
+        // 4) Mid-batch error after matching page 1 preserves partial thread message AND sets hadError=true + failed cursor.
+        historyAttempt = 0
+        val m3Selected = ChatMessage(
+            id = "m3",
+            userLogin = "alice",
+            message = "third",
+            reply = com.xtrakick.app.model.chat.Reply(threadParentId = "m2"),
+            timestamp = 1_700_000_090_000L,
+        )
+        sendHandler = { req ->
+            when {
+                req.url.encodedPath == "/api/v2/channels/test" ->
+                    sendResponse(req, 200, """{"id":42}""")
+                req.url.encodedPath == "/api/v1/chat/42/history" -> {
+                    historyAttempt += 1
+                    if (historyAttempt == 1) {
+                        sendResponse(
+                            req,
+                            200,
+                            """{"data":{"cursor":"cursor-page-2","messages":[
+                                {"id":"m2","content":"reply msg","created_at":"$replyIso","sender":{"id":2,"username":"Bob","slug":"bob"},
+                                 "metadata":{"original_message":{"id":"m1","content":"root msg"},"original_sender":{"id":1,"username":"Alice"}}}
+                            ]}}""",
+                        )
+                    } else {
+                        throw java.io.IOException("page 2 timeout")
+                    }
+                }
+                else -> null
+            }
+        }
+        val partialPage = viewModel.loadKickReplyThreadHistory(
+            channelId = "42",
+            channelLogin = "test",
+            selectedMessage = m3Selected,
+            knownThreadIds = setOf("m2", "m3"),
+            cursor = "cursor-page-1",
+            isLive = true,
+        )
+        assertEquals(listOf("m2"), partialPage.messages.map { it.id })
+        assertTrue(partialPage.hadError)
+        assertEquals("cursor-page-2", partialPage.nextCursor)
+    }
+
+    @Test fun replyHistoryAppliesBothMuteListsAndKnownDeletionsBeforeMerging() = runBlocking {
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "mutedUserKeys", setOf("login:muted"))
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "accountMutedUserKeys", setOf("id:3"))
+        org.robolectric.util.ReflectionHelpers.getField<MutableSet<String>>(viewModel, "recentDeletedMessageIds").add("gone")
+        sendHandler = { req ->
+            if (!req.url.encodedPath.endsWith("/history")) null else sendResponse(req, 200, """{"messages":[
+                {"id":"hidden","content":"hidden","created_at":"2026-12-10T12:00:04Z","sender":{"id":2,"username":"Muted","slug":"muted"}},
+                {"id":"blocked","content":"blocked","created_at":"2026-12-10T12:00:03Z","sender":{"id":3,"username":"Blocked","slug":"blocked"}},
+                {"id":"gone","content":"deleted","created_at":"2026-12-10T12:00:02Z","sender":{"id":4,"username":"Visible","slug":"visible"},
+                 "metadata":{"original_message":{"id":"blocked","content":"hidden"},"original_sender":{"id":3}}}
+            ]}""")
+        }
+        val page = viewModel.loadKickReplyThreadHistory(
+            "42", null, ChatMessage(id = "gone"), setOf("hidden", "blocked", "gone"), "first",
+        )
+        val row = page.messages.single()
+        assertTrue(row.isDeleted)
+        assertEquals("blocked", row.reply?.threadParentId)
+        assertNull(row.reply?.message)
+        assertTrue(page.unmatchedReplies.isEmpty())
+    }
+
+    @Test fun replyHistoryTraversesRecordingGapUsingEachMessagesOwnClock() = runBlocking {
+        val base = Instant.parse("2026-12-10T12:00:00Z").toEpochMilli()
+        val timeline = requireNotNull(com.xtrakick.app.util.m3u8.ReplayTimeline.parse("""
+            #EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:00:00Z
+            #EXTINF:60,
+            one.ts
+            #EXT-X-PROGRAM-DATE-TIME:2026-12-10T12:03:00Z
+            #EXTINF:60,
+            two.ts
+        """.trimIndent()))
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "activeReplayTimeline", timeline)
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "activeKickReplayOriginMs", base + 120_000L)
+        assertEquals(((base + 50_001L) * 1000).toString(), viewModel.buildKickReplyHistoryCursor(50_000L, false))
+        assertEquals(((base + 185_001L) * 1000).toString(), viewModel.buildKickReplyHistoryCursor(65_000L, false))
+        var requests = 0
+        sendHandler = { req ->
+            if (!req.url.encodedPath.endsWith("/history")) null else {
+                val body = if (++requests == 1) {
+                    """{"cursor":"older","messages":[
+                        {"id":"child","content":"new","created_at":"2026-12-10T12:03:05Z","thread_parent_id":"root","sender":{"id":2,"username":"Bob"}},
+                        {"id":"gap","content":"gap","created_at":"2026-12-10T12:01:00Z","thread_parent_id":"root","sender":{"id":2,"username":"Bob"}}
+                    ]}"""
+                } else {
+                    """{"messages":[{"id":"root","content":"old","created_at":"2026-12-10T12:00:50Z","sender":{"id":1,"username":"Alice"}}]}"""
+                }
+                sendResponse(req, 200, body)
+            }
+        }
+        val page = viewModel.loadKickReplyThreadHistory(
+            "42", null, ChatMessage(id = "child"), setOf("root", "child", "gap"), "first",
+            isLive = false, stopAtTimestampMs = 50_000L,
+        )
+        assertEquals(2, requests)
+        assertEquals(listOf(50_000L, 65_000L), page.messages.map { it.timestamp })
+        viewModel.stopReplayChat()
+        assertNull(org.robolectric.util.ReflectionHelpers.getField<Any?>(viewModel, "activeReplayTimeline"))
+    }
+
+    @Test fun vodReplyHistoryUsesActiveSectionOriginAndClipOriginAndStopCancelsVodTimeline() = runBlocking {
+        // 1) Active ReplayTimeline section origin (shifted by a 120s recording gap) wins over fallbackStartTimeMs.
+        val baseStartMs = 1_700_000_000_000L
+        val gapShiftedOriginMs = baseStartMs + 120_000L
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "kickReplayFallbackStartTimeMs", baseStartMs)
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "activeKickReplayOriginMs", gapShiftedOriginMs)
+        assertEquals(
+            ((gapShiftedOriginMs + 50_000L + 1L) * 1000L).toString(),
+            viewModel.buildKickReplyHistoryCursor(50_000L, isLive = false),
+        )
+
+        val rootIso = DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(gapShiftedOriginMs + 40_000L))
+        val replyIso = DateTimeFormatter.ISO_INSTANT.format(Instant.ofEpochMilli(gapShiftedOriginMs + 50_000L))
+        sendHandler = { req ->
+            when {
+                req.url.encodedPath == "/api/v2/channels/test" -> sendResponse(req, 200, """{"id":42}""")
+                req.url.encodedPath == "/api/v1/chat/42/history" -> sendResponse(
+                    req,
+                    200,
+                    """{"data":{"cursor":null,"messages":[
+                        {"id":"m2","content":"after gap","created_at":"$replyIso","sender":{"id":2,"username":"Bob","slug":"bob"},
+                         "metadata":{"original_message":{"id":"m1","content":"root"},"original_sender":{"id":1,"username":"Alice"}}},
+                        {"id":"m1","content":"root","created_at":"$rootIso","sender":{"id":1,"username":"Alice","slug":"alice"}}
+                    ]}}""",
+                )
+                else -> null
+            }
+        }
+        val page = viewModel.loadKickReplyThreadHistory(
+            channelId = "42",
+            channelLogin = "test",
+            selectedMessage = ChatMessage(
+                id = "m2",
+                userLogin = "bob",
+                message = "after gap",
+                reply = com.xtrakick.app.model.chat.Reply(threadParentId = "m1"),
+                timestamp = 50_000L,
+            ),
+            knownThreadIds = setOf("m1", "m2"),
+            cursor = ((gapShiftedOriginMs + 50_000L + 1L) * 1000L).toString(),
+            isLive = false,
+        )
+        assertEquals(listOf("m1", "m2"), page.messages.map { it.id })
+        assertEquals(40_000L, page.messages[0].timestamp)
+        assertEquals(50_000L, page.messages[1].timestamp)
+
+        // 2) Dateless clip falls back to clipPlaylistStartMs when fallbackStartTimeMs and active origin are null.
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "activeKickReplayOriginMs", null)
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "kickReplayFallbackStartTimeMs", null)
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "kickReplayIsClip", true)
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "clipPlaylistStartMs", 1_700_000_500_000L)
+        assertEquals(
+            ((1_700_000_500_000L + 10_000L + 1L) * 1000L).toString(),
+            viewModel.buildKickReplyHistoryCursor(10_000L, isLive = false),
+        )
+
+        // 3) stopReplayChat cancels pending vodTimeline and resets retry state.
+        val deferred = kotlinx.coroutines.CompletableDeferred<com.xtrakick.app.util.m3u8.ReplayTimeline?>()
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "vodTimeline", deferred)
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "vodTimelineUrl", "https://example.com/vod.m3u8")
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "vodTimelineRetries", 2)
+        viewModel.stopReplayChat()
+        assertTrue(deferred.isCancelled)
+        assertNull(org.robolectric.util.ReflectionHelpers.getField<Any?>(viewModel, "vodTimeline"))
+        assertEquals(0, org.robolectric.util.ReflectionHelpers.getField<Int>(viewModel, "vodTimelineRetries"))
+        assertNull(org.robolectric.util.ReflectionHelpers.getField<Long?>(viewModel, "activeKickReplayOriginMs"))
+    }
+
+    @Test fun appendChatMessagesInBulkSlidesFullBufferWithoutDroppingPostGapMessages() = runBlocking {
+        org.robolectric.util.ReflectionHelpers.setField(viewModel, "messageLimit", 3)
+        val initial = listOf(
+            ChatMessage(id = "m1", userLogin = "a", message = "one", timestamp = 1_000L),
+            ChatMessage(id = "m2", userLogin = "a", message = "two", timestamp = 2_000L),
+            ChatMessage(id = "m3", userLogin = "a", message = "three", timestamp = 3_000L),
+        )
+        val method = ChatViewModel::class.java.getDeclaredMethod(
+            "appendChatMessagesInBulk",
+            List::class.java,
+            Boolean::class.javaPrimitiveType,
+            Continuation::class.java,
+        ).apply { isAccessible = true }
+        suspend fun invokeBulk(msgs: List<ChatMessage>, replace: Boolean) {
+            val _ = suspendCoroutineUninterceptedOrReturn<Any?> { cont ->
+                method.invoke(viewModel, msgs, replace, cont)
+            }
+        }
+        invokeBulk(initial, true)
+        assertEquals(listOf("m1", "m2", "m3"), viewModel.chatMessages.map { it.id })
+
+        // Natural gap crossing appends with replaceMessages=false when buffer is already at messageLimit.
+        val postGap = listOf(
+            ChatMessage(id = "m4", userLogin = "b", message = "after gap", timestamp = 4_000L),
+        )
+        invokeBulk(postGap, false)
+        assertEquals(listOf("m2", "m3", "m4"), viewModel.chatMessages.map { it.id })
+    }
 }

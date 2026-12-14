@@ -158,7 +158,7 @@ object ChatListParityUtils {
             belongsToReplyPreview(previous, current)
     }
 
-    private fun belongsToReplyPreview(replyPreview: ChatMessage, replyMessage: ChatMessage): Boolean {
+    internal fun belongsToReplyPreview(replyPreview: ChatMessage, replyMessage: ChatMessage): Boolean {
         val previewThreadParentId = replyPreview.reply?.threadParentId?.takeIf { it.isNotBlank() } ?: return false
         val messageThreadParentId = replyMessage.reply?.threadParentId?.takeIf { it.isNotBlank() } ?: return false
         if (previewThreadParentId != messageThreadParentId) {

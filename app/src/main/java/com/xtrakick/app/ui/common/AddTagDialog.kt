@@ -8,6 +8,7 @@ import android.view.inputmethod.EditorInfo
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.chip.Chip
+import com.xtrakick.app.R
 import com.xtrakick.app.databinding.DialogAddTagBinding
 
 class AddTagDialog : BottomSheetDialogFragment() {
@@ -34,6 +35,10 @@ class AddTagDialog : BottomSheetDialogFragment() {
 
         fun selectAndDismiss(tag: String) {
             val normalized = tag.trim()
+            if (',' in normalized) {
+                binding.tagInput.error = getString(R.string.tag_no_comma)
+                return
+            }
             if (normalized.isNotBlank()) {
                 val listener = (parentFragment as? OnTagSelectedListener) ?: (activity as? OnTagSelectedListener)
                 listener?.onTagSelected(normalized)

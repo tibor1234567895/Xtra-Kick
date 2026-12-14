@@ -39,6 +39,7 @@ import com.xtrakick.app.ui.game.GamePagerFragmentArgs
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -137,10 +138,10 @@ class GameStreamsFragment : PagedListFragment(), Scrollable, Sortable, StreamsSo
         initializeAdapter(binding, pagingAdapter, enableScrollTopButton = args.gameId != null || args.gameName != null || !args.tags.isNullOrEmpty())
     }
 
-    override fun setupSortBar(sortBar: SortBarBinding) {
+    override fun setupSortBar(sortBar: SortBarBinding, scope: CoroutineScope) {
         sortBar.root.visibility = View.VISIBLE
         sortBar.root.setOnClickListener {
-            viewLifecycleOwner.lifecycleScope.launch {
+            scope.launch {
                 StreamsSortDialog.newInstance(
                     sort = viewModel.sort,
                     tags = viewModel.tags,
@@ -149,15 +150,15 @@ class GameStreamsFragment : PagedListFragment(), Scrollable, Sortable, StreamsSo
                 ).show(childFragmentManager, null)
             }
         }
-        viewLifecycleOwner.lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+        scope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.sortText.collectLatest {
                     sortBar.sortText.text = it
                 }
             }
         }
-        viewLifecycleOwner.lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+        scope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.filtersText.collectLatest {
                     if (it != null) {
                         sortBar.filtersText.visibility = View.VISIBLE

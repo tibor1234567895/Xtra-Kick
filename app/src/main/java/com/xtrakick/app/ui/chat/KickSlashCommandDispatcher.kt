@@ -299,12 +299,8 @@ internal class KickSlashCommandDispatcher(
                 }
             }
             command.equals("/user", true) -> {
-                // kick.com web's /user opens its identity panel locally; no server endpoint.
-                val splits = message.split(" ")
-                if (splits.size >= 2) {
-                    scope.launch {
-                        emitMessage(ChatMessage(systemMsg = "User info: tap the username in chat to open the user card."))
-                    }
+                scope.launch {
+                    emitMessage(ChatMessage(systemMsg = context.getString(R.string.command_user)))
                 }
             }
             command.equals("/unmod", true) -> {
@@ -319,7 +315,7 @@ internal class KickSlashCommandDispatcher(
             }
             command.equals("/mods", true) -> {
                 scope.launch {
-                    emitMessage(ChatMessage(systemMsg = "Listing moderators is not available via Kick API in this build."))
+                    emitMessage(ChatMessage(systemMsg = context.getString(R.string.command_mods)))
                 }
             }
             command.equals("/title", true) -> {
@@ -343,7 +339,7 @@ internal class KickSlashCommandDispatcher(
             command.equals("/category", true) -> {
                 // kick.com web opens an interactive category picker for /category; no text-arg path exists.
                 scope.launch {
-                    emitMessage(ChatMessage(systemMsg = "Category changes are not supported here - use the kick.com streamer dashboard."))
+                    emitMessage(ChatMessage(systemMsg = context.getString(R.string.command_category)))
                 }
             }
             command.equals("/raid", true) || command.equals("/host", true) -> {
@@ -435,7 +431,7 @@ internal class KickSlashCommandDispatcher(
             }
             command.equals("/vips", true) -> {
                 scope.launch {
-                    emitMessage(ChatMessage(systemMsg = "Listing VIPs is not available via Kick API in this build."))
+                    emitMessage(ChatMessage(systemMsg = context.getString(R.string.command_vips)))
                 }
             }
             else -> sendMessageFallback(message, networkLibrary, channelId, channelLogin)
@@ -506,7 +502,6 @@ internal val slashCommands: List<SlashCommand> = listOf(
     SlashCommand("followers", "<on|off> [minutes]"),
     SlashCommand("followersoff"),
     SlashCommand("mod", "<user>"),
-    SlashCommand("mods"),
     SlashCommand("og", "<user>"),
     SlashCommand("raid", "<user>"),
     SlashCommand("slow", "<on|off> [seconds]"),
@@ -520,5 +515,4 @@ internal val slashCommands: List<SlashCommand> = listOf(
     SlashCommand("unmod", "<user>"),
     SlashCommand("unvip", "<user>"),
     SlashCommand("vip", "<user>"),
-    SlashCommand("vips"),
 )

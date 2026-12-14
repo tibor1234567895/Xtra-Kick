@@ -18,6 +18,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.repository.OfflineRepository
+import com.xtrakick.app.ui.download.ChatPageCheckpoint
 import com.xtrakick.app.ui.download.StreamDownloadWorker
 import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.DownloadStorage
@@ -64,13 +65,13 @@ class DownloadsViewModel @Inject internal constructor(
 
     companion object {
         private val finishMutex = Mutex()
-        private val activeLiveDownloadStatuses = setOf(
+        private val activeDownloadStatuses = setOf(
             OfflineVideo.STATUS_DOWNLOADING,
             OfflineVideo.STATUS_BLOCKED,
             OfflineVideo.STATUS_QUEUED,
             OfflineVideo.STATUS_QUEUED_WIFI,
-            OfflineVideo.STATUS_WAITING_FOR_STREAM,
         )
+        private val activeLiveDownloadStatuses = activeDownloadStatuses + OfflineVideo.STATUS_WAITING_FOR_STREAM
 
         internal fun liveRecordingVideoId(progress: Data, tags: Set<String>): Int? {
             return progress.getInt(StreamDownloadWorker.KEY_VIDEO_ID, 0).takeIf { it > 0 }
@@ -144,6 +145,14 @@ class DownloadsViewModel @Inject internal constructor(
         }
     }
 
+    private fun queueStatus(work: WorkInfo): Int {
+        val connectivity = applicationContext.getSystemService(android.net.ConnectivityManager::class.java)
+        // ENQUEUED can also mean backoff or waiting for a worker slot.
+        return if (work.constraints.requiredNetworkType == NetworkType.UNMETERED &&
+            connectivity?.activeNetwork != null && connectivity.isActiveNetworkMetered
+        ) OfflineVideo.STATUS_QUEUED_WIFI else OfflineVideo.STATUS_QUEUED
+    }
+
     fun checkLiveDownloadStatus(channelLogin: String) {
         if (liveDownloads.add(channelLogin)) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -159,9 +168,7 @@ class DownloadsViewModel @Inject internal constructor(
                         return@collect
                     }
                     val status = when (work.state) {
-                        WorkInfo.State.ENQUEUED -> if (work.constraints.requiredNetworkType == NetworkType.UNMETERED) {
-                            OfflineVideo.STATUS_QUEUED_WIFI
-                        } else OfflineVideo.STATUS_QUEUED
+                        WorkInfo.State.ENQUEUED -> queueStatus(work)
                         WorkInfo.State.BLOCKED -> OfflineVideo.STATUS_BLOCKED
                         else -> return@collect
                     }
@@ -183,6 +190,39 @@ class DownloadsViewModel @Inject internal constructor(
         }
     }
 
+    suspend fun checkPlayability(video: OfflineVideo): Int? {
+        val result = safCallWithTimeout { Result.success(DownloadStorage.playability(applicationContext, video)) }
+        return if (result == null) com.xtrakick.app.R.string.download_unreadable else result.getOrNull()
+    }
+
+    private suspend fun isCompletedVideoIntact(video: OfflineVideo): Boolean {
+        if (video.live || video.maxProgress <= 0 || video.progress < video.maxProgress) return false
+        return safCallWithTimeout { DownloadStorage.isOutputIntact(applicationContext, video.url) } == true
+    }
+
+    internal suspend fun recoverPendingDownload(video: OfflineVideo, state: WorkInfo.State?) {
+        if (video.live || video.status != OfflineVideo.STATUS_PENDING || state?.isFinished == false) return
+        val status = when {
+            state == WorkInfo.State.CANCELLED -> {
+                if (isCompletedVideoIntact(video)) OfflineVideo.STATUS_DOWNLOADED else OfflineVideo.STATUS_PAUSED
+            }
+            state == WorkInfo.State.FAILED -> {
+                if (isCompletedVideoIntact(video)) OfflineVideo.STATUS_DOWNLOADED else OfflineVideo.STATUS_FAILED
+            }
+            video.maxProgress > 0 && video.progress == video.maxProgress -> {
+                val intact = safCallWithTimeout { DownloadStorage.isOutputIntact(applicationContext, video.url) } ?: return
+                when {
+                    !intact -> OfflineVideo.STATUS_FAILED
+                    video.downloadChat && video.chatProgress < video.maxChatProgress -> OfflineVideo.STATUS_PAUSED
+                    else -> OfflineVideo.STATUS_DOWNLOADED
+                }
+            }
+            video.progress > 0 || video.bytes > 0 -> OfflineVideo.STATUS_PAUSED
+            else -> return
+        }
+        repository.updateStatusIfCurrent(video, status)
+    }
+
     fun checkDownloadStatus(videoId: Int) {
         if (currentDownloads.add(videoId)) {
             viewModelScope.launch(Dispatchers.IO) {
@@ -191,26 +231,30 @@ class DownloadsViewModel @Inject internal constructor(
                     when {
                         work == null || work.state.isFinished -> {
                             repository.getVideoById(videoId)?.let { video ->
-                                if (video.status == OfflineVideo.STATUS_DOWNLOADING || video.status == OfflineVideo.STATUS_BLOCKED || video.status == OfflineVideo.STATUS_QUEUED || video.status == OfflineVideo.STATUS_QUEUED_WIFI || video.status == OfflineVideo.STATUS_CONVERTING || video.status == OfflineVideo.STATUS_MOVING) {
-                                    repository.updateStatus(video.apply {
-                                        status = if (video.status == OfflineVideo.STATUS_DOWNLOADING &&
-                                            work?.state == WorkInfo.State.SUCCEEDED && video.progress == video.maxProgress) {
-                                            OfflineVideo.STATUS_DOWNLOADED
-                                        } else OfflineVideo.STATUS_PENDING
-                                    })
+                                if (video.status == OfflineVideo.STATUS_PENDING) {
+                                    recoverPendingDownload(video, work?.state)
+                                } else if (video.status == OfflineVideo.STATUS_MOVING || video.status == OfflineVideo.STATUS_CONVERTING) {
+                                    repository.updateStatusIfCurrent(video, OfflineVideo.STATUS_PENDING)
+                                } else if (video.status in activeDownloadStatuses) {
+                                    val status = when {
+                                        work?.state == WorkInfo.State.CANCELLED -> {
+                                            if (isCompletedVideoIntact(video)) OfflineVideo.STATUS_DOWNLOADED else OfflineVideo.STATUS_PAUSED
+                                        }
+                                        work?.state == WorkInfo.State.FAILED -> {
+                                            if (isCompletedVideoIntact(video)) OfflineVideo.STATUS_DOWNLOADED else OfflineVideo.STATUS_FAILED
+                                        }
+                                        video.status == OfflineVideo.STATUS_DOWNLOADING && work?.state == WorkInfo.State.SUCCEEDED &&
+                                            video.progress == video.maxProgress -> OfflineVideo.STATUS_DOWNLOADED
+                                        else -> OfflineVideo.STATUS_PENDING
+                                    }
+                                    repository.updateStatusIfCurrent(video, status)
                                 }
                             }
                             cancel()
                         }
                         work.state == WorkInfo.State.ENQUEUED -> {
                             repository.getVideoById(videoId)?.let { video ->
-                                repository.updateStatus(video.apply {
-                                    status = if (work.constraints.requiredNetworkType == NetworkType.UNMETERED) {
-                                        OfflineVideo.STATUS_QUEUED_WIFI
-                                    } else {
-                                        OfflineVideo.STATUS_QUEUED
-                                    }
-                                })
+                                repository.updateStatusIfCurrent(video, queueStatus(work))
                             }
                         }
                         work.state == WorkInfo.State.BLOCKED -> {
@@ -851,21 +895,16 @@ class DownloadsViewModel @Inject internal constructor(
         }
     }
 
-    suspend fun redownloadChat(video: OfflineVideo) {
-        if (!videosInUse.add(video.id)) {
-            return
-        }
-        try {
-            withContext(Dispatchers.IO) {
-                repository.withVideoFiles(video, wait = true) { video ->
-                    repository.resetChatProgress(video.apply {
-                        chatProgress = 0
-                        chatBytes = 0
-                        chatOffsetSeconds = 0
-                        status = OfflineVideo.STATUS_PENDING
-                    })
-                }
-            }
+    suspend fun redownloadChat(video: OfflineVideo): Boolean {
+        if (!videosInUse.add(video.id)) return false
+        return try {
+            repository.withVideoFiles(video) { current ->
+                if (current.status != OfflineVideo.STATUS_DOWNLOADED) return@withVideoFiles false
+                val directory = ChatPageCheckpoint.directory(applicationContext.noBackupFilesDir, current.id)
+                if (directory.exists() && !directory.deleteRecursively()) return@withVideoFiles false
+                repository.resetChatProgress(current.id)
+                true
+            } == true
         } finally {
             videosInUse.remove(video.id)
         }
@@ -998,6 +1037,7 @@ class DownloadsViewModel @Inject internal constructor(
                                 if (!playlistFile.exists()) {
                                     video.chatUrl?.let { File(it).delete() }
                                     repository.deleteVideo(video, keepFiles)
+                                    ChatPageCheckpoint.directory(applicationContext.noBackupFilesDir, video.id).deleteRecursively()
                                     return@withVideoDeletion
                                 }
                                 if (videoUrl.endsWith(".m3u8")) {
@@ -1050,6 +1090,7 @@ class DownloadsViewModel @Inject internal constructor(
                             }
                         }
                         withContext(NonCancellable) { repository.deleteVideo(video, keepFiles) }
+                        ChatPageCheckpoint.directory(applicationContext.noBackupFilesDir, video.id).deleteRecursively()
                     } catch (error: Exception) {
                         withContext(NonCancellable) {
                             val incomplete = !keepFiles && originalStatus == OfflineVideo.STATUS_DOWNLOADED &&
@@ -1121,6 +1162,7 @@ class DownloadsViewModel @Inject internal constructor(
                     val fileProvenGone = url == null || (url.toUri().scheme != ContentResolver.SCHEME_CONTENT && !File(url).exists())
                     if (fileProvenGone) {
                         repository.deleteVideo(fresh, keepFiles = false)
+                        ChatPageCheckpoint.directory(applicationContext.noBackupFilesDir, fresh.id).deleteRecursively()
                     } else {
                         val intact = safCallWithTimeout {
                             (fresh.status == OfflineVideo.STATUS_DELETING_COMPLETED ||

@@ -80,8 +80,8 @@ interface VideosDao {
     @Query("UPDATE videos SET channel_id = :channelId, channel_login = :channelLogin, channel_name = :channelName, chatUrl = :chatUrl, gameId = :gameId, gameName = :gameName, gameSlug = :gameSlug, name = :name, upload_date = :uploadDate, videoId = :videoId WHERE id = :id")
     fun updateImportedChatMetadata(id: Int, channelId: String?, channelLogin: String?, channelName: String?, chatUrl: String?, gameId: String?, gameName: String?, gameSlug: String?, name: String?, uploadDate: Long?, videoId: String?)
 
-    @Query("UPDATE videos SET chatBytes = :chatBytes, chatOffsetSeconds = :chatOffsetSeconds, chatProgress = :chatProgress, status = :status WHERE id = :id")
-    fun resetChatProgress(id: Int, chatBytes: Long, chatOffsetSeconds: Int, chatProgress: Int, status: Int)
+    @Query("UPDATE videos SET chatProgress = 0, status = :status WHERE id = :id")
+    fun resetChatProgress(id: Int, status: Int)
 
     @Query("UPDATE videos SET duration = :duration, source_start_position = :sourceStartPosition WHERE id = :id")
     fun updateSourceRange(id: Int, duration: Long?, sourceStartPosition: Long?)
@@ -101,8 +101,11 @@ interface VideosDao {
     @Query("UPDATE videos SET chatProgress = :chatProgress WHERE id = :id")
     fun updateChatProgress(id: Int, chatProgress: Int)
 
-    @Query("UPDATE videos SET chatUrl = :chatUrl, maxChatProgress = :maxChatProgress WHERE id = :id")
-    fun updateChatLocation(id: Int, chatUrl: String?, maxChatProgress: Int)
+    @Query("UPDATE videos SET maxChatProgress = :maxChatProgress WHERE id = :id")
+    fun updateChatTotal(id: Int, maxChatProgress: Int)
+
+    @Query("UPDATE videos SET chatUrl = :url, chatBytes = :bytes, chatOffsetSeconds = 0, chatProgress = :total, maxChatProgress = :total WHERE id = :id AND chatUrl IS :original")
+    fun commitChat(id: Int, original: String?, url: String, bytes: Long, total: Int): Int
 
     @Query("UPDATE videos SET chatBytes = :chatBytes, chatProgress = :chatProgress WHERE id = :id")
     fun updateChatDownloadProgress(id: Int, chatBytes: Long, chatProgress: Int)

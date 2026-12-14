@@ -260,7 +260,7 @@ class ChatAdapterSnapshotTest {
         channelBadges = emptyList(), namePaints = emptyList(),
         stvBadges = emptyList(), personalEmoteSets = emptyMap(), stvUsers = emptyList(),
         enableTimestamps = false, timestampFormat = null, firstMsgVisibility = 2,
-        firstChatMsg = "", redeemedChatMsg = "", redeemedNoMsg = "", rewardChatMsg = "", replyMessage = "",
+        firstChatMsg = "", redeemedChatMsg = "", redeemedNoMsg = "", rewardChatMsg = "",
         useRandomColors = false, useReadableColors = false, isLightTheme = false, nameDisplay = null,
         useBoldNames = false, showNamePaints = false, showStvBadges = false, showKickBadges = false,
         showPersonalEmotes = false, enableAlternatingLineShadows = enableAlternatingLineShadows, alternatingLineShadowStrength = 3,

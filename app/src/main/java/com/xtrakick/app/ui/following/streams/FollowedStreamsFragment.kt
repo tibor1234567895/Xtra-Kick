@@ -17,6 +17,7 @@ import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
 import coil3.imageLoader
+import com.google.android.material.snackbar.Snackbar
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.CommonRecyclerViewLayoutBinding
 import com.xtrakick.app.databinding.SortBarBinding
@@ -33,6 +34,7 @@ import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.prefs
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -148,6 +150,10 @@ class FollowedStreamsFragment : BaseNetworkFragment(), Scrollable, Sortable, Fol
                     binding.progressBar.isVisible = state.isInitialLoading && state.items.isEmpty()
                     binding.swipeRefresh.isRefreshing = state.isRefreshing
                     binding.nothingHere.isVisible = state.showEmpty
+                    binding.nothingHere.setText(if (state.refreshFailed) R.string.refresh_failed else R.string.nothing_here)
+                    if (state.refreshFailed && wasRefreshing && state.items.isNotEmpty()) {
+                        Snackbar.make(binding.root, R.string.refresh_failed, Snackbar.LENGTH_SHORT).show()
+                    }
                     wasRefreshing = state.isRefreshing
                 }
             }
@@ -180,7 +186,7 @@ class FollowedStreamsFragment : BaseNetworkFragment(), Scrollable, Sortable, Fol
         }
     }
 
-    override fun setupSortBar(sortBar: SortBarBinding) {
+    override fun setupSortBar(sortBar: SortBarBinding, scope: CoroutineScope) {
         sortBar.root.visibility = View.VISIBLE
         sortBar.root.setOnClickListener {
             FollowedStreamsSortDialog.newInstance(
@@ -188,15 +194,15 @@ class FollowedStreamsFragment : BaseNetworkFragment(), Scrollable, Sortable, Fol
                 viewModel.activeTags.value.toTypedArray(),
             ).show(childFragmentManager, null)
         }
-        viewLifecycleOwner.lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+        scope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.sortText.collectLatest {
                     sortBar.sortText.text = it
                 }
             }
         }
-        viewLifecycleOwner.lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+        scope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.filtersText.collectLatest { filter ->
                     sortBar.filtersText.text = filter
                     sortBar.filtersText.isVisible = !filter.isNullOrBlank()

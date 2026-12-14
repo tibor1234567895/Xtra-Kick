@@ -47,6 +47,7 @@ class FcmSyncManager @Inject constructor(
     }
 
     companion object {
+        private const val FCM_SYNC_PENDING = "fcm_sync_pending_v1"
         private const val FCM_LAST_SYNCED_SIGNATURE = "fcm_last_synced_signature_v1"
     }
 
@@ -75,7 +76,7 @@ class FcmSyncManager @Inject constructor(
             val token = resolveToken()
             if (token == null) {
                 val lastSignature = prefs.getString(FCM_LAST_SYNCED_SIGNATURE, null)
-                val needsRemoteSync = notificationsEnabled ||
+                val needsRemoteSync = notificationsEnabled || prefs.getBoolean(FCM_SYNC_PENDING, false) ||
                     (lastSignature != null && !lastSignature.endsWith(":unsubscribed"))
                 if (scheduleRetry && needsRemoteSync) {
                     FcmDeliveryWorker.enqueueTokenSync(context, deduplicatePending = false)
@@ -120,7 +121,7 @@ class FcmSyncManager @Inject constructor(
             } else {
                 "v3:$token:unsubscribed"
             }
-            if (currentSignature == prefs.getString(FCM_LAST_SYNCED_SIGNATURE, null)) {
+            if (!prefs.getBoolean(FCM_SYNC_PENDING, false) && currentSignature == prefs.getString(FCM_LAST_SYNCED_SIGNATURE, null)) {
                 return@withLock true
             }
 
@@ -141,14 +142,20 @@ class FcmSyncManager @Inject constructor(
                 body = bodyBytes,
             )
 
+            // The server can apply a request even when its response is lost.
+            if (!prefs.edit().putBoolean(FCM_SYNC_PENDING, true).commit()) {
+                if (scheduleRetry) FcmDeliveryWorker.enqueueTokenSync(context, deduplicatePending = false)
+                return@withLock false
+            }
             var retry = true
             val ok = postSubscriptionRequest(url, bodyBytes, headers) { response ->
                 retry = response.code == 429 || response.code in 500..599
                 val complete = if (subscribe) isCompleteRegistration(response) else response.isSuccessful
                 if (complete) {
-                    prefs.edit().putString(FCM_LAST_SYNCED_SIGNATURE, currentSignature).apply()
+                    prefs.edit().putString(FCM_LAST_SYNCED_SIGNATURE, currentSignature).remove(FCM_SYNC_PENDING).apply()
                 }
-                response.isSuccessful
+                if (response.isSuccessful && !complete) retry = true
+                complete
             }
             if (retry && scheduleRetry) FcmDeliveryWorker.enqueueTokenSync(context, deduplicatePending = false)
             ok

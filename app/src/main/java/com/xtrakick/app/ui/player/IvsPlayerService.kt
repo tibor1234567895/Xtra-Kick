@@ -60,7 +60,9 @@ import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.isDeviceLockedOrScreenOff
 import com.xtrakick.app.util.KickApiHelper
+import com.xtrakick.app.util.NetworkMonitor
 import com.xtrakick.app.util.UsagePing
+import com.xtrakick.app.util.playerDefaultQuality
 import com.xtrakick.app.util.prefs
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
@@ -74,6 +76,9 @@ import javax.net.ssl.X509TrustManager
 @OptIn(UnstableApi::class)
 @AndroidEntryPoint
 class IvsPlayerService : Service() {
+
+    @Inject
+    lateinit var networkMonitor: NetworkMonitor
 
     @Inject
     lateinit var kickRepository: KickRepository
@@ -1154,8 +1159,7 @@ class IvsPlayerService : Service() {
         disarmDeadStreamWatchdog()
         disarmIdleStop()
         requestAudioFocus()
-        val targetInitialBitrate = initialBitrate.takeIf { it > 0 }
-            ?: KickLivePlayback.resolveInitialBitrate(prefs().getString(AppConstants.PLAYER_QUALITY, null))
+        val targetInitialBitrate = initialBitrate.takeIf { it > 0 } ?: KickLivePlayback.resolveInitialBitrate(null)
         // Don't acquire locks pre-emptively — wait for BUFFERING/PLAYING callback.
         runPlayerOp("playStream-load-play") {
             volumeBeforeDuck = null
@@ -1312,6 +1316,7 @@ class IvsPlayerService : Service() {
             channelId = prefs.getString(LAST_PLAYBACK_CHANNEL_ID, null),
             livestreamId = prefs.getString(LAST_PLAYBACK_LIVESTREAM_ID, null),
             channelLogin = prefs.getString(LAST_PLAYBACK_CHANNEL_LOGIN, null),
+            initialBitrate = KickLivePlayback.resolveInitialBitrate(playerDefaultQuality(networkMonitor.isCellular)),
         )
         return true
     }

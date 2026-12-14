@@ -6,6 +6,8 @@ import android.util.Log
 import androidx.core.content.edit
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.xtrakick.app.BuildConfig
+import com.xtrakick.app.service.FcmDeliveryWorker
 import com.xtrakick.app.util.enqueueLiveNotificationsPollingWork
 import com.xtrakick.app.R
 import com.xtrakick.app.repository.FollowedLiveStreamsRepository
@@ -16,9 +18,11 @@ import com.xtrakick.app.repository.NotificationUsersRepository
 import com.xtrakick.app.repository.PublicUserSummary
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.KickApiHelper
+import com.xtrakick.app.util.cancelLiveNotificationsPollingWork
 import com.xtrakick.app.util.prefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -31,10 +35,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.CoroutineStart
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import org.json.JSONObject
 
@@ -56,6 +62,7 @@ class NotificationChannelsViewModel @Inject constructor(
         val followed: Boolean,
     )
 
+    private val mutations = Mutex()
     private val _channels = MutableStateFlow<List<ChannelUi>?>(null)
     val channels: StateFlow<List<ChannelUi>?> = _channels.asStateFlow()
 
@@ -94,7 +101,7 @@ class NotificationChannelsViewModel @Inject constructor(
     fun refresh() {
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
-            _channels.value = loadChannels()
+            mutations.withLock { _channels.value = loadChannels() }
             enrichMissingChannelDetails()
         }
     }
@@ -105,7 +112,8 @@ class NotificationChannelsViewModel @Inject constructor(
         data class Undone(val count: Int) : BulkActionFeedback
     }
 
-    private val undoStack = ArrayDeque<Set<String>>()
+    data class Snapshot(val ids: Set<String>, val master: Boolean)
+    private val undoStack = ArrayDeque<Snapshot>()
 
     private val _canUndo = MutableStateFlow(false)
     val canUndo: StateFlow<Boolean> = _canUndo.asStateFlow()
@@ -113,24 +121,19 @@ class NotificationChannelsViewModel @Inject constructor(
     private val _feedbackEvent = MutableSharedFlow<BulkActionFeedback>(extraBufferCapacity = 1)
     val feedbackEvent: SharedFlow<BulkActionFeedback> = _feedbackEvent.asSharedFlow()
 
-    private fun pushUndoSnapshot(enabledIds: Set<String>) {
-        synchronized(undoStack) {
-            if (undoStack.lastOrNull() == enabledIds) return
-            if (undoStack.size >= MAX_UNDO_STEPS) {
-                undoStack.removeFirst()
-            }
-            undoStack.addLast(enabledIds)
-            _canUndo.value = true
-        }
+    private val _reactivatedEvent = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val reactivatedEvent: SharedFlow<Unit> = _reactivatedEvent.asSharedFlow()
+
+    private val syncPending = AtomicBoolean(false)
+    private var syncJob: Job? = null
+
+    private fun pushUndoSnapshot(snapshot: Snapshot) {
+        if (undoStack.lastOrNull() == snapshot) return
+        if (undoStack.size >= MAX_UNDO_STEPS) undoStack.removeFirst()
+        undoStack.addLast(snapshot)
+        _canUndo.value = true
     }
 
-    private fun extractEnabledIds(channels: List<ChannelUi>): Set<String> {
-        val set = hashSetOf<String>()
-        for (channel in channels) {
-            if (channel.enabled) set.add(channel.id)
-        }
-        return set
-    }
 
     private val _updateError = MutableStateFlow<String?>(null)
     val updateError: StateFlow<String?> = _updateError.asStateFlow()
@@ -140,143 +143,137 @@ class NotificationChannelsViewModel @Inject constructor(
         _updateError.value = null
     }
 
-    // One in-flight toggle per channel: a new toggle for the same entry cancels the
-    // previous one so a slow enable (network alias resolution) cannot resurrect the
-    // row after the user already toggled it off.
-    private val toggleJobs = mutableMapOf<String, Job>()
-
-    fun setEnabled(entry: ChannelUi, enabled: Boolean) {
-        val current = _channels.value
-        if (current != null) {
-            pushUndoSnapshot(extractEnabledIds(current))
-        }
-        _channels.value = current?.map {
-            if (it.id == entry.id && it.followed == entry.followed) it.copy(enabled = enabled) else it
-        }
-        toggleJobs.remove(entry.id)?.cancel()
-        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-            try {
-                if (enabled) {
-                    val canonical = notificationUsersRepository.enableNotificationsForChannel(
-                        listOfNotNull(entry.login, entry.id, entry.name),
-                        preferredLogin = entry.login,
-                        preferredName = entry.name,
-                        preferredLogoUrl = entry.logoUrl,
-                        syncFcm = false,
-                    )
-                    if (canonical != null) {
-                        onChannelsEnabled()
-                        notificationUsersRepository.syncFcmSubscriptions()
-                        if (entry.followed) {
-                            localFollowChannelRepository.upsertLocalFollow(canonical, entry.login, entry.name, entry.logoUrl)
-                        }
-                        if (canonical != entry.id) {
-                            _channels.value = _channels.value?.map {
-                                if (it.id == entry.id && it.followed == entry.followed) it.copy(id = canonical) else it
-                            }
-                        }
-                    }
-                } else {
-                    notificationUsersRepository.disableNotificationsForChannel(entry.id, entry.login, entry.name)
-                }
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                Log.w(TAG, "notification toggle failed for ${entry.id}", error)
-                _channels.value = _channels.value?.map {
-                    if (it.id == entry.id && it.followed == entry.followed) it.copy(enabled = !enabled) else it
-                }
-                _updateError.value = context.getString(R.string.live_notification_channels_update_failed)
-            } finally {
-                if (toggleJobs[entry.id] === coroutineContext[Job]) toggleJobs.remove(entry.id)
-            }
-        }
-        toggleJobs[entry.id] = job
-        job.start()
+    sealed interface EnableRequest {
+        data class Single(val entry: ChannelUi) : EnableRequest
+        data class All(val targets: List<ChannelUi>? = null) : EnableRequest
+        data class Undo(val target: Snapshot) : EnableRequest
     }
 
-    fun enableAll() {
-        val current = _channels.value ?: return
-        pushUndoSnapshot(extractEnabledIds(current))
-        toggleJobs.values.forEach { it.cancel() }
-        toggleJobs.clear()
-        _channels.value = current.map { it.copy(enabled = true) }
-        _feedbackEvent.tryEmit(BulkActionFeedback.EnabledAll(current.size))
+    var permissionRequest: EnableRequest? = null
+
+    fun undoTarget() = undoStack.lastOrNull()
+
+    private suspend fun snapshot() = Snapshot(storedIds(), context.prefs().getBoolean(AppConstants.LIVE_NOTIFICATIONS_ENABLED, false))
+
+    private fun mutate(block: suspend () -> Unit) {
         viewModelScope.launch {
-            try {
-                val follows = localFollowChannelRepository.loadFollows()
-                notificationUsersRepository.enableNotificationsForChannels(
-                    follows.map { listOf(it.userId, it.userLogin) },
-                    syncFcm = false,
-                )
-                if (follows.isNotEmpty() && notificationUsersRepository.loadUsers().isNotEmpty()) {
-                    onChannelsEnabled()
+            mutations.withLock {
+                try {
+                    block()
+                } catch (e: CancellationException) {
+                    // A database write may already have completed when the screen closes.
+                    enqueueSubscriptionSync()
+                    throw e
+                } catch (e: Exception) {
+                    enqueueSubscriptionSync()
+                    Log.w(TAG, "Notification update failed", e)
+                    _updateError.value = context.getString(R.string.live_notification_channels_update_failed)
+                    _channels.value = loadChannels()
                 }
-                notificationUsersRepository.syncFcmSubscriptions()
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                Log.w(TAG, "enable all failed", error)
-                _updateError.value = context.getString(R.string.live_notification_channels_update_failed)
-                refresh()
             }
         }
     }
 
-    fun disableAll() {
-        val current = _channels.value ?: return
-        val currentEnabledIds = extractEnabledIds(current)
-        pushUndoSnapshot(currentEnabledIds)
-        toggleJobs.values.forEach { it.cancel() }
-        toggleJobs.clear()
-        _channels.value = current.map { it.copy(enabled = false) }
-        _feedbackEvent.tryEmit(BulkActionFeedback.DisabledAll(currentEnabledIds.size))
-        viewModelScope.launch {
-            try {
-                notificationUsersRepository.deleteAllUsers()
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                Log.w(TAG, "disable all failed", error)
-                _updateError.value = context.getString(R.string.live_notification_channels_update_failed)
-                refresh()
+    private suspend fun storedIds() = notificationUsersRepository.loadUsers().mapTo(mutableSetOf()) { it.channelId }
+
+    fun setEnabled(entry: ChannelUi, enabled: Boolean) = mutate {
+        val before = snapshot()
+        val channelId = if (enabled) {
+            val canonical = checkNotNull(notificationUsersRepository.enableNotificationsForChannel(
+                listOfNotNull(entry.login, entry.id, entry.name),
+                preferredLogin = entry.login,
+                preferredName = entry.name,
+                preferredLogoUrl = entry.logoUrl,
+                syncFcm = false,
+            ))
+            if (entry.followed) {
+                localFollowChannelRepository.upsertLocalFollow(canonical, entry.login, entry.name, entry.logoUrl)
+            }
+            onChannelsEnabled(before)
+            canonical
+        } else {
+            notificationUsersRepository.disableNotificationsForChannel(listOf(entry.id, entry.login, entry.name), syncFcm = false)
+            null
+        }
+        _channels.value = _channels.value.orEmpty().map { row ->
+            if (row.id == entry.id || (entry.login != null && row.login.equals(entry.login, ignoreCase = true))) {
+                row.copy(id = channelId ?: row.id, enabled = enabled)
+            } else row
+        }
+        if (before != snapshot()) pushUndoSnapshot(before)
+        scheduleFcmSync()
+    }
+
+    private fun enqueueSubscriptionSync() {
+        if (!BuildConfig.DEBUG) FcmDeliveryWorker.enqueueTokenSync(context, deduplicatePending = false)
+    }
+
+    private fun scheduleFcmSync() {
+        if (BuildConfig.DEBUG) return
+        enqueueSubscriptionSync()
+        syncPending.set(true)
+        if (syncJob?.isActive == true) return
+        syncJob = viewModelScope.launch {
+            while (syncPending.getAndSet(false)) {
+                if (notificationUsersRepository.syncFcmSubscriptions().getOrNull() != true) {
+                    _updateError.value = context.getString(R.string.notifications_sync_pending)
+                }
             }
         }
     }
 
-    fun undo() {
-        val targetEnabledIds = synchronized(undoStack) {
-            val last = undoStack.removeLastOrNull()
-            _canUndo.value = undoStack.isNotEmpty()
-            last
-        } ?: return
-
-        toggleJobs.values.forEach { it.cancel() }
-        toggleJobs.clear()
-
-        val current = _channels.value ?: return
-        _channels.value = current.map { channel ->
-            val isEnabled = channel.id in targetEnabledIds ||
-                (channel.login != null && channel.login in targetEnabledIds)
-            channel.copy(enabled = isEnabled)
+    fun enableAll(targets: List<ChannelUi>? = null) = mutate {
+        val effectiveTargets = targets ?: _channels.value.orEmpty()
+        if (effectiveTargets.isEmpty()) return@mutate
+        val before = snapshot()
+        notificationUsersRepository.enableNotificationsForChannels(
+            effectiveTargets.map { listOf(it.id, it.login) }, syncFcm = false,
+        )
+        val stored = storedIds()
+        if (before.ids != stored || (!before.master && stored.isNotEmpty())) pushUndoSnapshot(before)
+        val enabledKeys = stored.mapTo(mutableSetOf()) { it.lowercase(Locale.ROOT) }
+        stored.forEach { id ->
+            NotificationUsersRepository.getKnownAliases(id).mapTo(enabledKeys) { it.lowercase(Locale.ROOT) }
         }
-        _feedbackEvent.tryEmit(BulkActionFeedback.Undone(targetEnabledIds.size))
-
-        viewModelScope.launch {
-            try {
-                notificationUsersRepository.restoreUsers(targetEnabledIds, syncFcm = false)
-                if (targetEnabledIds.isNotEmpty()) {
-                    onChannelsEnabled()
-                }
-                notificationUsersRepository.syncFcmSubscriptions()
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                Log.w(TAG, "undo failed", error)
-                _updateError.value = context.getString(R.string.live_notification_channels_update_failed)
-                refresh()
-            }
+        fun saved(row: ChannelUi) =
+            row.id.lowercase(Locale.ROOT) in enabledKeys ||
+                row.login?.lowercase(Locale.ROOT) in enabledKeys
+        if (stored.isNotEmpty()) onChannelsEnabled(before)
+        _channels.value = _channels.value?.map { it.copy(enabled = saved(it)) }
+        if (effectiveTargets.all(::saved)) {
+            _feedbackEvent.emit(BulkActionFeedback.EnabledAll(effectiveTargets.size))
+        } else {
+            _updateError.value = context.getString(R.string.live_notification_channels_update_failed)
         }
+        scheduleFcmSync()
+    }
+
+    fun disableAll() = mutate {
+        val before = snapshot()
+        if (before.ids.isEmpty()) return@mutate
+        notificationUsersRepository.restoreUsers(emptySet(), syncFcm = false)
+        pushUndoSnapshot(before)
+        val count = _channels.value.orEmpty().count { it.enabled }
+        _channels.value = _channels.value?.map { it.copy(enabled = false) }
+        _feedbackEvent.emit(BulkActionFeedback.DisabledAll(count))
+        scheduleFcmSync()
+    }
+
+    fun undo(target: Snapshot) = mutate {
+        if (target != undoStack.lastOrNull()) return@mutate
+        val before = snapshot()
+        notificationUsersRepository.restoreUsers(target.ids, syncFcm = false)
+        undoStack.removeLast()
+        _canUndo.value = undoStack.isNotEmpty()
+        if (target.master) {
+            onChannelsEnabled(before)
+        } else {
+            context.prefs().edit { putBoolean(AppConstants.LIVE_NOTIFICATIONS_ENABLED, false) }
+            cancelLiveNotificationsPollingWork(context)
+        }
+        _channels.value = loadChannels()
+        _feedbackEvent.emit(BulkActionFeedback.Undone(target.ids.size))
+        scheduleFcmSync()
     }
 
     /**
@@ -284,11 +281,14 @@ class NotificationChannelsViewModel @Inject constructor(
      * screen must turn it on — the channel-page bell does the same. The polling backup, if
      * configured, is rescheduled here too so it picks up the new subscriptions promptly.
      */
-    private fun onChannelsEnabled() {
+    private fun onChannelsEnabled(before: Snapshot? = null) {
         val prefs = context.prefs()
         prefs.edit { putBoolean(AppConstants.LIVE_NOTIFICATIONS_ENABLED, true) }
         if (prefs.getBoolean(AppConstants.LIVE_NOTIFICATIONS_POLLING_BACKUP, false)) {
             enqueueLiveNotificationsPollingWork(context)
+        }
+        if (before != null && !before.master && before.ids.isNotEmpty()) {
+            _reactivatedEvent.tryEmit(Unit)
         }
     }
 
@@ -546,7 +546,7 @@ class NotificationChannelsViewModel @Inject constructor(
             val key = slug.trim().lowercase(Locale.ROOT)
             val ch = try {
                 kickRepository.getChannel(slug, prefetchBadgeCatalog = false, forceRefresh = true)
-            } catch (error: kotlinx.coroutines.CancellationException) {
+            } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
                 continue

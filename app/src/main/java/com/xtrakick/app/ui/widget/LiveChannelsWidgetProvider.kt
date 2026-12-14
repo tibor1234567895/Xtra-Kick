@@ -199,6 +199,18 @@ class LiveChannelsWidgetProvider : AppWidgetProvider() {
             updateHeaderViews(appContext, R.string.live_widget_updated_just_now, NORMAL_ICON_ALPHA, targetIds)
         }
 
+        fun showResult(context: Context, id: Int, title: String, @StringRes emptyLabel: Int) {
+            val ids = resolveWidgetIds(context, id)
+            clearPendingFeedback(ids)
+            val views = RemoteViews(context.packageName, R.layout.widget_live_channels).apply {
+                setTextViewText(R.id.widgetTitle, title)
+                setTextViewText(R.id.widgetEmptyText, context.getString(emptyLabel))
+                setInt(R.id.widgetBtnRefresh, "setImageAlpha", NORMAL_ICON_ALPHA)
+            }
+            val manager = AppWidgetManager.getInstance(context) ?: return
+            ids.forEach { manager.partiallyUpdateAppWidget(it, views) }
+        }
+
         fun resetWidgetHeader(
             context: Context,
             appWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID,

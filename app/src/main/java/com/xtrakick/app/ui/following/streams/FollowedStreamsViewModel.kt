@@ -10,6 +10,7 @@ import com.xtrakick.app.repository.LocalFollowChannelRepository
 import com.xtrakick.app.repository.SortChannelRepository
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
+import com.xtrakick.app.util.tokenPrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.util.Locale
@@ -39,12 +40,14 @@ class FollowedStreamsViewModel @Inject constructor(
         val isRefreshing: Boolean = false,
         val showEmpty: Boolean = false,
         val hasLoadedOnce: Boolean = false,
+        val refreshFailed: Boolean = false,
     )
 
     val sortText = MutableStateFlow<CharSequence?>(null)
     val sort = MutableStateFlow(FollowedStreamsSortDialog.SORT_VIEWERS)
     val filtersText = MutableStateFlow<CharSequence?>(null)
     val activeTags = MutableStateFlow<Set<String>>(emptySet())
+    private var loadedAccount: String? = null
     private var allLoadedStreams = emptyList<Stream>()
 
     private val _uiState = MutableStateFlow(FollowedStreamsUiState())
@@ -61,9 +64,13 @@ class FollowedStreamsViewModel @Inject constructor(
         private const val STALE_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
     }
 
+    private fun currentAccount(): String? =
+        applicationContext.tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
+
     fun maybeRefreshIfStale(minAgeMs: Long = 30_000L, silent: Boolean = true): Boolean {
+        val accountChanged = _uiState.value.hasLoadedOnce && currentAccount() != loadedAccount
         val now = System.currentTimeMillis()
-        if (now - lastRefreshedAt >= minAgeMs && refreshJob == null) {
+        if (accountChanged || (now - lastRefreshedAt >= minAgeMs && refreshJob == null)) {
             refresh(silent = silent)
             return true
         }
@@ -90,7 +97,8 @@ class FollowedStreamsViewModel @Inject constructor(
         }
         // Recompute every time so the sort bar follows app-locale changes
         sortText.value = buildSortText(sort.value)
-        if (!_uiState.value.hasLoadedOnce && refreshJob == null) {
+        val accountChanged = _uiState.value.hasLoadedOnce && currentAccount() != loadedAccount
+        if (accountChanged || (!_uiState.value.hasLoadedOnce && refreshJob == null)) {
             refresh()
         }
     }
@@ -114,14 +122,7 @@ class FollowedStreamsViewModel @Inject constructor(
     }
 
     fun toggleTagFilter(tag: String) {
-        val current = activeTags.value
-        val normalized = tag.trim()
-        val newSet = if (current.any { it.equals(normalized, ignoreCase = true) }) {
-            current.filterNot { it.equals(normalized, ignoreCase = true) }.toSet()
-        } else {
-            current + normalized
-        }
-        setTagFilters(newSet)
+        setTagFilters(com.xtrakick.app.ui.common.TagFilterHelper.toggleTag(activeTags.value, tag).toSet())
     }
 
     fun clearTagFilters() {
@@ -148,36 +149,46 @@ class FollowedStreamsViewModel @Inject constructor(
     }
 
     private fun applyFilterAndSort() {
-        val deduped = allLoadedStreams.filterByTags(activeTags.value).distinctByStreamer().sortedForFollowedLive()
+        val deduped = visibleStreams()
         _uiState.value = _uiState.value.copy(
             items = deduped,
             showEmpty = deduped.isEmpty() && _uiState.value.hasLoadedOnce,
         )
     }
 
+    private fun visibleStreams(): List<Stream> =
+        allLoadedStreams.filterByTags(activeTags.value).distinctByStreamer().sortedForFollowedLive()
+
     private fun List<Stream>.filterByTags(tags: Set<String>): List<Stream> {
         if (tags.isEmpty()) return this
+        fun String.compact() = replace(" ", "").replace("_", "").replace("-", "")
+
+        val queries = tags.mapNotNull { tag ->
+            val query = tag.trim().lowercase(Locale.ROOT)
+            if (query.isEmpty()) null else query to query.compact()
+        }
         return filter { stream ->
-            val streamTags = stream.tags?.map { it.trim().lowercase(Locale.ROOT) } ?: emptyList()
-            val title = stream.title?.trim()?.lowercase(Locale.ROOT)
-            val game = stream.gameName?.trim()?.lowercase(Locale.ROOT)
-            tags.all { req ->
-                val q = req.trim().lowercase(Locale.ROOT)
-                if (q.isEmpty()) return@all true
-                val qClean = q.replace(" ", "").replace("_", "").replace("-", "")
-                val matchTag = streamTags.any { t ->
-                    t == q || t.contains(q) || q.contains(t) ||
-                    (qClean.isNotEmpty() && t.replace(" ", "").replace("_", "").replace("-", "").contains(qClean))
+            val fields = buildList {
+                stream.tags?.forEach { add(it.trim().lowercase(Locale.ROOT)) }
+                stream.title?.let { add(it.trim().lowercase(Locale.ROOT)) }
+                stream.gameName?.let { add(it.trim().lowercase(Locale.ROOT)) }
+            }
+            queries.all { (query, compact) ->
+                fields.any { field ->
+                    field.contains(query) || (compact.isNotEmpty() && field.compact().contains(compact))
                 }
-                if (matchTag) return@all true
-                if (title != null && (title.contains(q) || (qClean.isNotEmpty() && title.replace(" ", "").replace("_", "").replace("-", "").contains(qClean)))) return@all true
-                if (game != null && (game.contains(q) || (qClean.isNotEmpty() && game.replace(" ", "").replace("_", "").replace("-", "").contains(qClean)))) return@all true
-                false
             }
         }
     }
 
     fun refresh(silent: Boolean = false, isPullToRefresh: Boolean = false) {
+        val account = applicationContext.tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
+        if (account != loadedAccount) {
+            loadedAccount = account
+            refreshJob?.cancel()
+            allLoadedStreams = emptyList()
+            _uiState.value = FollowedStreamsUiState()
+        }
         val now = System.currentTimeMillis()
         if (silent && refreshJob?.isActive == true) {
             // A hung first load must not starve unlock/pull retries forever.
@@ -193,19 +204,16 @@ class FollowedStreamsViewModel @Inject constructor(
         // Stale-while-revalidate: seed even the first load from cache (up to a
         // day old) so unlock shows a list + top spinner instead of a stuck
         // full-screen spinner when the network is slow (screen-off launch).
-        val cachedItems = followedLiveStreamsRepository.peekCache(STALE_CACHE_MAX_AGE_MS).distinctByStreamer().sortedForFollowedLive()
+        followedLiveStreamsRepository.cachedSnapshot(STALE_CACHE_MAX_AGE_MS)?.let { allLoadedStreams = it.items }
         val currentState = _uiState.value
-        val currentItems = when {
-            cachedItems.isNotEmpty() -> cachedItems
-            currentState.items.isNotEmpty() -> currentState.items
-            else -> emptyList()
-        }
+        val currentItems = visibleStreams()
 
         val isInitial = !silent && currentItems.isEmpty() && !isPullToRefresh && !currentState.hasLoadedOnce
         val isRefreshing = !silent && (currentItems.isNotEmpty() || isPullToRefresh)
 
         _uiState.value = currentState.copy(
             items = currentItems,
+            refreshFailed = false,
             isInitialLoading = isInitial,
             isRefreshing = isRefreshing,
             showEmpty = currentItems.isEmpty() && currentState.hasLoadedOnce,
@@ -227,26 +235,21 @@ class FollowedStreamsViewModel @Inject constructor(
                         lastRefreshProgressAt = System.currentTimeMillis()
                         if (items.isNotEmpty()) {
                             updateStateForGeneration(
-                                generation, items.sortedForFollowedLive(), false, false, false, hasLoadedOnce = true,
+                                generation, items, false, false, hasLoadedOnce = true,
                             )
                         }
                     },
                 )
-                val items = result.items.sortedForFollowedLive()
+                if (!result.networkSucceeded) {
+                    reportRefreshFailure(generation)
+                    return@launch
+                }
+                val items = result.items
                 lastRefreshedAt = System.currentTimeMillis()
-                updateStateForGeneration(generation, items, false, false, items.isEmpty(), hasLoadedOnce = true)
+                updateStateForGeneration(generation, items, false, false, hasLoadedOnce = true)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                lastRefreshedAt = System.currentTimeMillis()
-                val fallbackItems = _uiState.value.items
-                updateStateForGeneration(
-                    generation = generation,
-                    items = fallbackItems,
-                    isInitialLoading = false,
-                    isRefreshing = false,
-                    showEmpty = fallbackItems.isEmpty(),
-                    hasLoadedOnce = true,
-                )
+                reportRefreshFailure(generation)
             } finally {
                 loadingTimeout.cancel()
                 if (refreshGeneration == generation) {
@@ -265,17 +268,27 @@ class FollowedStreamsViewModel @Inject constructor(
         }
     }
 
+    private fun reportRefreshFailure(generation: Long) {
+        if (generation != refreshGeneration) return
+        _uiState.value = _uiState.value.copy(
+            refreshFailed = true,
+            isInitialLoading = false,
+            isRefreshing = false,
+            hasLoadedOnce = true,
+            showEmpty = _uiState.value.items.isEmpty(),
+        )
+    }
+
     private fun updateStateForGeneration(
         generation: Long,
         items: List<Stream>,
         isInitialLoading: Boolean,
         isRefreshing: Boolean,
-        showEmpty: Boolean,
         hasLoadedOnce: Boolean,
     ) {
         if (refreshGeneration != generation) return
         allLoadedStreams = items
-        val deduped = items.filterByTags(activeTags.value).distinctByStreamer().sortedForFollowedLive()
+        val deduped = visibleStreams()
         _uiState.value = _uiState.value.copy(
             items = deduped,
             isInitialLoading = isInitialLoading,

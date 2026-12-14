@@ -140,6 +140,7 @@ data class KickDropRewardItem(
     val claimed: Boolean = false,
     // Kick drop progress units are watch-time seconds; the UI divides by 60 to display minutes.
     val currentUnits: Long = 0L,
+    val claiming: Boolean = false,
 ) {
     val resolvedImageUrl: String?
         get() = when {

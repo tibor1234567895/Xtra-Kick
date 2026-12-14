@@ -17,6 +17,11 @@ import com.sun.net.httpserver.HttpServer
 import com.xtrakick.app.db.AppDatabase
 import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.repository.OfflineRepository
+import com.xtrakick.app.model.kick.KickMessage
+import com.xtrakick.app.model.kick.KickMessagesData
+import com.xtrakick.app.repository.AuthRepository
+import com.xtrakick.app.repository.KickOfficialApiClient
+import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.util.DownloadStorage
 import com.xtrakick.app.util.m3u8.PlaylistUtils
 import com.xtrakick.app.util.AppConstants
@@ -27,6 +32,7 @@ import org.chromium.net.UrlRequest
 import org.chromium.net.UrlResponseInfo
 import org.chromium.net.UploadDataProvider
 import java.io.File
+import java.io.IOException
 import java.net.URL
 import java.net.URLConnection
 import java.net.URLStreamHandlerFactory
@@ -41,7 +47,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Before
 import org.junit.Assert.*
@@ -118,14 +126,65 @@ class VideoDownloadWorkerTest {
         }
     }
 
-    @Test fun unsuccessfulFileResponseRemainsPending() = runBlocking {
+    @Test fun resumeReplaysSavedChatAndRefetchesOnlyTheTornPage() = runBlocking {
+        val file = File(root, "checkpoint")
+        val first = KickMessagesData(listOf(KickMessage(id = "one", content = "hello 👋")), "older")
+        val last = KickMessagesData(listOf(KickMessage(id = "two")))
+        ChatPageCheckpoint(file).use { pages ->
+            pages.next { first }
+            pages.next { last }
+        }
+        java.io.RandomAccessFile(file, "rw").use { it.setLength(it.length() - 3) }
+        ChatPageCheckpoint(file).use { pages ->
+            val saved = pages.next { error("Repeated the first request") }
+            assertEquals("older", saved.cursor)
+            assertEquals("hello 👋", saved.messages.single().content)
+            assertSame(last, pages.next { last })
+        }
+        ChatPageCheckpoint(file).use { pages ->
+            pages.next { error("Repeated the first request") }
+            val restored = pages.next { error("Repeated the repaired request") }
+            assertEquals("two", restored.messages.single().id)
+            assertNull(restored.cursor)
+        }
+    }
+
+    @Test fun checkpointIgnoresUnknownFieldsAndRecoversFromInvalidUtf8Payload() = runBlocking {
+        val file = File(root, "checkpoint-schema")
+        val payloadWithExtraKey = """{"messages":[{"id":"m1","content":"ok","future_field":123}],"cursor":"next","extra":true}""".encodeToByteArray()
+        val crc = java.util.zip.CRC32().apply { update(payloadWithExtraKey) }.value.toInt()
+        java.io.RandomAccessFile(file, "rw").use { raf ->
+            raf.writeInt(payloadWithExtraKey.size)
+            raf.writeInt(crc)
+            raf.write(payloadWithExtraKey)
+            // Append an invalid-UTF8 record with valid CRC to verify clean truncation & refetch.
+            val badUtf8 = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0xFD.toByte())
+            val badCrc = java.util.zip.CRC32().apply { update(badUtf8) }.value.toInt()
+            raf.writeInt(badUtf8.size)
+            raf.writeInt(badCrc)
+            raf.write(badUtf8)
+        }
+        val refetched = KickMessagesData(listOf(KickMessage(id = "m2", content = "fresh")))
+        ChatPageCheckpoint(file).use { pages ->
+            val first = pages.next { error("Should read payload with unknown fields") }
+            assertEquals("m1", first.messages.single().id)
+            assertEquals("next", first.cursor)
+            assertSame(refetched, pages.next { refetched })
+        }
+        ChatPageCheckpoint(file).use { pages ->
+            assertEquals("m1", pages.next { error("Cached first") }.messages.single().id)
+            assertEquals("m2", pages.next { error("Cached repaired second") }.messages.single().id)
+        }
+    }
+
+    @Test fun unsuccessfulFileResponseIsFailed() = runBlocking {
         route("/expired.mp4", 403) { "access denied" }
         server.start()
         val video = OfflineVideo(sourceUrl = "http://127.0.0.1:${server.address.port}/expired.mp4", downloadPath = root.path)
         video.id = repository.saveVideo(video).toInt()
         assertEquals(ListenableWorker.Result.failure(), worker(video.id).doWork())
         val stored = repository.getVideoById(video.id)!!
-        assertEquals(OfflineVideo.STATUS_PENDING, stored.status)
+        assertEquals(OfflineVideo.STATUS_FAILED, stored.status)
         assertEquals(0, stored.progress)
         assertEquals(1, requests["/expired.mp4"]!!.get())
     }
@@ -376,6 +435,7 @@ class VideoDownloadWorkerTest {
             kotlinx.coroutines.withTimeout(5_000) { started.await() }
             kotlinx.coroutines.withTimeout(3_000) { work.cancelAndJoin() }
             val stored = repository.getVideoById(video.id)!!
+            assertEquals(OfflineVideo.STATUS_PAUSED, stored.status)
             assertEquals(0, stored.progress)
             assertEquals(0L, stored.bytes)
             assertTrue(context.cacheDir.listFiles()!!.none { it.name.startsWith("vodseg_") && it.name.endsWith(".part") })
@@ -517,7 +577,7 @@ class VideoDownloadWorkerTest {
         video.id = repository.saveVideo(video).toInt()
         assertEquals(ListenableWorker.Result.failure(), worker(video.id).doWork())
         val stored = repository.getVideoById(video.id)!!
-        assertEquals(OfflineVideo.STATUS_PENDING, stored.status)
+        assertEquals(OfflineVideo.STATUS_FAILED, stored.status)
         assertEquals(0, stored.progress)
         assertEquals(1, requests["/s0.ts"]!!.get())
     }
@@ -582,6 +642,71 @@ class VideoDownloadWorkerTest {
         assertNull(requests["/s1.ts"])
     }
 
+    @Test fun failedRepairThenSuccessReplacesChatOnlyAfterWritingCompleteJson() = runBlocking {
+        val folder = File(root, "repair").apply { mkdirs() }
+        val movie = File(folder, "saved.mp4").apply { writeText("movie") }
+        val oldChat = File(folder, "12345_chat.json").apply { writeText("original") }
+        val video = OfflineVideo(
+            url = movie.path, sourceUrl = "https://example.invalid/saved.mp4", downloadPath = root.path,
+            videoId = "123", channelId = "9", downloadDate = 45L, sourceStartPosition = 0L,
+            duration = 120_000L, uploadDate = 1_700_000_000_000L, downloadChat = true,
+            chatUrl = oldChat.path, chatBytes = oldChat.length(), chatOffsetSeconds = 12,
+        )
+        video.id = repository.saveVideo(video).toInt()
+        val executor = Executors.newSingleThreadExecutor()
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        suspend fun repair(fail: Boolean, malformed: Boolean = false, mixed: Boolean = false) {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                if (fail) throw IOException("test offline")
+                val cursor = chain.request().url.queryParameter("cursor")
+                val body = when {
+                    cursor == "next" && mixed -> """{"messages":[{"id":"m2","content":"ok","created_at":"2023-11-14T22:13:20Z"},false]}"""
+                    cursor == "next" && !malformed -> """{"messages":[]}"""
+                    !malformed -> """{"messages":[{"id":"m1","content":"a\\nb ♫","created_at":"2023-11-14T22:13:21Z"}]}"""
+                    cursor == "next" -> """{"data":{"error":"temporarily unavailable"}}"""
+                    else -> """{"cursor":"next","messages":[{"id":"m1","content":"partial","created_at":"2023-11-14T22:13:21Z"}]}"""
+                }
+                okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200).message("fixture").body(body.toResponseBody()).build()
+            }.build()
+            val task = worker(video.id, forceChatRedownload = true)
+            task.kickRepository = KickRepository(context, client, null, executor, json,
+                AuthRepository(null, null, executor, client, json), KickOfficialApiClient(context, client, json))
+            assertEquals(failures(), ListenableWorker.Result.success(), task.doWork())
+        }
+        try {
+            repair(true)
+            val failed = requireNotNull(repository.getVideoById(video.id))
+            assertEquals(OfflineVideo.CHAT_FAILED, failed.chatProgress)
+            assertEquals(OfflineVideo.STATUS_DOWNLOADED, failed.status)
+            assertEquals(oldChat.path, failed.chatUrl)
+            assertEquals(12, failed.chatOffsetSeconds)
+            assertEquals("original", oldChat.readText())
+            assertEquals(1, folder.listFiles()!!.count { it.name.endsWith("_chat.json") })
+            repair(false, malformed = true)
+            val incomplete = requireNotNull(repository.getVideoById(video.id))
+            assertEquals(OfflineVideo.CHAT_FAILED, incomplete.chatProgress)
+            assertEquals(oldChat.path, incomplete.chatUrl)
+            assertEquals("original", oldChat.readText())
+            repair(false, malformed = true, mixed = true)
+            val mixedPage = requireNotNull(repository.getVideoById(video.id))
+            assertEquals(OfflineVideo.CHAT_FAILED, mixedPage.chatProgress)
+            assertEquals(oldChat.path, mixedPage.chatUrl)
+            assertEquals("original", oldChat.readText())
+            repair(false)
+            val saved = requireNotNull(repository.getVideoById(video.id))
+            assertEquals(failures(), saved.maxChatProgress, saved.chatProgress)
+            assertEquals(0, saved.chatOffsetSeconds)
+            val chat = File(requireNotNull(saved.chatUrl))
+            assertEquals(chat.length(), saved.chatBytes)
+            assertEquals(1, org.json.JSONObject(chat.readText()).getJSONArray("comments").length())
+            assertFalse(oldChat.exists())
+            assertEquals("movie", movie.readText())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     @Test fun redownloadChatOnIntactMovedRowKeepsTheFile() = runBlocking {
         route("/moved.m3u8") { playlistOf("s0.ts", "s1.ts") }
         route("/s0.ts") { "AA" }
@@ -625,7 +750,7 @@ class VideoDownloadWorkerTest {
         assertEquals(OfflineVideo.STATUS_DOWNLOADED, repository.getVideoById(video.id)!!.status)
     }
 
-    @Test fun missingConvertedVideoStaysPending() = runBlocking {
+    @Test fun missingConvertedVideoShowsFailure() = runBlocking {
         route("/converted.m3u8") { playlistOf("s0.ts") }
         server.start()
         val output = File(root, "missing-converted.mp4")
@@ -636,7 +761,7 @@ class VideoDownloadWorkerTest {
         )
         video.id = repository.saveVideo(video).toInt()
         assertEquals(ListenableWorker.Result.failure(), worker(video.id).doWork())
-        assertEquals(OfflineVideo.STATUS_PENDING, repository.getVideoById(video.id)!!.status)
+        assertEquals(OfflineVideo.STATUS_FAILED, repository.getVideoById(video.id)!!.status)
         assertNull(requests["/s0.ts"])
     }
 
@@ -651,7 +776,7 @@ class VideoDownloadWorkerTest {
         assertEquals(OfflineVideo.STATUS_DOWNLOADED, repository.getVideoById(video.id)!!.status)
     }
 
-    @Test fun failedInitSegmentAfterPlaylistRewriteKeepsDownloadPending() = runBlocking {
+    @Test fun failedInitSegmentAfterPlaylistRewriteShowsFailure() = runBlocking {
         route("/rebuild.m3u8") { playlistOf("s0.ts", initUri = "init.mp4") }
         route("/init.mp4", status = 503) { "unavailable" }
         server.start()
@@ -663,6 +788,82 @@ class VideoDownloadWorkerTest {
         )
         video.id = repository.saveVideo(video).toInt()
         assertEquals(ListenableWorker.Result.failure(), worker(video.id).doWork())
-        assertEquals(OfflineVideo.STATUS_PENDING, repository.getVideoById(video.id)!!.status)
+        assertEquals(OfflineVideo.STATUS_FAILED, repository.getVideoById(video.id)!!.status)
+    }
+
+    @Test fun busyChatSameSecondOutOfRangePagesAndShortRepeatedCursorSucceed() = runBlocking {
+        val vodStartIso = "2026-12-13T10:00:00Z"
+        // Page 1 & 2 share the exact same second strictly AFTER endTimeSeconds (+180s > 120s),
+        // so messageObjects is empty on both; page 3 falls inside the VOD window and echoes cursor "c3" with < 25 messages.
+        val afterWindowIso = "2026-12-13T10:03:00Z"
+        val inWindowIso = "2026-12-13T10:00:05Z"
+        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val req = chain.request()
+                val cursor = req.url.queryParameter("cursor").orEmpty()
+                val body = when {
+                    req.url.encodedPath.endsWith("/history") -> when (cursor) {
+                        "c2" -> """{"data":{"cursor":"c3","messages":[{"id":"o2","content":"after2","created_at":"$afterWindowIso","sender":{"id":2,"username":"B","slug":"b"}}]}}"""
+                        "c3" -> """{"data":{"cursor":"c3","messages":[{"id":"in1","content":"inside","created_at":"$inWindowIso","sender":{"id":3,"username":"C","slug":"c"}}]}}"""
+                        else -> """{"data":{"cursor":"c2","messages":[{"id":"o1","content":"after1","created_at":"$afterWindowIso","sender":{"id":1,"username":"A","slug":"a"}}]}}"""
+                    }
+                    else -> """{"data":{}}"""
+                }
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }.build()
+            val kickRepo = com.xtrakick.app.repository.KickRepository(
+                context,
+                client,
+                null,
+                executor,
+                json,
+                com.xtrakick.app.repository.AuthRepository(null, null, executor, client, json),
+                com.xtrakick.app.repository.KickOfficialApiClient(context, client, json),
+            )
+            val clip = File(root, "busy-chat.mp4").apply { writeText("video-bytes") }
+            val video = OfflineVideo(
+                videoId = "42",
+                channelId = "42",
+                channelLogin = "chan",
+                sourceUrl = "http://127.0.0.1:1/busy-chat.mp4",
+                url = clip.path,
+                downloadPath = root.path,
+                downloadDate = 40,
+                duration = 10_000L,
+                sourceStartPosition = 0L,
+                uploadDate = com.xtrakick.app.util.KickApiHelper.parseIso8601DateUTC(vodStartIso),
+                downloadChat = true,
+                status = OfflineVideo.STATUS_PENDING,
+                progress = 100,
+                maxProgress = 100,
+                bytes = clip.length(),
+                chatProgress = 0,
+                maxChatProgress = 10,
+            )
+            video.id = repository.saveVideo(video).toInt()
+            val w = worker(video.id, forceChatRedownload = true).apply {
+                kickRepository = kickRepo
+            }
+            assertEquals(failures(), ListenableWorker.Result.success(), w.doWork())
+            val stored = repository.getVideoById(video.id)!!
+            assertEquals(OfflineVideo.STATUS_DOWNLOADED, stored.status)
+            assertEquals(stored.maxChatProgress, stored.chatProgress)
+            val chatFile = File(stored.chatUrl!!)
+            assertTrue(chatFile.exists())
+            val chatText = chatFile.readText()
+            assertTrue(chatText.contains("\"inside\""))
+            assertFalse(chatText.contains("\"after1\""))
+            assertFalse(chatText.contains("\"after2\""))
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

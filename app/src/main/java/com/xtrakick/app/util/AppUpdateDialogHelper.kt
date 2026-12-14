@@ -22,7 +22,9 @@ import com.xtrakick.app.databinding.DialogUpdateDownloadBinding
 import com.xtrakick.app.model.AppUpdateInfo
 import kotlin.math.roundToInt
 
-data class UpdateDownloadProgress(val bytesRead: Long, val totalBytes: Long?)
+enum class UpdateStage { DOWNLOADING, VERIFYING, PREPARING_INSTALL }
+
+data class UpdateDownloadProgress(val bytesRead: Long, val totalBytes: Long?, val stage: UpdateStage = UpdateStage.DOWNLOADING)
 
 /**
  * Vertical LinearLayout that measures all pinned children (header, section title, action buttons)
@@ -290,21 +292,26 @@ object AppUpdateDialogHelper {
     ): AlertDialog {
         val binding = DialogAppUpdateBinding.inflate(LayoutInflater.from(context))
 
-        val title = updateInfo.releaseTitle?.takeIf { it.isNotBlank() }
-            ?: context.getString(R.string.update_available)
-        binding.updateTitle.text = title
-
-        val sizeText = updateInfo.size?.takeIf { it > 0 }?.let {
-            Formatter.formatShortFileSize(context, it)
+        val title = updateInfo.releaseTitle?.trim()?.takeUnless { it.isBlank() || it.equals("Latest", true) }
+        binding.updateTitle.text = title ?: context.getString(R.string.update_available)
+        val date = updateInfo.updatedAt.takeIf { it > 0 }?.let {
+            android.text.format.DateFormat.getMediumDateFormat(context).format(java.util.Date(it))
         }
-        binding.updateSubtitle.text = if (sizeText != null) {
-            context.getString(R.string.update_available) + " • " + sizeText
-        } else {
-            context.getString(R.string.update_available)
-        }
+        val size = updateInfo.size?.takeIf { it > 0 }?.let { Formatter.formatShortFileSize(context, it) }
+        binding.updateSubtitle.text = listOfNotNull(date, size).joinToString(" • ")
+        binding.updateSubtitle.visibility = if (binding.updateSubtitle.text.isEmpty()) View.GONE else View.VISIBLE
 
         val defaultDesc = context.getString(R.string.update_dialog_default_description)
         binding.changelogText.text = formatChangelog(updateInfo.releaseNotes, defaultDesc)
+        var notesDialog: AlertDialog? = null
+        binding.whatsNewHeader.setOnClickListener {
+            if (notesDialog?.isShowing == true) return@setOnClickListener
+            notesDialog = context.getAlertDialogBuilder()
+                .setTitle(R.string.update_whats_new)
+                .setMessage(binding.changelogText.text)
+                .setPositiveButton(R.string.close, null)
+                .show()
+        }
 
         val dialog = context.getAlertDialogBuilder()
             .setView(binding.root)
@@ -374,6 +381,8 @@ object AppUpdateDialogHelper {
         }
         hostDecor?.addOnLayoutChangeListener(hostLayoutListener)
         dialog.setOnDismissListener {
+            if (notesDialog?.isShowing == true) notesDialog?.dismiss()
+            notesDialog = null
             hostDecor?.removeOnLayoutChangeListener(hostLayoutListener)
             onDismiss(dialog)
         }
@@ -391,6 +400,15 @@ object AppUpdateDialogHelper {
         private var lastFormattedRead: String? = null
 
         fun update(progress: UpdateDownloadProgress) {
+            if (progress.stage != UpdateStage.DOWNLOADING) {
+                binding.textView.setText(if (progress.stage == UpdateStage.VERIFYING) R.string.update_verifying else R.string.update_preparing_install)
+                if (!binding.progressBar.isIndeterminate) {
+                    binding.progressBar.visibility = View.INVISIBLE
+                    binding.progressBar.isIndeterminate = true
+                    binding.progressBar.visibility = View.VISIBLE
+                }
+                return
+            }
             val total = progress.totalBytes
             if (formattedTotal == null || total == null || total <= 0L) return
 

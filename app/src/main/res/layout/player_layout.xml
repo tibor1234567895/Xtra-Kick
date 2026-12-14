@@ -112,7 +112,7 @@
     <LinearLayout
         android:id="@+id/topLeftLayout"
         android:layout_width="0dp"
-        android:layout_height="40dp"
+        android:layout_height="48dp"
         android:layout_marginStart="10dp"
         android:layout_marginTop="5dp"
         android:layout_marginEnd="10dp"
@@ -125,8 +125,8 @@
 
         <ImageButton
             android:id="@+id/minimize"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:layout_marginEnd="5dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_expand_more_black_24"
@@ -227,13 +227,13 @@
         android:id="@+id/streamInfoLayout"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_marginStart="55dp"
-        android:layout_marginTop="36dp"
+        android:layout_marginStart="@dimen/player_stream_info_margin_start"
+        android:layout_marginTop="0dp"
         android:layout_marginEnd="32dp"
         android:orientation="vertical"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="@id/topLeftLayout">
+        app:layout_constraintTop_toBottomOf="@id/topLeftLayout">
 
         <TextView
             android:id="@+id/title"
@@ -277,8 +277,8 @@
 
         <ImageButton
             android:id="@+id/download"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/ic_file_download_black_24dp"
             android:visibility="gone"
@@ -289,7 +289,7 @@
         <LinearLayout
             android:id="@+id/latencyLayout"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
+            android:layout_height="48dp"
             android:layout_marginEnd="4dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:clickable="true"
@@ -315,8 +315,8 @@
 
         <ImageButton
             android:id="@+id/follow"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_favorite_border_black_24"
             android:visibility="gone"
@@ -326,8 +326,8 @@
 
         <ImageButton
             android:id="@+id/sleepTimer"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_alarm_black_24"
             android:visibility="gone"
@@ -337,8 +337,8 @@
 
         <ImageButton
             android:id="@+id/aspectRatio"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_aspect_ratio_black_24"
             android:visibility="gone"
@@ -348,8 +348,8 @@
 
         <ImageButton
             android:id="@+id/speed"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/exo_ic_speed"
             android:visibility="gone"
@@ -359,8 +359,8 @@
 
         <ImageButton
             android:id="@+id/quality"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_settings_black_24"
             android:visibility="gone"
@@ -370,8 +370,8 @@
 
         <ImageButton
             android:id="@+id/menu"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_more_vert_black_24"
             android:visibility="gone"
@@ -396,8 +396,8 @@
 
         <ImageButton
             android:id="@+id/restart"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_replay_black_24"
             android:visibility="gone"
@@ -407,8 +407,8 @@
 
         <ImageButton
             android:id="@+id/rewindLive"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_history_black_24"
             android:visibility="gone"
@@ -418,8 +418,8 @@
 
         <ImageButton
             android:id="@+id/seekLive"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/exo_icon_fastforward"
             android:visibility="gone"
@@ -429,8 +429,8 @@
 
         <ImageButton
             android:id="@+id/volume"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_volume_up_black_24"
             android:visibility="gone"
@@ -440,8 +440,8 @@
 
         <ImageButton
             android:id="@+id/audioCompressor"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_audio_compressor_off_24dp"
             android:visibility="gone"
@@ -451,8 +451,8 @@
 
         <ImageButton
             android:id="@+id/audioOnly"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_audiotrack_black_24"
             android:visibility="gone"
@@ -463,7 +463,7 @@
         <LinearLayout
             android:id="@+id/uptimeLayout"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
+            android:layout_height="48dp"
             android:layout_marginStart="4dp"
             android:gravity="center_vertical"
             android:visibility="gone"
@@ -493,7 +493,7 @@
         <LinearLayout
             android:id="@+id/viewersLayoutBottom"
             android:layout_width="wrap_content"
-            android:layout_height="40dp"
+            android:layout_height="48dp"
             android:layout_marginStart="4dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:clickable="true"
@@ -543,8 +543,8 @@
 
         <ImageButton
             android:id="@+id/clip"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:contentDescription="@string/create_clip"
             android:src="@drawable/ic_clip_24"
@@ -554,8 +554,8 @@
 
         <ImageButton
             android:id="@+id/subtitles"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/exo_ic_subtitle_off"
             android:visibility="gone"
@@ -565,8 +565,8 @@
 
         <ImageButton
             android:id="@+id/toggleChatInput"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:contentDescription="@string/chat_input_toggle"
             android:src="@drawable/baseline_keyboard_black_24"
@@ -576,8 +576,8 @@
 
         <ImageButton
             android:id="@+id/toggleChat"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_speaker_notes_black_24"
             android:visibility="gone"
@@ -587,8 +587,8 @@
 
         <ImageButton
             android:id="@+id/fullscreen"
-            android:layout_width="40dp"
-            android:layout_height="40dp"
+            android:layout_width="@dimen/player_control_width"
+            android:layout_height="48dp"
             android:background="@drawable/tv_control_focus"
             android:src="@drawable/baseline_fullscreen_black_24"
             android:visibility="gone"

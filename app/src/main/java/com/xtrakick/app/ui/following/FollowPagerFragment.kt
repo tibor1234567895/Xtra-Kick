@@ -8,7 +8,6 @@ import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.doOnLayout
 import androidx.core.view.updateLayoutParams
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
@@ -16,14 +15,12 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.RecyclerView
-import androidx.viewpager2.widget.ViewPager2
 import com.google.android.material.tabs.TabLayout
 import com.google.android.material.tabs.TabLayoutMediator
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.FragmentMediaPagerBinding
 import com.xtrakick.app.ui.common.FragmentHost
 import com.xtrakick.app.ui.common.Scrollable
-import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.login.LoginActivity
 import com.xtrakick.app.ui.main.KickDailyRewardDialog
 import com.xtrakick.app.ui.main.MainActivity
@@ -46,6 +43,7 @@ import com.google.android.material.color.MaterialColors
 import com.xtrakick.app.repository.KickRewardsPolicy
 import com.xtrakick.app.repository.KickRewardsRepository
 import com.xtrakick.app.repository.LocalFollowChannelRepository
+import com.xtrakick.app.ui.common.observeSortPage
 import com.xtrakick.app.util.AuthStateHelper
 import com.xtrakick.app.util.NotificationPermissionHelper
 import kotlinx.coroutines.flow.merge
@@ -256,30 +254,17 @@ class FollowPagerFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
             }
             val adapter = FollowPagerAdapter(this@FollowPagerFragment, tabs)
             viewPager.adapter = adapter
-            viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-                override fun onPageSelected(position: Int) {
-                    if (tabs.getOrNull(position) == "3") sortBar.root.visibility = View.GONE
-                    viewPager.doOnLayout {
-                        if (viewPager.currentItem != position) return@doOnLayout
-                        childFragmentManager.findFragmentByTag("f${position}")?.let { fragment ->
-                            if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
-                                fragment.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
-                                    stopObservingLift?.invoke()
-                                    stopObservingLift = appBar.observeLift(it)
-                                }
-                            } else {
-                                appBar.setLiftable(false)
-                                appBar.background = null
-                            }
-                            if (fragment is Sortable) {
-                                fragment.setupSortBar(sortBar)
-                            } else {
-                                sortBar.root.visibility = View.GONE
-                            }
-                        }
+            observeSortPage(viewPager, sortBar) { fragment ->
+                if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
+                    fragment.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
+                        stopObservingLift?.invoke()
+                        stopObservingLift = appBar.observeLift(it)
                     }
+                } else {
+                    appBar.setLiftable(false)
+                    appBar.background = null
                 }
-            })
+            }
             if (firstLaunch) {
                 val defaultItem = tabList.find { it.split(':')[1] != "0" }?.split(':')[0] ?: "1"
                 viewPager.setCurrentItem(

@@ -79,7 +79,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:layout_marginBottom="2dp"
-            android:text="@string/save_default" />
+            android:text="@string/save_default_order" />
 
         <Button
             android:id="@+id/apply"

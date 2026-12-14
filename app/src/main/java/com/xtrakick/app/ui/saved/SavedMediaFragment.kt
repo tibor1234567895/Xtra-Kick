@@ -23,7 +23,6 @@ import com.xtrakick.app.R
 import com.xtrakick.app.databinding.FragmentMediaBinding
 import com.xtrakick.app.ui.common.FragmentHost
 import com.xtrakick.app.ui.common.Scrollable
-import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.login.LoginActivity
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.ui.saved.bookmarks.BookmarksFragment
@@ -36,6 +35,7 @@ import com.xtrakick.app.util.getAlertDialogBuilder
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
+import com.xtrakick.app.ui.common.bindPage
 import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
@@ -212,32 +212,8 @@ class SavedMediaFragment : Fragment(), Scrollable, FragmentHost {
             childLifecycleCallbacks?.let { childFragmentManager.unregisterFragmentLifecycleCallbacks(it) }
             val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
                 override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, savedInstanceState: Bundle?) {
-                    val b = _binding ?: return
-                    if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
-                        f.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
-                            b.appBar.setLiftOnScrollTargetView(it)
-                            it.addOnScrollListener(object : RecyclerView.OnScrollListener() {
-                                override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
-                                    super.onScrolled(recyclerView, dx, dy)
-                                    _binding?.appBar?.isLifted = recyclerView.canScrollVertically(-1)
-                                }
-                            })
-                            it.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-                                _binding?.appBar?.isLifted = it.canScrollVertically(-1)
-                            }
-                        }
-                    } else {
-                        b.appBar.setLiftable(false)
-                        b.appBar.background = null
-                    }
-                    if (f is Sortable) {
-                        f.setupSortBar(b.sortBar)
-                    } else {
-                        b.sortBar.root.visibility = View.GONE
-                    }
-                    b.toolbar.menu.findItem(R.id.importFolders).isVisible = f is DownloadsFragment
-                    b.toolbar.menu.findItem(R.id.importFiles).isVisible = f is DownloadsFragment
-                    b.toolbar.menu.findItem(R.id.cleanLeftoverFiles).isVisible = f is DownloadsFragment
+                    if (f.isHidden || f.tag?.startsWith(TAB_TAG_PREFIX) != true) return
+                    bindActiveTab(f, attachLiftListeners = true)
                 }
             }
             childLifecycleCallbacks = callbacks
@@ -250,6 +226,39 @@ class SavedMediaFragment : Fragment(), Scrollable, FragmentHost {
                 windowInsets
             }
         }
+    }
+
+    private fun bindActiveTab(fragment: Fragment, attachLiftListeners: Boolean) {
+        val b = _binding ?: return
+        if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
+            fragment.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let { recycler ->
+                b.appBar.setLiftOnScrollTargetView(recycler)
+                b.appBar.isLifted = recycler.canScrollVertically(-1)
+                if (attachLiftListeners) {
+                    recycler.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                        override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                            super.onScrolled(recyclerView, dx, dy)
+                            if (!fragment.isHidden) {
+                                _binding?.appBar?.isLifted = recyclerView.canScrollVertically(-1)
+                            }
+                        }
+                    })
+                    recycler.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                        if (!fragment.isHidden) {
+                            _binding?.appBar?.isLifted = recycler.canScrollVertically(-1)
+                        }
+                    }
+                }
+            }
+        } else {
+            b.appBar.setLiftable(false)
+            b.appBar.background = null
+        }
+        b.sortBar.bindPage(fragment)
+        val isDownloads = fragment is DownloadsFragment
+        b.toolbar.menu.findItem(R.id.importFolders)?.isVisible = isDownloads
+        b.toolbar.menu.findItem(R.id.importFiles)?.isVisible = isDownloads
+        b.toolbar.menu.findItem(R.id.cleanLeftoverFiles)?.isVisible = isDownloads
     }
 
     private fun onSpinnerItemSelected(tabs: List<String>, position: Int): Fragment {
@@ -272,6 +281,7 @@ class SavedMediaFragment : Fragment(), Scrollable, FragmentHost {
             transaction.add(R.id.fragmentContainer, onSpinnerItemSelected(tabs, position), tag)
         } else {
             transaction.show(fragment)
+            bindActiveTab(fragment, attachLiftListeners = false)
         }
         transaction.commit()
         previousItem = position
@@ -290,6 +300,7 @@ class SavedMediaFragment : Fragment(), Scrollable, FragmentHost {
     override fun onDestroyView() {
         childLifecycleCallbacks?.let { childFragmentManager.unregisterFragmentLifecycleCallbacks(it) }
         childLifecycleCallbacks = null
+        _binding?.sortBar?.bindPage(null)
         super.onDestroyView()
         _binding = null
     }

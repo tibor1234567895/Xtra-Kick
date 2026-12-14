@@ -63,10 +63,38 @@ class ChatDialogAnimationTest {
         }
     }
 
-    private fun adapters(animateGifs: Boolean): List<RecyclerView.Adapter<*>> = listOf(
-        MessageClickedChatAdapter(
-            sourceMessages = emptyList(),
-            replyClick = {},
+    @Test
+    fun dialogOnDestroyViewDetachesRecyclerViewAdapterAndClearsAdapterField() {
+        val recyclerView = com.xtrakick.app.ui.view.MaxHeightRecyclerView(RuntimeEnvironment.getApplication())
+        recyclerView.layoutManager = LinearLayoutManager(recyclerView.context)
+        val animation = TestAnimation()
+        val sample = com.xtrakick.app.model.chat.ChatMessage(id = "m1", userLogin = "alice", message = "hi", timestamp = 1000L)
+        val config = adapters(animateGifs = true).filterIsInstance<ReplyClickedChatAdapter>().single().let {
+            org.robolectric.util.ReflectionHelpers.getField<DialogChatRenderConfig>(it, "config")
+        }
+        val adapter = ReplyClickedChatAdapter(listOf(sample), config, sample)
+        recyclerView.adapter = adapter
+        recyclerView.measure(
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.AT_MOST),
+        )
+        recyclerView.layout(0, 0, 400, 400)
+        assertTrue(recyclerView.childCount > 0)
+        val textView = recyclerView.getChildAt(0).findViewById<TextView>(R.id.chatMessageText)
+        val text = SpannableString("emote").apply {
+            setSpan(ImageSpan(animation), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        textView.setText(text, TextView.BufferType.SPANNABLE)
+        animation.start()
+        assertTrue(animation.isRunning)
+
+        // Setting adapter = null (as both dialogs' onDestroyView now do) triggers onDetachedFromRecyclerView.
+        recyclerView.adapter = null
+        org.junit.Assert.assertFalse(animation.isRunning)
+    }
+
+    private fun adapters(animateGifs: Boolean): List<RecyclerView.Adapter<*>> {
+        val config = DialogChatRenderConfig(
             localChatEmotes = emptyList(),
             thirdPartyEmotes = emptyList(),
             globalBadges = emptyList(),
@@ -82,7 +110,6 @@ class ChatDialogAnimationTest {
             redeemedChatMsg = "",
             redeemedNoMsg = "",
             rewardChatMsg = "",
-            replyMessage = "",
             imageClick = { _, _, _, _, _, _, _ -> },
             useRandomColors = false,
             useReadableColors = false,
@@ -113,59 +140,21 @@ class ChatDialogAnimationTest {
             savedLocalBadges = mutableMapOf(),
             savedLocalEmotes = mutableMapOf(),
             loggedInUser = null,
-            selectedMessage = null,
-        ),
-        ReplyClickedChatAdapter(
-            messages = emptyList(),
-            localChatEmotes = emptyList(),
-            thirdPartyEmotes = emptyList(),
-            globalBadges = emptyList(),
-            channelBadges = emptyList(),
-            namePaints = emptyList(),
-            stvBadges = emptyList(),
-            personalEmoteSets = emptyMap(),
-            stvUsers = emptyList(),
-            enableTimestamps = false,
-            timestampFormat = null,
-            firstMsgVisibility = 2,
-            firstChatMsg = "",
-            redeemedChatMsg = "",
-            redeemedNoMsg = "",
-            rewardChatMsg = "",
-            replyMessage = "",
-            imageClick = { _, _, _, _, _, _, _ -> },
-            useRandomColors = false,
-            useReadableColors = false,
-            isLightTheme = false,
-            nameDisplay = null,
-            useBoldNames = false,
-            showNamePaints = false,
-            showStvBadges = false,
-            showKickBadges = false,
-            showPersonalEmotes = false,
-            enableAlternatingLineShadows = false,
-            alternatingLineShadowStrength = 0,
-            showSystemMessageEmotes = false,
-            chatUrl = null,
-            getEmoteBytes = null,
-            fragment = Fragment(),
-            backgroundColor = Color.BLACK,
-            messageTextSize = 14f,
-            emoteSize = 28,
-            badgeSize = 18,
-            emoteQuality = "1",
-            animateGifs = animateGifs,
-            enableOverlayEmotes = false,
-            random = Random(0),
-            userColors = hashMapOf(),
-            savedColors = hashMapOf(),
-            savedLocalChatEmotes = mutableMapOf(),
-            savedLocalBadges = mutableMapOf(),
-            savedLocalEmotes = mutableMapOf(),
-            loggedInUser = null,
-            selectedMessage = null,
-        ),
-    )
+        )
+        return listOf(
+            MessageClickedChatAdapter(
+                sourceMessagesProvider = { emptyList() },
+                config = config,
+                replyClick = {},
+                selectedMessage = null,
+            ),
+            ReplyClickedChatAdapter(
+                sourceMessages = emptyList(),
+                config = config,
+                selectedMessage = null,
+            ),
+        )
+    }
 
     private class TestAnimation : ColorDrawable(Color.WHITE), Animatable {
         private var running = false

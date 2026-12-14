@@ -190,6 +190,7 @@ internal fun playbackControllerConnection(
         if (isOwnApp) {
             add(SessionCommand(PlaybackService.START_STREAM, Bundle.EMPTY))
             add(SessionCommand(PlaybackService.START_VIDEO, Bundle.EMPTY))
+            add(SessionCommand(PlaybackService.RETRY_VOD, Bundle.EMPTY))
             add(SessionCommand(PlaybackService.START_CLIP, Bundle.EMPTY))
             add(SessionCommand(PlaybackService.START_OFFLINE_VIDEO, Bundle.EMPTY))
             add(SessionCommand(PlaybackService.STOP_PLAYBACK, Bundle.EMPTY))
@@ -371,10 +372,10 @@ class PlaybackService : MediaSessionService() {
     @Volatile
     internal var pipDismissedWithBackgroundAudioAtMs = 0L
     private var backgroundPrepareRetryCount = 0
-    private var videoId: Long? = null
     private var currentVideoIdString: String? = null
     private var currentVideoUuid: String? = null
     private var currentVideoRecordId: String? = null
+    private var vodRecovery: VodPlaybackRecovery? = null
     private var rewindChannelLogin: String? = null
     private var rewindStartedAt: String? = null
     internal var pendingVideoRestorePositionMs: Long? = null
@@ -391,11 +392,12 @@ class PlaybackService : MediaSessionService() {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private fun clearCurrentVideo() {
+        vodRecovery?.cancel()
+        vodRecovery = null
         liveRewindRecovery.cancel()
         rewindChannelLogin = null
         rewindStartedAt = null
         pendingVideoRestorePositionMs = null
-        videoId = null
         currentVideoIdString = null
         currentVideoUuid = null
         currentVideoRecordId = null
@@ -439,8 +441,32 @@ class PlaybackService : MediaSessionService() {
 
     private fun recordingMediaSource(uri: String?, metadata: MediaMetadata): HlsMediaSource =
         HlsMediaSource.Factory(DefaultDataSource.Factory(this, buildHttpDataSourceFactory()))
+            .apply { if (vodRecovery != null) setLoadErrorHandlingPolicy(VodLoadErrorHandlingPolicy()) }
             .setPlaylistParserFactory(CustomHlsPlaylistParserFactory())
             .createMediaSource(MediaItem.Builder().setMediaId(uri.orEmpty()).setUri(uri?.toUri()).setMediaMetadata(metadata).build())
+
+    private fun createVodRecovery(player: ExoPlayer, extras: Bundle): VodPlaybackRecovery {
+        val vodId = extras.getString(VOD_ID)
+        val id = currentVideoIdString
+        val uuid = currentVideoUuid
+        val login = extras.getString(CHANNEL_LOGIN)
+        val channelId = extras.getString(CHANNEL_ID)
+        return VodPlaybackRecovery(recoveryScope, resolve = {
+            kickRepository.refreshVodPlaybackUrl(vodId, id, uuid, login, channelId)
+        }, reload = { url ->
+            val currentItem = player.currentMediaItem
+            val canReload = currentItem != null && (
+                player.playbackState == Player.STATE_IDLE ||
+                    (currentItem.mediaId != url && isVodUrlStale(currentItem.mediaId))
+                )
+            if (canReload) {
+                val position = player.currentPosition
+                logBufferDebug("VOD recovery at ${position}ms freshUrl=${url != currentItem.mediaId}")
+                player.setMediaSource(recordingMediaSource(url, player.mediaMetadata), position)
+                player.prepare()
+            }
+        })
+    }
 
     private fun clampVideoRestore(player: Player) {
         val position = pendingVideoRestorePositionMs ?: return
@@ -537,7 +563,7 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun startSavePositionTimerIfNeeded() {
-        val trackable = videoId != null || currentVideoIdString != null || offlineVideoId != null ||
+        val trackable = currentVideoIdString != null || offlineVideoId != null ||
             (isCurrentItemLiveStream && (currentLivestreamId != null || currentStreamStartedAtMs > 0L))
         if (savePositionTimer == null && trackable) {
             savePositionTimer = Timer().apply {
@@ -717,6 +743,9 @@ class PlaybackService : MediaSessionService() {
                 }
 
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (playWhenReady && player.playbackState != Player.STATE_IDLE) {
+                        player.currentMediaItem?.mediaId?.let { vodRecovery?.onResume(it) }
+                    }
                     logBufferDebug(
                         "playWhenReadyChanged playWhenReady=$playWhenReady reason=$reason " +
                             "background=$background"
@@ -744,6 +773,7 @@ class PlaybackService : MediaSessionService() {
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    vodRecovery?.onPlayingChanged(isPlaying)
                     logBufferDebug(
                         "isPlayingChanged isPlaying=$isPlaying " +
                             "background=$background " +
@@ -775,7 +805,17 @@ class PlaybackService : MediaSessionService() {
                     logPlayerError(error)
                     val httpCode = Media3ErrorUtils.httpResponseCode(error)
                     trackPlaybackError(error)
-                    if (httpCode == 404 && videoId == null && offlineVideoId == null) {
+                    if (httpCode == 403 && vodRecovery != null) {
+                        val url = player.currentMediaItem?.mediaId
+                        if (url != null && vodRecovery?.recover(url) == true) return
+                        if (background) {
+                            savePosition()
+                            pauseAllPlayersAndStopSelf()
+                        }
+                        return
+                    }
+                    val isRecording = currentVideoIdString != null || vodRecovery != null || offlineVideoId != null
+                    if (httpCode == 404 && !isRecording) {
                         DiagnosticLogger.w(TAG, "stream 404 terminal error in service, stopping playback")
                         savePosition()
                         clearCurrentLiveStream()
@@ -789,7 +829,7 @@ class PlaybackService : MediaSessionService() {
                         }
                         return
                     }
-                    if (!background && videoId == null && offlineVideoId == null && !Media3ErrorUtils.isBehindLiveWindowError(error)) {
+                    if (!background && !isRecording && !Media3ErrorUtils.isBehindLiveWindowError(error)) {
                         // Foreground live-stream error: the fragment owns recovery (restart,
                         // fresh-URL retry, offline overlay, network-restored restart) via
                         // its still-bound MediaController. But playWhenReady stays true on
@@ -1043,7 +1083,23 @@ class PlaybackService : MediaSessionService() {
                                 }, 5000L)
                                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
                             }
+                            RETRY_VOD -> {
+                                val url = player.currentMediaItem?.mediaId
+                                val recovery = vodRecovery
+                                if (player.playbackState == Player.STATE_IDLE && recovery?.recovering != true) {
+                                    val canRefresh = recovery != null && url != null
+                                    val shouldRefresh = canRefresh && (Media3ErrorUtils.httpResponseCode(player.playerError) == 403 || isVodUrlStale(url))
+                                    if (shouldRefresh) {
+                                        recovery.recover(url, userInitiated = true)
+                                    } else {
+                                        player.prepare()
+                                    }
+                                }
+                                Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                            }
                             START_VIDEO -> {
+                                vodRecovery?.cancel()
+                                vodRecovery = null
                                 liveRewindRecovery.cancel()
                                 pendingVideoRestorePositionMs = null
                                 val uri = customCommand.customExtras.getString(URI)
@@ -1071,7 +1127,6 @@ class PlaybackService : MediaSessionService() {
                                     lastSavedPosition = null
                                 }
                                 clearCurrentLiveStream()
-                                videoId = newId
                                 currentVideoIdString = newIdString
                                 currentVideoUuid = customCommand.customExtras.getString(VIDEO_UUID)
                                 currentVideoRecordId = customCommand.customExtras.getString(VIDEO_RECORD_ID)
@@ -1081,13 +1136,23 @@ class PlaybackService : MediaSessionService() {
                                 offlineVideoId = null
                                 // A new item gets its own full retry budget.
                                 if (backgroundPrepareRetryCount > 0) backgroundPrepareRetryCount = 0
-                                player.setMediaSource(recordingMediaSource(uri, MediaMetadata.Builder()
-                                    .setTitle(title).setArtist(channelName).setArtworkUri(channelLogo?.toUri()).build()))
+                                if (!liveRecording && customCommand.customExtras.getBoolean(KICK_VOD)) {
+                                    vodRecovery = createVodRecovery(player, customCommand.customExtras)
+                                }
+                                val staleUrl = uri?.takeIf { vodRecovery != null && isVodUrlStale(it) }
+                                if (staleUrl != null) player.stop()
+                                val source = recordingMediaSource(uri, MediaMetadata.Builder()
+                                    .setTitle(title).setArtist(channelName).setArtworkUri(channelLogo?.toUri()).build())
+                                if (vodRecovery != null) player.setMediaSource(source, position) else player.setMediaSource(source)
                                 session.player.volume = prefs().getInt(AppConstants.PLAYER_VOLUME, 100) / 100f
                                 session.player.setPlaybackSpeed(prefs().getFloat(AppConstants.PLAYER_SPEED, 1f))
-                                session.player.prepare()
+                                if (staleUrl != null) {
+                                    vodRecovery?.recover(staleUrl)
+                                } else {
+                                    session.player.prepare()
+                                }
                                 session.player.playWhenReady = true
-                                session.player.seekTo(position)
+                                if (vodRecovery == null) session.player.seekTo(position)
                                 pendingVideoRestorePositionMs = position.takeIf { it > 0L }
                                 pendingVideoRestoreIsLive = customCommand.customExtras.getBoolean(LIVE_RECORDING)
                                 clampVideoRestore(session.player)
@@ -1340,6 +1405,7 @@ class PlaybackService : MediaSessionService() {
                                 // chain walker below was already present, used only for logging.
                                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(
                                     RESULT to session.player.playerError?.let { Media3ErrorUtils.httpResponseCode(it) },
+                                    VOD_ERROR_HANDLED to (vodRecovery?.recovering == true || session.player.playerError == null),
                                 )))
                             }
                             GET_MEDIA_PLAYLIST -> {
@@ -1587,6 +1653,7 @@ class PlaybackService : MediaSessionService() {
         private const val TAG = "PlaybackService"
         const val START_STREAM = "startStream"
         const val START_VIDEO = "startVideo"
+        const val RETRY_VOD = "retryVod"
         const val START_CLIP = "startClip"
         const val START_OFFLINE_VIDEO = "startOfflineVideo"
         const val STOP_PLAYBACK = "stopPlayback"
@@ -1628,6 +1695,9 @@ class PlaybackService : MediaSessionService() {
         const val URI = "uri"
         const val VIDEO_ID = "videoId"
         const val VIDEO_ID_STRING = "videoIdString"
+    const val VOD_ID = "vodId"
+    const val KICK_VOD = "kickVod"
+    const val VOD_ERROR_HANDLED = "vodErrorHandled"
         const val VIDEO_UUID = "videoUuid"
         const val VIDEO_RECORD_ID = "videoRecordId"
         const val FORCE_VIDEO_SEEK = "forceVideoSeek"

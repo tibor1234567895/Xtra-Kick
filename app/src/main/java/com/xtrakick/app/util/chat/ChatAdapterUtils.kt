@@ -77,8 +77,6 @@ object ChatAdapterUtils {
     private val KICK_COIL_HEADERS = NetworkHeaders.Builder().apply {
         KICK_CHAT_IMAGE_HEADERS.forEach { (k, v) -> add(k, v) }
     }.build()
-    private val REPLYING_TO_PREFIX_REGEX = Regex("^Replying to\\s+")
-
     private val animatedFrameSchedulers = Collections.synchronizedMap(
         WeakHashMap<View, AnimatedFrameScheduler>()
     )
@@ -650,7 +648,7 @@ object ChatAdapterUtils {
             }
     }
 
-    fun prepareChatMessage(chatMessage: ChatMessage, cacheSignature: Long, enableTimestamps: Boolean, timestampFormat: String?, firstMsgVisibility: Int, firstChatMsg: String, redeemedChatMsg: String, redeemedNoMsg: String, rewardChatMsg: String, replyMessage: String, imageClick: ((String?, String?, String?, Boolean?, Int?, Boolean?, String?) -> Unit)?, useRandomColors: Boolean, random: Random, useReadableColors: Boolean, isLightTheme: Boolean, nameDisplay: String?, useBoldNames: Boolean, showNamePaints: Boolean, namePaints: List<NamePaint>, showStvBadges: Boolean, showKickBadges: Boolean, stvBadges: List<StvBadge>, showPersonalEmotes: Boolean, personalEmoteSets: Map<String, List<Emote>>, stvUsers: List<StvUser>, enableOverlayEmotes: Boolean, showSystemMessageEmotes: Boolean, loggedInUser: String?, chatUrl: String?, getEmoteBytes: ((String, Pair<Long, Int>) -> ByteArray?)?, userColors: HashMap<String, Int>, savedColors: HashMap<String, Int>, localChatEmotes: List<ChatEmote>, thirdPartyEmotes: List<Emote>, globalBadges: List<ChatBadge>, channelBadges: List<ChatBadge>, savedLocalChatEmotes: MutableMap<String, ByteArray>, savedLocalBadges: MutableMap<String, ByteArray>, savedLocalEmotes: MutableMap<String, ByteArray>, context: Context? = null): MessageResult {
+    fun prepareChatMessage(chatMessage: ChatMessage, cacheSignature: Long, enableTimestamps: Boolean, timestampFormat: String?, firstMsgVisibility: Int, firstChatMsg: String, redeemedChatMsg: String, redeemedNoMsg: String, rewardChatMsg: String, imageClick: ((String?, String?, String?, Boolean?, Int?, Boolean?, String?) -> Unit)?, useRandomColors: Boolean, random: Random, useReadableColors: Boolean, isLightTheme: Boolean, nameDisplay: String?, useBoldNames: Boolean, showNamePaints: Boolean, namePaints: List<NamePaint>, showStvBadges: Boolean, showKickBadges: Boolean, stvBadges: List<StvBadge>, showPersonalEmotes: Boolean, personalEmoteSets: Map<String, List<Emote>>, stvUsers: List<StvUser>, enableOverlayEmotes: Boolean, showSystemMessageEmotes: Boolean, loggedInUser: String?, chatUrl: String?, getEmoteBytes: ((String, Pair<Long, Int>) -> ByteArray?)?, userColors: HashMap<String, Int>, savedColors: HashMap<String, Int>, localChatEmotes: List<ChatEmote>, thirdPartyEmotes: List<Emote>, globalBadges: List<ChatBadge>, channelBadges: List<ChatBadge>, savedLocalChatEmotes: MutableMap<String, ByteArray>, savedLocalBadges: MutableMap<String, ByteArray>, savedLocalEmotes: MutableMap<String, ByteArray>, context: Context? = null): MessageResult {
         synchronized(preparedMessages) {
             preparedMessages[chatMessage]?.get(cacheSignature)?.let { return it.copyForBind() }
         }
@@ -666,18 +664,18 @@ object ChatAdapterUtils {
             chatMessage.isReply -> {
                 val replyUser = resolveReplyDisplayName(chatMessage, nameDisplay)
                 val string = if (!replyUser.isNullOrBlank()) {
-                    val rawPrefix = replyMessage.format(replyUser, "")
-                    rawPrefix.replaceFirst(REPLYING_TO_PREFIX_REGEX, "↳ ")
+                    "↳ $replyUser: "
                 } else {
                     "↳ "
                 }
+                val quoteColor = if (isLightTheme) "#595959" else "#B0B0B0"
                 builder.append(string)
-                builder.setSpan(ForegroundColorSpan(getSavedColor("#999999", savedColors, useReadableColors, isLightTheme)), 0, string.length, SPAN_EXCLUSIVE_EXCLUSIVE)
+                builder.setSpan(ForegroundColorSpan(getSavedColor(quoteColor, savedColors, useReadableColors, isLightTheme)), 0, string.length, SPAN_EXCLUSIVE_EXCLUSIVE)
                 builderIndex += string.length
                 val message = chatMessage.reply?.message
                 if (message != null) {
                     builder.append(message)
-                    builder.setSpan(ForegroundColorSpan(getSavedColor("#999999", savedColors, useReadableColors, isLightTheme)), builderIndex, builderIndex + message.length, SPAN_EXCLUSIVE_EXCLUSIVE)
+                    builder.setSpan(ForegroundColorSpan(getSavedColor(quoteColor, savedColors, useReadableColors, isLightTheme)), builderIndex, builderIndex + message.length, SPAN_EXCLUSIVE_EXCLUSIVE)
                     val replySourceMessage = chatMessage.replyParent?.takeIf { it.message == message } ?: chatMessage
                     prepareEmotes(replySourceMessage, message, builder, builderIndex, images, null, enableOverlayEmotes, useBoldNames, loggedInUser, chatUrl, getEmoteBytes, localChatEmotes, showPersonalEmotes, personalEmoteSets, null, thirdPartyEmotes, savedLocalChatEmotes, savedLocalEmotes)
                     builderIndex = builder.length

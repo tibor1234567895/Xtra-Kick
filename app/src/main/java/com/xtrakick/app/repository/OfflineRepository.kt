@@ -132,8 +132,8 @@ class OfflineRepository @Inject constructor(
         videosDao.updateImportedChatMetadata(video.id, video.channelId, video.channelLogin, video.channelName, video.chatUrl, video.gameId, video.gameName, video.gameSlug, video.name, video.uploadDate, video.videoId)
     }
 
-    suspend fun resetChatProgress(video: OfflineVideo) = withContext(Dispatchers.IO) {
-        videosDao.resetChatProgress(video.id, video.chatBytes, video.chatOffsetSeconds, video.chatProgress, video.status)
+    suspend fun resetChatProgress(id: Int) = withContext(Dispatchers.IO) {
+        videosDao.resetChatProgress(id, OfflineVideo.STATUS_PENDING)
     }
 
     suspend fun updateSourceRange(video: OfflineVideo) = withContext(Dispatchers.IO) {
@@ -156,12 +156,21 @@ class OfflineRepository @Inject constructor(
         videosDao.updateUrl(video.id, video.url)
     }
 
+    suspend fun commitChat(video: OfflineVideo, url: String, bytes: Long, total: Int) = withContext(Dispatchers.IO) {
+        check(videosDao.commitChat(video.id, video.chatUrl, url, bytes, total) == 1)
+        video.chatUrl = url
+        video.chatBytes = bytes
+        video.chatOffsetSeconds = 0
+        video.maxChatProgress = total
+        video.chatProgress = total
+    }
+
     suspend fun updateChatProgress(video: OfflineVideo) = withContext(Dispatchers.IO) {
         videosDao.updateChatProgress(video.id, video.chatProgress)
     }
 
-    suspend fun updateChatLocation(video: OfflineVideo) = withContext(Dispatchers.IO) {
-        videosDao.updateChatLocation(video.id, video.chatUrl, video.maxChatProgress)
+    suspend fun updateChatTotal(video: OfflineVideo) = withContext(Dispatchers.IO) {
+        videosDao.updateChatTotal(video.id, video.maxChatProgress)
     }
 
     suspend fun updateChatDownloadProgress(video: OfflineVideo) = withContext(Dispatchers.IO) {

@@ -37,7 +37,6 @@ import androidx.navigation.fragment.findNavController
 import androidx.navigation.fragment.navArgs
 import androidx.navigation.ui.AppBarConfiguration
 import androidx.navigation.ui.setupWithNavController
-import androidx.viewpager2.widget.ViewPager2
 import coil3.imageLoader
 import coil3.asImage
 import coil3.request.ImageRequest
@@ -71,6 +70,7 @@ import com.google.android.material.appbar.CollapsingToolbarLayout
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.tabs.TabLayout
 import com.google.android.material.tabs.TabLayoutMediator
+import com.xtrakick.app.ui.common.observeSortPage
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -504,43 +504,25 @@ class ChannelPagerFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                 appBar.background = null
                 collapsingToolbar.setContentScrimColor(MaterialColors.getColor(collapsingToolbar, com.google.android.material.R.attr.colorSurface))
             }
-            viewPager.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
-                private val layoutParams = collapsingToolbar.layoutParams as AppBarLayout.LayoutParams
-                private val originalScrollFlags = layoutParams.scrollFlags
-
-                override fun onPageSelected(position: Int) {
-                    layoutParams.scrollFlags = if (tabs.getOrNull(position) != "3") {
-                        originalScrollFlags
-                    } else {
-                        appBar.setExpanded(false, isResumed)
-                        appBar.background = null
-                        AppBarLayout.LayoutParams.SCROLL_FLAG_SCROLL or AppBarLayout.LayoutParams.SCROLL_FLAG_EXIT_UNTIL_COLLAPSED
-                    }
-                    viewPager.doOnLayout {
-                        childFragmentManager.findFragmentByTag("f${position}").let { fragment ->
-                            if (fragment is Sortable) {
-                                fragment.setupSortBar(sortBar)
-                                sortBar.root.doOnLayout {
-                                    toolbarContainer.layoutParams = (toolbarContainer.layoutParams as CollapsingToolbarLayout.LayoutParams).apply { bottomMargin = toolbarContainer2.height }
-                                    val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
-                                    toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
-                                    collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
-                                    if (tabs.getOrNull(viewPager.currentItem) == "3") appBar.setExpanded(false, false)
-                                }
-                            } else {
-                                sortBar.root.visibility = View.GONE
-                                toolbarContainer2.doOnLayout {
-                                    toolbarContainer.layoutParams = (toolbarContainer.layoutParams as CollapsingToolbarLayout.LayoutParams).apply { bottomMargin = toolbarContainer2.height }
-                                    val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
-                                    toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
-                                    collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
-                                    if (tabs.getOrNull(viewPager.currentItem) == "3") appBar.setExpanded(false, false)
-                                }
-                            }
-                        }
-                    }
+            val layoutParams = collapsingToolbar.layoutParams as AppBarLayout.LayoutParams
+            val originalScrollFlags = layoutParams.scrollFlags
+            observeSortPage(viewPager, sortBar) { fragment ->
+                layoutParams.scrollFlags = if (tabs.getOrNull(viewPager.currentItem) != "3") {
+                    originalScrollFlags
+                } else {
+                    appBar.setExpanded(false, isResumed)
+                    appBar.background = null
+                    AppBarLayout.LayoutParams.SCROLL_FLAG_SCROLL or AppBarLayout.LayoutParams.SCROLL_FLAG_EXIT_UNTIL_COLLAPSED
                 }
-            })
+                val anchor = if (fragment is Sortable) sortBar.root else toolbarContainer2
+                anchor.doOnLayout {
+                    toolbarContainer.layoutParams = (toolbarContainer.layoutParams as CollapsingToolbarLayout.LayoutParams).apply { bottomMargin = toolbarContainer2.height }
+                    val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
+                    toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
+                    collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
+                    if (tabs.getOrNull(viewPager.currentItem) == "3") appBar.setExpanded(false, false)
+                }
+            }
             if (firstLaunch) {
                 val defaultItem = tabList.find { it.split(':')[1] != "0" }?.split(':')[0] ?: "1"
                 viewPager.setCurrentItem(

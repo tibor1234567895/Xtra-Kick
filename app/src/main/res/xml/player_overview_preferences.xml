@@ -6,7 +6,7 @@
         app:iconSpaceReserved="false" />
 
     <ListPreference
-        android:defaultValue="saved"
+        android:defaultValue="1080p60"
         android:entries="@array/playerQualityEntries"
         android:entryValues="@array/playerQualityValues"
         android:key="player_defaultquality"
@@ -16,7 +16,7 @@
         app:singleLineTitle="false" />
 
     <ListPreference
-        android:defaultValue="saved"
+        android:defaultValue="1080p60"
         android:entries="@array/playerQualityEntries"
         android:entryValues="@array/playerQualityValues"
         android:key="player_default_cellular_quality"

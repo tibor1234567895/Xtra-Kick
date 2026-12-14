@@ -196,10 +196,45 @@ class Media3FragmentTest {
         target.networkMonitor = com.xtrakick.app.util.NetworkMonitor(appContext)
     }
 
+    @Test fun playAfterVodErrorRequestsServiceRetryInsteadOfPreparingRejectedUrl() {
+        attachForModeChanges()
+        ReflectionHelpers.setField(fragment, "componentContext", android.content.ContextWrapper(appContext))
+        ReflectionHelpers.setField(fragment, "videoType", "video")
+        playback.error = androidx.media3.common.PlaybackException(
+            "Forbidden", null, androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+        )
+        fragment.playPause()
+        assertEquals(PlaybackService.RETRY_VOD, playback.commands.single().customAction)
+        assertEquals(0, playback.prepares)
+        assertTrue(playback.playRequested)
+        fragment.playPause()
+        assertFalse(playback.playRequested)
+        assertEquals(1, playback.commands.size)
+    }
+
+    @Test fun pauseDuringVodRecoveryDoesNotPrepareTheRejectedUrl() {
+        attachForModeChanges()
+        ReflectionHelpers.setField(fragment, "componentContext", android.content.ContextWrapper(appContext))
+        ReflectionHelpers.setField(fragment, "videoType", "video")
+        ReflectionHelpers.setField(fragment, "vodRecovering", true)
+        fragment.playPause()
+        assertFalse(playback.playRequested)
+        fragment.playPause()
+        assertTrue(playback.playRequested)
+        assertEquals(0, playback.prepares)
+        ReflectionHelpers.setField(fragment, "vodRecovering", false)
+        fragment.playPause()
+        assertTrue(playback.playRequested)
+        assertEquals(1, playback.prepares)
+    }
+
     @Test fun explicitVodSeekAndUuidAreSentOnceAndDoNotAffectQualityChanges() {
         attachForModeChanges()
+        ReflectionHelpers.setField(fragment, "videoType", "video")
         fragment.arguments = Bundle().apply {
             putString("videoId", "123")
+            putString("vodId", "ingestion-id")
+            putString("channelId", "789")
             putString("videoUuid", "video-uuid")
             putString("videoRecordId", "456")
         }
@@ -207,6 +242,9 @@ class Media3FragmentTest {
         fragment.startVideo("https://stream.kick.com/vod/master.m3u8", 0L, true)
         val first = playback.commands.last { it.customAction == PlaybackService.START_VIDEO }.customExtras
         assertTrue(first.getBoolean(PlaybackService.FORCE_VIDEO_SEEK))
+        assertTrue(first.getBoolean(PlaybackService.KICK_VOD))
+        assertEquals("ingestion-id", first.getString(PlaybackService.VOD_ID))
+        assertEquals("789", first.getString(PlaybackService.CHANNEL_ID))
         assertEquals("video-uuid", first.getString(PlaybackService.VIDEO_UUID))
         assertEquals("456", first.getString(PlaybackService.VIDEO_RECORD_ID))
         assertEquals(0L, first.getLong(PlaybackService.PLAYBACK_POSITION))
@@ -392,6 +430,7 @@ class Media3FragmentTest {
         fragment.startVideo("https://stream.kick.com/vod/master.m3u8", 120_000L, true)
 
         val startVideo = playback.commands.last { it.customAction == PlaybackService.START_VIDEO }.customExtras
+        assertFalse(startVideo.getBoolean(PlaybackService.KICK_VOD))
         assertEquals("136551024", startVideo.getString(PlaybackService.VIDEO_ID_STRING))
         assertEquals(136551024L, startVideo.getLong(PlaybackService.VIDEO_ID))
 
@@ -416,11 +455,38 @@ class Media3FragmentTest {
         assertEquals(420_000L, saved)
     }
 
+    @Test
+    fun staleKickVodStartSetsVodRecoveringAndBlocksPrematurePrepareOnPlayTap() {
+        attachForModeChanges()
+        ReflectionHelpers.setField(fragment, "videoType", "video")
+        fragment.arguments = Bundle().apply {
+            putString("channelLogin", "alpha")
+            putString("videoId", "136551024")
+        }
+        playback.state = androidx.media3.common.Player.STATE_IDLE
+        playback.error = null
+        playback.playRequested = false
+
+        val expiredUrl = "https://stream.kick.com/vod/master.m3u8?token=eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig"
+        fragment.startVideo(expiredUrl, 30_000L, true)
+        assertTrue(ReflectionHelpers.getField<Boolean>(fragment, "vodRecovering"))
+
+        // Tapping Play while stale-URL recovery is in flight must not call player.prepare() on the stale URL.
+        fragment.playPause()
+        assertEquals(0, playback.prepares)
+    }
+
     @Implements(MediaController::class, isInAndroidSdk = false)
     class RecordingController {
         var playRequested = true
+        var error: androidx.media3.common.PlaybackException? = null
+
+        @Implementation
+        fun getPlayerError() = error
+
         var state = androidx.media3.common.Player.STATE_IDLE
         var defaultSeeks = 0
+        var prepares = 0
         var stops = 0
         var tracks = androidx.media3.common.TrackSelectionParameters.DEFAULT
         val commands = mutableListOf<SessionCommand>()
@@ -445,6 +511,9 @@ class Media3FragmentTest {
 
         @Implementation
         fun stop() { stops++; playRequested = false }
+
+        @Implementation
+        fun prepare() { prepares++ }
 
         @Implementation
         fun play() { playRequested = true }

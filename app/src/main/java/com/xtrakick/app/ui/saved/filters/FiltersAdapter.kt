@@ -29,6 +29,8 @@ class FiltersAdapter(
 
         override fun areContentsTheSame(oldItem: SavedFilter, newItem: SavedFilter): Boolean =
             oldItem.gameId == newItem.gameId &&
+                    oldItem.gameSlug == newItem.gameSlug &&
+                    oldItem.gameName == newItem.gameName &&
                     oldItem.tags == newItem.tags &&
                     oldItem.languages == newItem.languages
     }) {
@@ -50,6 +52,8 @@ class FiltersAdapter(
             with(binding) {
                 if (item != null) {
                     val context = fragment.requireContext()
+                    val tagsList = item.tags?.takeIf { it.isNotBlank() }?.split(',').orEmpty()
+                    val languagesList = item.languages?.takeIf { it.isNotBlank() }?.split(',').orEmpty()
                     root.setOnClickListener {
                         if (item.gameId != null || item.gameSlug != null || item.gameName != null) {
                             val resolvedSlug = KickApiHelper.resolveEffectiveCategorySlug(item.gameSlug, item.gameName)
@@ -60,24 +64,24 @@ class FiltersAdapter(
                                         gameId = resolvedId,
                                         gameSlug = resolvedSlug,
                                         gameName = item.gameName,
-                                        tags = item.tags?.split(',')?.toTypedArray(),
-                                        languages = item.languages?.split(',')?.toTypedArray()
+                                        tags = tagsList.toTypedArray(),
+                                        languages = languagesList.toTypedArray()
                                     )
                                 } else {
                                     GameMediaFragmentDirections.actionGlobalGameMediaFragment(
                                         gameId = resolvedId,
                                         gameSlug = resolvedSlug,
                                         gameName = item.gameName,
-                                        tags = item.tags?.split(',')?.toTypedArray(),
-                                        languages = item.languages?.split(',')?.toTypedArray()
+                                        tags = tagsList.toTypedArray(),
+                                        languages = languagesList.toTypedArray()
                                     )
                                 }
                             )
                         } else {
                             fragment.findNavController().navigate(
                                 TopStreamsFragmentDirections.actionGlobalTopFragment(
-                                    tags = item.tags?.split(',')?.toTypedArray(),
-                                    languages = item.languages?.split(',')?.toTypedArray()
+                                    tags = tagsList.toTypedArray(),
+                                    languages = languagesList.toTypedArray()
                                 )
                             )
                         }
@@ -90,17 +94,15 @@ class FiltersAdapter(
                     } else {
                         gameName.visibility = View.GONE
                     }
-                    if (item.tags != null) {
-                        val list = item.tags.split(',')
+                    if (tagsList.isNotEmpty()) {
                         tags.visibility = View.VISIBLE
-                        tags.text = context.resources.getQuantityString(R.plurals.tags, list.size, list.joinToString())
+                        tags.text = context.resources.getQuantityString(R.plurals.tags, tagsList.size, tagsList.joinToString())
                     } else {
                         tags.visibility = View.GONE
                     }
-                    if (item.languages != null) {
-                        val list = item.languages.split(',')
+                    if (languagesList.isNotEmpty()) {
                         languages.visibility = View.VISIBLE
-                        languages.text = context.resources.getQuantityString(R.plurals.languages, list.size, list.joinToString())
+                        languages.text = context.resources.getQuantityString(R.plurals.languages, languagesList.size, languagesList.joinToString())
                     } else {
                         languages.visibility = View.GONE
                     }

@@ -16,7 +16,6 @@ import com.xtrakick.app.R
 import com.xtrakick.app.databinding.FragmentMediaBinding
 import com.xtrakick.app.ui.common.FragmentHost
 import com.xtrakick.app.ui.common.Scrollable
-import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.following.channels.FollowedChannelsFragment
 import com.xtrakick.app.ui.following.games.FollowedGamesFragment
 import com.xtrakick.app.ui.following.streams.FollowedStreamsFragment
@@ -33,13 +32,16 @@ import com.google.android.material.textfield.MaterialAutoCompleteTextView
 import com.xtrakick.app.ui.notifications.NotificationChannelsFragmentDirections
 import android.graphics.Color
 import androidx.appcompat.content.res.AppCompatResources
+import androidx.lifecycle.DefaultLifecycleObserver
 import com.google.android.material.color.MaterialColors
 import com.xtrakick.app.repository.KickRewardsPolicy
 import com.xtrakick.app.repository.KickRewardsRepository
+import com.xtrakick.app.ui.common.bindPage
 import com.xtrakick.app.util.AuthStateHelper
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
@@ -195,8 +197,9 @@ class FollowMediaFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
                     setText(adapter.getItem(previousItem).toString(), false)
                 }
             }
-            childFragmentManager.registerFragmentLifecycleCallbacks(object : FragmentManager.FragmentLifecycleCallbacks() {
+            val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
                 override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, savedInstanceState: Bundle?) {
+                    if (f.isHidden || f.tag?.startsWith(TAB_TAG_PREFIX) != true) return
                     if (requireContext().prefs().getBoolean(AppConstants.UI_THEME_APPBAR_LIFT, true)) {
                         f.view?.findViewById<RecyclerView>(R.id.recyclerView)?.let {
                             appBar.setLiftOnScrollTargetView(it)
@@ -216,7 +219,14 @@ class FollowMediaFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
                     }
                     syncSortBar(f)
                 }
-            }, false)
+            }
+            childFragmentManager.registerFragmentLifecycleCallbacks(callbacks, false)
+            viewLifecycleOwner.lifecycle.addObserver(object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    childFragmentManager.unregisterFragmentLifecycleCallbacks(callbacks)
+                    sortBar.bindPage(null)
+                }
+            })
             ViewCompat.setOnApplyWindowInsetsListener(view) { _, windowInsets ->
                 val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
                 toolbar.updateLayoutParams<ViewGroup.MarginLayoutParams> {
@@ -256,11 +266,7 @@ class FollowMediaFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
 
     private fun syncSortBar(fragment: Fragment) {
         val sortBar = _binding?.sortBar ?: return
-        if (fragment is Sortable) {
-            fragment.setupSortBar(sortBar)
-        } else {
-            sortBar.root.visibility = View.GONE
-        }
+        sortBar.bindPage(fragment)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

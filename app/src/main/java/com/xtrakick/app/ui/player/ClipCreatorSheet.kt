@@ -18,8 +18,12 @@ import android.widget.SeekBar
 import android.widget.Toast
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
+import androidx.fragment.app.viewModels
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -33,6 +37,8 @@ import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.KickClipApi
 import com.xtrakick.app.util.bundleOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -70,6 +76,20 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
     private val binding get() = _binding!!
     private var previewPlayer: ExoPlayer? = null
 
+    class Session : ViewModel() {
+        var initial: Deferred<KickClipApi.TemporaryClip>? = null
+        var saving: Deferred<KickClipApi.FinalizedClip>? = null
+        var start = 0
+        var duration = 0
+        var state: Bundle? = null
+    }
+
+    private val session by viewModels<Session>()
+    private var resumePreview = true
+    private var restoredPosition: Long? = null
+    private var previewSource: String? = null
+    private var finalizedClip: KickClipApi.FinalizedClip? = null
+    private var saveLabel: CharSequence? = null
     private var channelLogin: String = ""
     private var clipId: String? = null
     private var sourceDuration = KickClipApi.CLIP_DEFAULT_LENGTH_SECONDS
@@ -115,12 +135,94 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
 
         binding.clipCloseButton.setOnClickListener { dismiss() }
         binding.clipCancelButton.setOnClickListener { dismiss() }
+        binding.clipTitleInput.doAfterTextChanged {
+            if (!previewErrorActive) {
+                _binding?.clipTitleLayout?.error = null
+            }
+        }
 
         channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN).orEmpty()
-        initiateClip(channelLogin)
+        val saved = savedInstanceState ?: session.state
+        saved?.getString("title")?.let { binding.clipTitleInput.setText(it) }
+        val source = saved?.getString("source")
+        if (saved != null && source != null && saved.getString("clip") != null) {
+            clipId = saved.getString("clip")
+            sourceDuration = saved.getInt("duration")
+            previousLow = saved.getFloat("low")
+            previousHigh = saved.getFloat("high")
+            restoredPosition = if (saved.containsKey("position")) saved.getLong("position") else null
+            resumePreview = saved.getBoolean("playing")
+            isMuted = saved.getBoolean("muted")
+            setupEditorUi(source)
+            if (session.saving != null) {
+                observeSave()
+            } else if (saved.containsKey("resultId")) {
+                showSuccessScreen(
+                    KickClipApi.FinalizedClip(
+                        saved.getString("resultId").orEmpty(),
+                        saved.getString("resultTitle").orEmpty(),
+                        saved.getString("resultUrl").orEmpty(),
+                        channelLogin,
+                    ),
+                    previousLow.toInt(),
+                    (previousHigh - previousLow).toInt(),
+                    restoring = true,
+                )
+            } else {
+                setSaving(false)
+                if (saved.getBoolean("saving")) {
+                    binding.clipTitleLayout.error = getString(R.string.clip_save_uncertain)
+                }
+            }
+        } else {
+            initiateClip(channelLogin)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (resumePreview) previewPlayer?.playWhenReady = true
+    }
+
+    private fun capture(out: Bundle) {
+        val currentBinding = _binding
+        if (currentBinding == null) {
+            session.state?.let(out::putAll)
+            return
+        }
+        out.putString("title", currentBinding.clipTitleInput.text.toString())
+        val currentClipId = clipId
+        val currentSource = previewSource
+        if (currentClipId != null || currentSource != null || finalizedClip != null) {
+            out.putString("clip", currentClipId)
+            out.putString("source", currentSource)
+            out.putInt("duration", sourceDuration)
+            out.putFloat("low", previousLow)
+            out.putFloat("high", previousHigh)
+            out.putBoolean("muted", isMuted)
+            val player = previewPlayer
+            if (player != null) {
+                out.putLong("position", player.currentPosition)
+                out.putBoolean("playing", if (isResumed) player.playWhenReady else resumePreview)
+            } else {
+                out.putBoolean("playing", resumePreview)
+            }
+            out.putBoolean("saving", session.saving != null)
+            finalizedClip?.let {
+                out.putString("resultId", it.id)
+                out.putString("resultTitle", it.title)
+                out.putString("resultUrl", it.clipUrl)
+            }
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        capture(outState)
+        super.onSaveInstanceState(outState)
     }
 
     private fun initiateClip(channelLogin: String) {
+        if (saveLabel == null) saveLabel = binding.clipSaveButton.text
         binding.clipLoadingContainer.visibility = View.VISIBLE
         binding.clipContentContainer.visibility = View.GONE
 
@@ -144,18 +246,19 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
 
                 if (vodId.isNullOrBlank()) {
                     DiagnosticLogger.w("ClipCreatorSheet", "No vod_id found (direct=$directVodId, channel=$channelLogin)")
-                    Toast.makeText(requireContext(), R.string.clip_creation_vod_unavailable, Toast.LENGTH_LONG).show()
-                    dismiss()
+                    showInitiationFailure(R.string.clip_creation_vod_unavailable)
                     return@launch
                 }
 
                 DiagnosticLogger.i("ClipCreatorSheet", "Initiating clip for vodId: $vodId at pos: $positionSeconds")
-                val temporaryClip = vm.initiateKickClip(vodId, positionSeconds)
+                val initial = session.initial ?: session.viewModelScope.async {
+                    vm.initiateKickClip(vodId, positionSeconds)
+                }.also { session.initial = it }
+                val temporaryClip = initial.await()
                 val previewUrl = temporaryClip.previewUrl?.takeIf { it.isNotBlank() }
                 if (previewUrl == null) {
                     DiagnosticLogger.w("ClipCreatorSheet", "Clip initiate returned no preview_url")
-                    Toast.makeText(requireContext(), R.string.clip_creation_failed, Toast.LENGTH_LONG).show()
-                    dismiss()
+                    showInitiationFailure(R.string.clip_creation_failed)
                     return@launch
                 }
 
@@ -177,16 +280,43 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
             } catch (e: Exception) {
                 DiagnosticLogger.w("ClipCreatorSheet", "Clip initiate failed: ${e.message}")
                 if (isAdded) {
-                    Toast.makeText(requireContext(), R.string.clip_creation_failed, Toast.LENGTH_LONG).show()
-                    dismiss()
+                    showInitiationFailure(R.string.clip_creation_failed)
                 }
             }
         }
     }
 
+    private var previewErrorActive = false
+
+    private fun showInitiationFailure(message: Int) {
+        val b = _binding ?: return
+        Toast.makeText(requireContext(), message, Toast.LENGTH_LONG).show()
+        if (b.clipTitleInput.text.isNullOrBlank()) {
+            dismissAllowingStateLoss()
+            return
+        }
+        session.initial = null
+        previewErrorActive = false
+        b.clipLoadingContainer.isVisible = false
+        b.clipPreviewCard.isVisible = false
+        b.clipPlaybackControlsRow.isVisible = false
+        b.clipTimeline.isVisible = false
+        b.clipRangeLabel.isVisible = false
+        b.clipContentContainer.isVisible = true
+        b.clipSaveButton.setText(R.string.retry)
+        b.clipSaveButton.setOnClickListener { initiateClip(channelLogin) }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun setupEditorUi(previewUrl: String) {
         val b = _binding ?: return
+        previewSource = previewUrl
+        previewErrorActive = false
+        b.clipPlaybackControlsRow.isVisible = true
+        b.clipTimeline.isVisible = true
+        b.clipRangeLabel.isVisible = true
+        if (saveLabel == null) saveLabel = b.clipSaveButton.text
+        b.clipSaveButton.text = saveLabel
         b.clipLoadingContainer.visibility = View.GONE
         b.clipPreviewCard.visibility = View.VISIBLE
         b.clipContentContainer.visibility = View.VISIBLE
@@ -299,7 +429,6 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
         }
 
         b.clipSaveButton.setOnClickListener { saveClip() }
-        b.clipTitleInput.doAfterTextChanged { b.clipTitleLayout.error = null }
 
         // 6. Responsive ExoPlayer Configuration
         val loadControl = DefaultLoadControl.Builder()
@@ -316,7 +445,32 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
             .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .build().apply {
                 b.clipPreview.player = this
+                volume = if (isMuted) 0f else 1f
+                updateMuteButton()
                 addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) {
+                        val current = _binding ?: return
+                        current.clipBufferingIndicator.isVisible = false
+                        if (session.saving != null) return
+                        previewErrorActive = true
+                        current.clipTitleLayout.error = getString(R.string.clip_preview_unavailable)
+                        current.clipSaveButton.setText(R.string.retry)
+                        current.clipSaveButton.setOnClickListener {
+                            val title = current.clipTitleInput.text.toString()
+                            current.clipPreview.player = null
+                            previewPlayer?.release()
+                            previewPlayer = null
+                            current.root.removeCallbacks(progressPoller)
+                            session.initial = null
+                            clipId = null
+                            previewSource = null
+                            previewErrorActive = false
+                            current.clipTitleInput.setText(title)
+                            current.clipTitleLayout.error = null
+                            current.clipSaveButton.text = saveLabel
+                            initiateClip(channelLogin)
+                        }
+                    }
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         val curB = _binding ?: return
                         val isBuffering = (playbackState == Player.STATE_BUFFERING)
@@ -326,7 +480,6 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
                         }
                         if (playbackState == Player.STATE_ENDED) {
                             seekTo((previousLow * 1000L).toLong())
-                            playWhenReady = true
                         }
                     }
 
@@ -345,10 +498,11 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
                     }
                 })
                 setMediaItem(MediaItem.fromUri(previewUrl))
-                seekTo((previousLow * 1000L).toLong())
+                seekTo(restoredPosition ?: (previousLow * 1000L).toLong())
+                restoredPosition = null
                 prepare()
-                playWhenReady = true
-                updatePlayPauseUi(true)
+                playWhenReady = resumePreview && isResumed
+                updatePlayPauseUi(playWhenReady)
             }
     }
 
@@ -359,6 +513,7 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
 
         curB.clipPlayPauseButton.setImageResource(iconRes)
         curB.clipPlayPauseButton.contentDescription = contentDesc
+        curB.clipCenterPlayPause.contentDescription = contentDesc
         curB.clipSuccessPlayPause.setImageResource(iconRes)
         curB.clipSuccessPlayPause.contentDescription = contentDesc
 
@@ -445,6 +600,10 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
         val player = previewPlayer ?: return
         isMuted = !isMuted
         player.volume = if (isMuted) 0f else 1f
+        updateMuteButton()
+    }
+
+    private fun updateMuteButton() {
         val b = _binding ?: return
         if (isMuted) {
             b.clipMuteButton.setImageResource(R.drawable.ic_volume_off)
@@ -499,37 +658,69 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
             start = maxOf(0, sourceDuration - duration)
         }
         val title = KickClipApi.clampTitle(rawTitle)
-        b.clipSaveProgress.isVisible = true
-        b.clipSaveButton.isEnabled = false
-        b.clipCancelButton.isEnabled = false
-        (parentFragment as? PlayerFragment)?.saveClip(
-            clipId = id,
-            title = title,
-            startSeconds = start,
-            durationSeconds = duration,
-            channelLogin = channelLogin,
-        ) { finalized ->
-            val curBinding = _binding ?: return@saveClip
-            curBinding.clipSaveProgress.isVisible = false
-            if (finalized != null) {
-                showSuccessScreen(finalized, start, duration)
-            } else {
+        val vm = (parentFragment as? PlayerFragment)?.getPlayerViewModel() ?: return
+        if (session.saving != null) return
+        session.start = start
+        session.duration = duration
+        val login = channelLogin
+        session.saving = session.viewModelScope.async {
+            vm.finalizeKickClip(id, title, start, duration, login)
+        }
+        observeSave()
+    }
+
+    private fun observeSave() {
+        val task = session.saving ?: return
+        setSaving(true)
+        viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                val result = task.await()
+                session.saving = null
+                setSaving(false)
+                showSuccessScreen(result, session.start, session.duration)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("ClipCreatorSheet", "Clip save failed", e)
+                session.saving = null
+                setSaving(false)
                 Toast.makeText(requireContext(), R.string.clip_creation_failed, Toast.LENGTH_LONG).show()
-                curBinding.clipSaveButton.isEnabled = true
-                curBinding.clipCancelButton.isEnabled = true
             }
         }
     }
 
-    private fun showSuccessScreen(finalized: KickClipApi.FinalizedClip, start: Int, duration: Int) {
+    private fun setSaving(saving: Boolean) {
+        isCancelable = !saving
+        dialog?.setCanceledOnTouchOutside(!saving)
+        binding.clipSaveProgress.isVisible = saving
+        binding.clipSaveButton.isEnabled = !saving
+        binding.clipCancelButton.isEnabled = !saving
+        binding.clipCloseButton.isEnabled = !saving
+        binding.clipTitleInput.isEnabled = !saving
+        if (saving) isUserScrubbing = false
+        binding.clipTimeline.isEnabled = !saving
+        binding.clipSetStartButton.isEnabled = !saving
+        binding.clipSetEndButton.isEnabled = !saving
+    }
+
+    private fun showSuccessScreen(
+        finalized: KickClipApi.FinalizedClip,
+        start: Int,
+        duration: Int,
+        restoring: Boolean = false,
+    ) {
+        finalizedClip = finalized
         val b = _binding ?: return
 
         // 1. Confine preview player to loop only the cut clip
         previousLow = start.toFloat()
         previousHigh = (start + duration).toFloat()
         isLoopSeeking = false
-        previewPlayer?.seekTo((previousLow * 1000L).toLong())
-        previewPlayer?.playWhenReady = true
+        if (!restoring) {
+            previewPlayer?.seekTo((previousLow * 1000L).toLong())
+            resumePreview = true
+        }
+        previewPlayer?.playWhenReady = resumePreview && isResumed
 
         // 2. Transition views
         b.clipHeaderTitle.text = getString(R.string.clip_created)
@@ -546,6 +737,9 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
         b.clipSuccessCurrentTime.text = DateUtils.formatElapsedTime(0L)
         b.clipSuccessTotalTime.text = DateUtils.formatElapsedTime(duration.toLong())
         b.clipSuccessSeekBar.progress = 0
+        if (restoring) {
+            previewPlayer?.let { updateScrubberUi(it.currentPosition / 1000f) }
+        }
 
         // 4. Wire Scrubber & Controls
         b.clipSuccessPlayPause.setOnClickListener { togglePlayPause() }
@@ -570,7 +764,6 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
                 val targetSec = previousLow + relativeSec
                 performThrottledSeek((targetSec * 1000L).toLong(), isFinal = true)
                 isUserScrubbing = false
-                previewPlayer?.play()
             }
         })
 
@@ -600,17 +793,19 @@ class ClipCreatorSheet : BottomSheetDialogFragment() {
 
     override fun onPause() {
         super.onPause()
+        resumePreview = previewPlayer?.playWhenReady ?: resumePreview
         previewPlayer?.playWhenReady = false
     }
 
     override fun onDismiss(dialog: android.content.DialogInterface) {
         super.onDismiss(dialog)
-        if (shouldResumeLiveStreamOnDismiss) {
+        if (shouldResumeLiveStreamOnDismiss && activity?.isChangingConfigurations != true) {
             (parentFragment as? PlayerFragment)?.resumePlaybackAfterOverlay()
         }
     }
 
     override fun onDestroyView() {
+        session.state = Bundle().also(::capture)
         super.onDestroyView()
         _binding?.root?.removeCallbacks(progressPoller)
         previewPlayer?.release()

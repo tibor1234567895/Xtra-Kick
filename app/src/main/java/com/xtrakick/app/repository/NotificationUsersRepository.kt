@@ -227,7 +227,7 @@ class NotificationUsersRepository @Inject constructor(
         missing.size
     }
 
-    suspend fun disableNotificationsForChannel(candidateKeys: Collection<String?>) = withContext(Dispatchers.IO) {
+    suspend fun disableNotificationsForChannel(candidateKeys: Collection<String?>, syncFcm: Boolean = true) = withContext(Dispatchers.IO) {
         val initialKeys = candidateKeys.mapNotNull { it?.trim()?.takeIf { k -> k.isNotBlank() } }.toSet()
         if (initialKeys.isEmpty()) return@withContext
 
@@ -236,7 +236,9 @@ class NotificationUsersRepository @Inject constructor(
             notificationUsersDao.deleteByKeys(allKeys.toList())
         }
         notificationUsersDao.deleteByKeys(initialKeys.toList())
-        runCatching { fcmSyncManager.get().syncSubscriptions() }
+        if (syncFcm) {
+            val _ = runCatching { fcmSyncManager.get().syncSubscriptions() }
+        }
     }
 
     suspend fun disableNotificationsForChannel(vararg candidateKeys: String?) =

@@ -28,9 +28,7 @@ import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.ui.channel.ChannelPagerFragmentDirections
 import com.xtrakick.app.ui.game.GameMediaFragmentDirections
 import com.xtrakick.app.ui.game.GamePagerFragmentDirections
-import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
-import com.xtrakick.app.util.DownloadStorage
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.prefs
 import java.io.File
@@ -48,7 +46,7 @@ class DownloadsAdapter(
     private val shareVideo: (OfflineVideo) -> Unit,
     private val openInFolder: (OfflineVideo) -> Unit,
     private val deleteVideo: (OfflineVideo) -> Unit,
-    private val fileMissing: (OfflineVideo) -> Unit,
+    private val openVideo: (OfflineVideo, () -> Boolean) -> Unit,
 ) : PagingDataAdapter<OfflineVideo, DownloadsAdapter.PagingViewHolder>(
     object : DiffUtil.ItemCallback<OfflineVideo>() {
         override fun areItemsTheSame(oldItem: OfflineVideo, newItem: OfflineVideo): Boolean {
@@ -108,14 +106,12 @@ class DownloadsAdapter(
                         )
                     }
                     root.setOnClickListener {
-                        val stillThere = runCatching {
-                            DownloadStorage.exists(fragment.requireContext(), item.url)
-                        }.getOrDefault(false)
-                        if (!stillThere) {
-                            fileMissing(item)
-                            return@setOnClickListener
+                        openVideo(item) {
+                            val position = bindingAdapterPosition
+                            position in 0 until itemCount && peek(position)?.let { row ->
+                                row.id == item.id && row.url == item.url && row.status == item.status
+                            } == true && root.isAttachedToWindow
                         }
-                        (fragment.activity as MainActivity).startOfflineVideo(item)
                     }
                     root.setOnLongClickListener { deleteVideo(item); true }
                     fragment.requireContext().imageLoader.enqueue(
@@ -134,7 +130,7 @@ class DownloadsAdapter(
                     }
                     if (item.downloadDate != null) {
                         downloadDate.visibility = View.VISIBLE
-                        downloadDate.text = context.getString(R.string.downloaded_date, KickApiHelper.formatTime(context, item.downloadDate))
+                        downloadDate.text = context.getString(R.string.download_added_date, KickApiHelper.formatTime(context, item.downloadDate))
                     } else {
                         downloadDate.visibility = View.GONE
                     }
@@ -241,14 +237,14 @@ class DownloadsAdapter(
                         params.setMargins(0, margin, 0, 0)
                         type.layoutParams = params
                     }
-                    options.setOnClickListener { it ->
+                    options.setOnClickListener {
                         PopupMenu(context, it).apply {
                             inflate(R.menu.offline_item)
                             when (item.status) {
                                 OfflineVideo.STATUS_DOWNLOADING, OfflineVideo.STATUS_BLOCKED, OfflineVideo.STATUS_QUEUED, OfflineVideo.STATUS_QUEUED_WIFI, OfflineVideo.STATUS_WAITING_FOR_STREAM -> {
                                     menu.findItem(R.id.stopDownload).isVisible = true
                                 }
-                                OfflineVideo.STATUS_PENDING -> {
+                                OfflineVideo.STATUS_PAUSED, OfflineVideo.STATUS_FAILED, OfflineVideo.STATUS_PENDING -> {
                                     if (item.live) {
                                         menu.findItem(R.id.stopDownload).isVisible = true
                                     }
@@ -299,7 +295,15 @@ class DownloadsAdapter(
                         }
                     }
                     if (item.status == OfflineVideo.STATUS_DOWNLOADED) {
-                        status.visibility = View.GONE
+                        val chatIssue = when {
+                            item.chatProgress == OfflineVideo.CHAT_UNAVAILABLE -> R.string.chat_replay_unavailable
+                            item.chatProgress == OfflineVideo.CHAT_FAILED -> R.string.chat_download_failed
+                            item.downloadChat && !item.live && item.chatProgress < item.maxChatProgress -> R.string.chat_download_incomplete
+                            else -> null
+                        }
+                        status.visibility = if (chatIssue == null) View.GONE else View.VISIBLE
+                        chatDownloadProgress.visibility = View.GONE
+                        downloadProgress.text = chatIssue?.let { context.getString(it) }
                     } else {
                         val videoPercent = if (item.maxProgress > 0) {
                             ((item.progress.toFloat() / item.maxProgress) * 100f).toInt().coerceIn(0, 100)
@@ -311,39 +315,57 @@ class DownloadsAdapter(
                         } else {
                             0
                         }
+                        val chatText = when {
+                            item.chatProgress == OfflineVideo.CHAT_UNAVAILABLE ->
+                                context.getString(R.string.chat_replay_unavailable)
+                            item.chatProgress == OfflineVideo.CHAT_FAILED ->
+                                context.getString(R.string.chat_download_failed)
+                            item.maxChatProgress >= 2 && item.chatProgress == item.maxChatProgress - 1 ->
+                                context.getString(R.string.chat_finalizing)
+                            else ->
+                                context.getString(R.string.chat_downloading_progress, chatPercent)
+                        }
+                        val videoComplete = item.maxProgress > 0 && item.progress >= item.maxProgress
+                        val chatPending = item.downloadChat && item.chatProgress < item.maxChatProgress
                         downloadProgress.text = when (item.status) {
                             OfflineVideo.STATUS_DOWNLOADING -> {
-                                if (!item.live && item.downloadChat && item.progress >= item.maxProgress && item.chatProgress < item.maxChatProgress) {
-                                    context.getString(R.string.chat_downloading_progress, chatPercent)
+                                if (!item.live && videoComplete && chatPending) {
+                                    chatText
                                 } else if (item.live) {
                                     context.getString(R.string.downloading)
+                                } else if (item.bytes > 0) {
+                                    context.getString(R.string.video_download_size_progress, videoPercent, item.bytes / 1_000_000.0)
                                 } else {
                                     context.getString(R.string.downloading_progress, videoPercent)
                                 }
                             }
+                            OfflineVideo.STATUS_PAUSED -> context.getString(R.string.download_paused)
+                            OfflineVideo.STATUS_FAILED -> context.getString(R.string.download_failed)
                             OfflineVideo.STATUS_MOVING -> context.getString(R.string.download_moving, videoPercent)
                             OfflineVideo.STATUS_DELETING, OfflineVideo.STATUS_DELETING_COMPLETED ->
                                 context.getString(R.string.download_deleting, videoPercent)
                             OfflineVideo.STATUS_CONVERTING -> context.getString(R.string.download_converting, videoPercent)
                             OfflineVideo.STATUS_BLOCKED -> context.getString(R.string.download_queued)
-                            OfflineVideo.STATUS_QUEUED -> context.getString(R.string.download_blocked)
+                            OfflineVideo.STATUS_QUEUED -> context.getString(R.string.download_queued)
                             OfflineVideo.STATUS_QUEUED_WIFI -> context.getString(R.string.download_blocked_wifi)
                             OfflineVideo.STATUS_WAITING_FOR_STREAM -> context.getString(R.string.download_waiting_for_stream)
                             else -> context.getString(R.string.download_pending)
                         }
                         if (item.downloadChat && item.status == OfflineVideo.STATUS_DOWNLOADING && !item.live && item.progress < item.maxProgress) {
                             chatDownloadProgress.visibility = View.VISIBLE
-                            chatDownloadProgress.text = context.getString(R.string.chat_downloading_progress, chatPercent)
+                            chatDownloadProgress.text = chatText
                         } else {
                             chatDownloadProgress.visibility = View.GONE
                         }
                         status.visibility = View.VISIBLE
-                        if (item.status == OfflineVideo.STATUS_DOWNLOADING ||
-                            item.status == OfflineVideo.STATUS_BLOCKED ||
-                            item.status == OfflineVideo.STATUS_QUEUED ||
-                            item.status == OfflineVideo.STATUS_QUEUED_WIFI ||
-                            item.status == OfflineVideo.STATUS_WAITING_FOR_STREAM
-                        ) {
+                        val active = when (item.status) {
+                            OfflineVideo.STATUS_PENDING -> !item.live
+                            OfflineVideo.STATUS_DOWNLOADING, OfflineVideo.STATUS_BLOCKED,
+                            OfflineVideo.STATUS_QUEUED, OfflineVideo.STATUS_QUEUED_WIFI,
+                            OfflineVideo.STATUS_WAITING_FOR_STREAM -> true
+                            else -> false
+                        }
+                        if (active) {
                             checkDownloadStatus(item)
                         }
                     }

@@ -11,6 +11,17 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChatReplayPacingTest {
+    @Test
+    fun fastPlaybackKeepsEmissionCadenceRelativeToThePlayhead() {
+        assertEquals(150L, ChatReplayPacing.replayTickMs(150L, null))
+        assertEquals(150L, ChatReplayPacing.replayTickMs(150L, Float.NaN))
+        assertEquals(150L, ChatReplayPacing.replayTickMs(150L, 1f))
+        assertEquals(85L, ChatReplayPacing.replayTickMs(150L, 1.75f))
+        assertEquals(75L, ChatReplayPacing.replayTickMs(150L, 2f))
+        assertEquals(37L, ChatReplayPacing.replayTickMs(150L, 4f))
+        assertEquals(16L, ChatReplayPacing.replayTickMs(150L, 20f))
+    }
+
 
     @Test
     fun pauseHoldsTheRestOfABucketUntilPlaybackResumes() = runBlocking {

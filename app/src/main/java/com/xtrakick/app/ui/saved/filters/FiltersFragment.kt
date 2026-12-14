@@ -64,6 +64,7 @@ class FiltersFragment : PagedListFragment(), Scrollable {
                     })
                 }
             })
+            nothingHere.setText(R.string.save_filters_hint)
             recyclerView.adapter = pagingAdapter
             (recyclerView.itemAnimator as SimpleItemAnimator).supportsChangeAnimations = false
             ViewCompat.setOnApplyWindowInsetsListener(view) { _, windowInsets ->

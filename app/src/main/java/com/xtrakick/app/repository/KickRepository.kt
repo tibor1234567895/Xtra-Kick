@@ -101,6 +101,7 @@ import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.KickClipApi
 import com.xtrakick.app.util.RouletteAnimationAssets
 import com.xtrakick.app.util.getByteArrayCronetCallback
+import com.xtrakick.app.util.m3u8.ReplayTimeline
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import dagger.Lazy
@@ -3286,7 +3287,7 @@ class KickRepository @Inject constructor(
         val url = "https://kick.com/api/v2/channels/${urlEncode(slug)}"
         val root = runCatching {
             json.parseToJsonElement(getRaw(url, isKickWeb = true)).jsonObject
-        }.getOrNull() ?: return null
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return null
         return root.primitiveOrNull("id")?.takeIf { it.isNotBlank() }
     }
 
@@ -4200,7 +4201,7 @@ class KickRepository @Inject constructor(
         }
     }
 
-    suspend fun getChatHistory(channelOrChatroomId: String, startTime: String, cursor: String? = null): KickMessagesData {
+    suspend fun getChatHistory(channelOrChatroomId: String, startTime: String, cursor: String? = null, requireCompletePage: Boolean = false): KickMessagesData {
         val query = if (!cursor.isNullOrBlank()) {
             "cursor=${urlEncode(cursor)}"
         } else {
@@ -4209,7 +4210,7 @@ class KickRepository @Inject constructor(
         val url = "https://web.kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history?$query"
         val raw = getRaw(url, isKickWeb = true)
         val root = json.parseToJsonElement(raw)
-        return parseKickMessagesData(root, raw).also { parsed ->
+        return parseChatHistoryPage(root, raw, requireCompletePage).also { parsed ->
             if (parsed.messages.isEmpty() && isKickRecentChatDebugEnabled()) {
                 Log.w(
                     "KickRecentChat",
@@ -4223,13 +4224,7 @@ class KickRepository @Inject constructor(
         val url = "https://web.kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history"
         val raw = getRaw(url, isKickWeb = true)
         val root = json.parseToJsonElement(raw)
-        val data = (root as? JsonObject)?.get("data")
-        if (root !is JsonArray && (root as? JsonObject)?.get("messages") !is JsonArray &&
-            data !is JsonArray && (data as? JsonObject)?.get("messages") !is JsonArray
-        ) {
-            throw IOException("Kick chat history response has no message list")
-        }
-        return parseKickMessagesData(root, raw).also { parsed ->
+        return parseChatHistoryPage(root, raw).also { parsed ->
             if (parsed.messages.isEmpty() && isKickRecentChatDebugEnabled()) {
                 Log.d(
                     "KickRecentChat",
@@ -4237,6 +4232,23 @@ class KickRepository @Inject constructor(
                 )
             }
         }
+    }
+
+    private fun parseChatHistoryPage(root: JsonElement, raw: String, requireCompletePage: Boolean = false): KickMessagesData {
+        val envelope = root as? JsonObject
+        val data = envelope?.get("data")
+        val rows = root as? JsonArray
+            ?: envelope?.get("messages") as? JsonArray
+            ?: (data as? JsonObject)?.get("messages") as? JsonArray
+            ?: data as? JsonArray
+            ?: throw IOException("Kick chat history response has no message list")
+        val page = parseKickMessagesData(root, raw)
+        val incomplete = requireCompletePage && (rows.size != page.messages.size ||
+            page.messages.any { it.createdAt?.let(KickApiHelper::parseIso8601DateUTC) == null })
+        if (incomplete || (rows.isNotEmpty() && page.messages.isEmpty())) {
+            throw IOException("Unreadable Kick chat history page")
+        }
+        return page
     }
 
     internal suspend fun resolveNumericChannelId(channelId: String?, channelLogin: String?): String? {
@@ -4639,6 +4651,19 @@ class KickRepository @Inject constructor(
         return null
     }
 
+    internal suspend fun getVodDownloadUrl(videoId: String?, channelLogin: String?, channelId: String?): String? {
+        if (videoId.isNullOrBlank()) return null
+        val playbackUrl = try {
+            getVideoById(videoId, channelLogin ?: channelId, channelId)?.url
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: IOException) {
+            null
+        }
+        if (!playbackUrl.isNullOrBlank() || channelLogin.isNullOrBlank()) return playbackUrl
+        return getChannelVideos(channelLogin, channelId, 100).firstOrNull { it.id == videoId }?.url
+    }
+
     /**
      * Resolve a Kick VOD/video by id from Kick web APIs (not Twitch GQL).
      */
@@ -4768,6 +4793,20 @@ class KickRepository @Inject constructor(
 
     private data class VodPlayback(val url: String, val channelId: String?)
 
+    internal suspend fun refreshVodPlaybackUrl(
+        vodId: String?,
+        videoId: String?,
+        videoUuid: String?,
+        channelLogin: String?,
+        channelId: String?,
+    ): String? = withContext(Dispatchers.IO) {
+        // The playback endpoint takes the ingestion ID, not the legacy video UUID.
+        val ingestionId = vodId.takeIngestionVodId() ?: videoId.takeIngestionVodId() ?: videoUuid.takeIngestionVodId()
+        if (ingestionId != null) return@withContext requestVodPlayback(ingestionId)?.url
+        val id = videoId ?: videoUuid ?: return@withContext null
+        getVideoById(id, channelLogin ?: channelId, channelId)?.url
+    }
+
     private suspend fun requestVodPlayback(id: String): VodPlayback? {
         if (!KickSubOnlyVodUtils.isUuidShaped(id)) return null
         val payload = """{"video_player":{"player":{}},"video_session":{},"user_session":{"non_personalised_ads":true}}"""
@@ -4782,7 +4821,11 @@ class KickRepository @Inject constructor(
         } catch (_: IOException) {
             return null
         }
-        val root = json.parseToJsonElement(raw) as? JsonObject ?: return null
+        val root = try {
+            json.parseToJsonElement(raw) as? JsonObject
+        } catch (_: kotlinx.serialization.SerializationException) {
+            null
+        } ?: return null
         val url = root.objOrNull("playback_url")?.primitiveOrNull("vod")
             ?.let(::normalizeKickVideoUrl) ?: return null
         return VodPlayback(url, root.objOrNull("video_session")?.primitiveOrNull("creator_id"))
@@ -5027,24 +5070,31 @@ class KickRepository @Inject constructor(
         found
     }
 
-    suspend fun getClipPlaylistStartTimeMs(clipUrl: String): Long? = withContext(Dispatchers.IO) {
-        val normalizedUrl = clipUrl.trim()
-        if (normalizedUrl.isBlank()) return@withContext null
+    internal suspend fun getVodReplayTimeline(url: String): ReplayTimeline? = withContext(Dispatchers.IO) {
+        loadReplayPlaylist(url)?.let { ReplayTimeline.parse(it) }
+    }
+
+    private fun loadReplayPlaylist(url: String): String? {
+        val normalizedUrl = url.trim()
+        if (normalizedUrl.isBlank()) return null
         val playlistUrl = when {
-            normalizedUrl.endsWith(".m3u8", ignoreCase = true) -> normalizedUrl
+            normalizedUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true) -> normalizedUrl
             normalizedUrl.endsWith("/") -> "${normalizedUrl}playlist.m3u8"
             else -> "$normalizedUrl/playlist.m3u8"
         }
-        val playlistText = loadPlaylistText(playlistUrl) ?: return@withContext null
-        val mediaPlaylistText = if (playlistText.lineSequence().none { it.startsWith("#EXTINF:", ignoreCase = true) }) {
-            playlistText.lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.isNotBlank() && !it.startsWith("#") && it.substringBefore('?').endsWith(".m3u8", ignoreCase = true) }
-                ?.let { variantUrl -> loadPlaylistText(resolvePlaylistUrl(playlistUrl, variantUrl)) }
-                ?: playlistText
-        } else {
-            playlistText
+        val playlistText = loadPlaylistText(playlistUrl) ?: return null
+        for (raw in playlistText.lineSequence()) {
+            val line = raw.trim()
+            if (line.startsWith("#EXTINF:", ignoreCase = true)) return playlistText
+            if (!line.startsWith('#') && line.substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
+                return loadPlaylistText(resolvePlaylistUrl(playlistUrl, line))
+            }
         }
+        return null
+    }
+
+    suspend fun getClipPlaylistStartTimeMs(clipUrl: String): Long? = withContext(Dispatchers.IO) {
+        val mediaPlaylistText = loadReplayPlaylist(clipUrl) ?: return@withContext null
         val firstProgramDateTime = mediaPlaylistText
             .lineSequence()
             .firstOrNull { it.startsWith("#EXT-X-PROGRAM-DATE-TIME:", ignoreCase = true) }
@@ -5846,7 +5896,8 @@ class KickRepository @Inject constructor(
             !message.replyToMessageId.isNullOrBlank() ||
             !message.parentMessageId.isNullOrBlank()
         val isReplyType = message.type.equals("reply", ignoreCase = true)
-        if (!isReplyType && !hasExplicitReplyFields && !hasReplyMetadata) {
+        val hasParent = hasExplicitReplyFields || !message.threadParentId.isNullOrBlank()
+        if (!isReplyType && !hasParent && !hasReplyMetadata) {
             return null
         }
         val replyObject = listOfNotNull(
@@ -5883,6 +5934,7 @@ class KickRepository @Inject constructor(
         val (replyContent, replyEmotes) = extractContentAndEmotes(rawReplyContent)
         return Reply(
             threadParentId = threadParentId,
+            userId = if (senderObject === replyObject) replyObject?.firstPrimitiveOrNull("user_id") else replyUser?.id,
             userLogin = userLogin,
             userName = userName,
             message = replyContent,

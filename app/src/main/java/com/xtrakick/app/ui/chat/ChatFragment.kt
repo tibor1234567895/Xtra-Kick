@@ -98,6 +98,7 @@ import com.xtrakick.app.util.getAlertDialogBuilder
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import com.google.android.material.color.MaterialColors
+import com.google.android.material.snackbar.Snackbar
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -165,10 +166,11 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                 pinnedMessageDialogSeed = seed
                 val isContentLive = requireArguments().getBoolean(KEY_IS_LIVE, false) && !isLiveRewound
                 MessageClickedDialog.newInstance(
-                    messagingEnabled,
+                    messagingEnabled && (_binding?.messageView?.isVisible ?: true),
                     requireArguments().getString(KEY_CHANNEL_ID),
                     requireArguments().getString(KEY_CHANNEL_LOGIN),
                     isLive = isContentLive,
+                    seedMessage = seed,
                 ).show(childFragmentManager, "messageDialog")
             },
         )
@@ -185,6 +187,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     // Desired pill state; repeated calls with the same value must not restart the fade animation.
     private var scrollDownButtonShown = false
     private var lastMessageDialogOpenedAt = 0L
+    private var lastReplyDialogOpenedAt = 0L
     private var showChatStatus = false
     private var recentEmotes = emptyList<RecentEmote>()
     private var quickEmotesAdapter: QuickEmotesAdapter? = null
@@ -212,6 +215,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     var isLiveRewound = false
     private var pinnedMessageDialogSeed: ChatMessage? = null
     private var tappedMessageDialogSeed: ChatMessage? = null
+    private var tappedReplyDialogSeed: ChatMessage? = null
     private var channelPointsDialog: android.app.Dialog? = null
     private var rebuildingChannelPointsDialog = false
     private var skipNextResumeRewardsRefresh = false
@@ -1933,7 +1937,6 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         redeemedChatMsg = getString(R.string.redeemed),
                         redeemedNoMsg = getString(R.string.user_redeemed),
                         rewardChatMsg = getString(R.string.chat_reward),
-                        replyMessage = getString(R.string.replying_to_message),
                         useRandomColors = liveSettings.useRandomColors,
                         useReadableColors = liveSettings.useReadableColors,
                         isLightTheme = requireContext().obtainStyledAttributes(intArrayOf(androidx.appcompat.R.attr.isLightTheme)).use {
@@ -1985,21 +1988,33 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                                 editText.clearFocus()
                                 tappedMessageDialogSeed = tappedMessage
                                 val isContentLive = isLive && !isLiveRewound
-                                val canMessage = isContentLive && AuthStateHelper.isKickLoggedIn(requireContext())
+                                val canMessage = isContentLive && messageView.isVisible && AuthStateHelper.isKickLoggedIn(requireContext())
                                 MessageClickedDialog.newInstance(
                                     canMessage,
                                     channelId,
                                     requireArguments().getString(KEY_CHANNEL_LOGIN),
                                     isLive = isContentLive,
+                                    seedMessage = tappedMessage,
                                 ).show(this@ChatFragment.childFragmentManager, "messageDialog")
                             }
                         },
-                        replyClickListener = {
-                            if (this@ChatFragment.childFragmentManager.findFragmentByTag("replyDialog") == null) {
+                        replyClickListener = { tappedMessage, fromDialog ->
+                            val now = SystemClock.elapsedRealtime()
+                            val allowed = (fromDialog || !isChatTouched) &&
+                                now - lastReplyDialogOpenedAt >= 400L &&
+                                this@ChatFragment.childFragmentManager.findFragmentByTag("replyDialog") == null
+                            if (allowed) {
+                                lastReplyDialogOpenedAt = now
                                 (requireContext().getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(editText.windowToken, 0)
                                 editText.clearFocus()
-                                val canMessage = isLive && AuthStateHelper.isKickLoggedIn(requireContext())
-                                ReplyClickedDialog.newInstance(canMessage).show(this@ChatFragment.childFragmentManager, "replyDialog")
+                                tappedReplyDialogSeed = tappedMessage
+                                val isContentLive = isLive && !isLiveRewound
+                                val canMessage = isContentLive && messageView.isVisible && AuthStateHelper.isKickLoggedIn(requireContext())
+                                ReplyClickedDialog.newInstance(
+                                    messagingEnabled = canMessage,
+                                    isLive = isContentLive,
+                                    seedMessage = tappedMessage,
+                                ).show(this@ChatFragment.childFragmentManager, "replyDialog")
                             }
                         },
                         replyModeClickListener = { tappedMessage ->
@@ -2166,6 +2181,32 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     }
                     replyView.visibility = View.GONE
                     bindComposerSendListeners()
+                    viewLifecycleOwner.lifecycleScope.launch {
+                        viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                            viewModel.failedDraft.collect { draft ->
+                                if (draft == null || draft.login != arguments?.getString(KEY_CHANNEL_LOGIN) ||
+                                    draft.channelId != arguments?.getString(KEY_CHANNEL_ID)
+                                ) return@collect
+                                if (!viewModel.failedDraft.compareAndSet(draft, null)) return@collect
+                                if (editText.text.isNotEmpty() || replyView.isVisible) {
+                                    Snackbar.make(root, R.string.chat_draft_failed, Snackbar.LENGTH_LONG)
+                                        .setAction(R.string.copy_message) {
+                                            val clipboard = context?.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText(null, draft.text))
+                                        }.show()
+                                    return@collect
+                                }
+                                editText.setText(draft.text)
+                                editText.setSelection(editText.length())
+                                if (draft.replyId != null) {
+                                    replyText.text = draft.replyLabel
+                                    replyView.visibility = View.VISIBLE
+                                    replyClose.setOnClickListener { dismissActiveReply() }
+                                    bindComposerSendListeners(draft.replyId)
+                                }
+                            }
+                        }
+                    }
                     emotes.setOnClickListener {
                         if (emoteMenu.isGone) {
                             toggleEmoteMenu(true)
@@ -2621,7 +2662,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.appendMessages.collect { result ->
                                 renderBufferedMessages()
-                                messageDialog?.addMessages(result.first)
+                                messageDialog?.appendMessages(result.first)
                                 replyDialog?.addMessages(result.first)
                             }
                         }
@@ -2930,7 +2971,15 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     }
 
     fun updateKickReplayStartTime(startTime: String?) {
-        viewModel.updateKickReplayStartTime(startTime)
+        arguments?.putString(KEY_KICK_REPLAY_START_TIME, startTime)
+        if (isAdded) viewModel.updateKickReplayStartTime(startTime)
+    }
+
+    fun updateKickReplayUrl(url: String) {
+        val args = arguments ?: return
+        if (args.getString(KEY_KICK_REPLAY_URL) == url) return
+        args.putString(KEY_KICK_REPLAY_URL, url)
+        if (isAdded) viewModel.updateKickReplayUrl(url)
     }
 
     fun stopReplayChat() {
@@ -3391,60 +3440,66 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                 editText.clearFocus()
             }
             toggleEmoteMenu(false)
+            val text = editText.text.toString().trim()
+            if (text.isEmpty()) return false
+            val label = replyText.text.toString().takeIf { replyId != null }
             dismissActiveReply()
-            val text = editText.text.trim()
             editText.text.clear()
-            return if (text.isNotEmpty()) {
-                viewModel.send(
-                    message = text,
-                    replyId = replyId,
-                    networkLibrary = requireContext().prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp"),
-                    channelId = requireArguments().getString(KEY_CHANNEL_ID),
-                    channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
-                    useApiCommands = requireContext().prefs().getBoolean(AppConstants.DEBUG_API_COMMANDS, true),
-                )
-                val lastIndex = synchronized(viewModel.chatMessages) {
-                    viewModel.chatMessages.lastIndex
-                }
-                followChatTail = true
-                scrollChatToBottom(lastIndex)
-                true
-            } else {
-                false
+            viewModel.send(
+                message = text,
+                replyId = replyId,
+                networkLibrary = requireContext().prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp"),
+                channelId = requireArguments().getString(KEY_CHANNEL_ID),
+                channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
+                useApiCommands = requireContext().prefs().getBoolean(AppConstants.DEBUG_API_COMMANDS, true),
+                replyLabel = label,
+            )
+            val lastIndex = synchronized(viewModel.chatMessages) {
+                viewModel.chatMessages.lastIndex
             }
+            followChatTail = true
+            scrollChatToBottom(lastIndex)
+            return true
         }
     }
 
-    override fun onCreateMessageClickedChatAdapter(): MessageClickedChatAdapter? {
-        val seed = pinnedMessageDialogSeed ?: tappedMessageDialogSeed
+    override fun onCreateMessageClickedChatAdapter(fallbackSeed: ChatMessage?): MessageClickedChatAdapter? {
+        val seed = pinnedMessageDialogSeed ?: tappedMessageDialogSeed ?: fallbackSeed
         pinnedMessageDialogSeed = null
         tappedMessageDialogSeed = null
         return adapter?.createMessageClickedChatAdapter(seed)
     }
 
-    override fun onCreateReplyClickedChatAdapter(): ReplyClickedChatAdapter? {
-        return adapter?.createReplyClickedChatAdapter()
+    override fun onCreateReplyClickedChatAdapter(fallbackSeed: ChatMessage?): ReplyClickedChatAdapter? {
+        val seed = tappedReplyDialogSeed ?: fallbackSeed
+        tappedReplyDialogSeed = null
+        return adapter?.createReplyClickedChatAdapter(seed, viewModel::visibleThreadMessage)
     }
 
-    override fun onLoadReplyThreadHistory(selectedMessage: ChatMessage, historyStartTimeMs: Long) {
-        viewLifecycleOwner.lifecycleScope.launch {
-            val messages = runCatching {
-                viewModel.loadKickReplyThreadHistory(
-                    channelId = requireArguments().getString(KEY_CHANNEL_ID),
-                    channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
-                    selectedMessage = selectedMessage,
-                    historyStartTimeMs = historyStartTimeMs
-                )
-            }.getOrDefault(emptyList())
-            val activeSelectedMessage = replyDialog?.adapter?.selectedMessage
-            val activeThreadParentId = activeSelectedMessage?.reply?.threadParentId
-            if (activeSelectedMessage === selectedMessage ||
-                (activeSelectedMessage?.id != null && activeSelectedMessage.id == selectedMessage.id) ||
-                (activeThreadParentId != null && activeThreadParentId == selectedMessage.reply?.threadParentId)
-            ) {
-                replyDialog?.onThreadHistoryLoaded(historyStartTimeMs, messages)
-            }
+    override fun onBuildReplyHistoryCursor(timestampMs: Long?, isLive: Boolean): String? {
+        if (!requireArguments().getString(KEY_CHAT_URL).isNullOrBlank()) return null
+        return viewModel.buildKickReplyHistoryCursor(timestampMs, isLive)
+    }
+
+    override suspend fun onLoadReplyThreadHistory(
+        selectedMessage: ChatMessage,
+        knownThreadIds: Set<String>,
+        cursor: String,
+        isLive: Boolean,
+        stopAtTimestampMs: Long?,
+    ): ChatViewModel.ThreadPage {
+        if (!requireArguments().getString(KEY_CHAT_URL).isNullOrBlank()) {
+            return ChatViewModel.ThreadPage(emptyList(), null)
         }
+        return viewModel.loadKickReplyThreadHistory(
+            channelId = requireArguments().getString(KEY_CHANNEL_ID),
+            channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
+            selectedMessage = selectedMessage,
+            knownThreadIds = knownThreadIds,
+            cursor = cursor,
+            isLive = isLive,
+            stopAtTimestampMs = stopAtTimestampMs,
+        )
     }
 
     override fun onReplyClicked(replyId: String?, userLogin: String?, userName: String?, message: String?) {
@@ -3507,10 +3562,13 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
     }
 
     override fun onCopyMessageClicked(message: String) {
+        if (!binding.messageView.isVisible) return
+        messageDialog?.dismiss()
         binding.editText.setText(message)
     }
 
     override fun onViewProfileClicked(id: String?, login: String?, name: String?, channelLogo: String?) {
+        messageDialog?.dismiss()
         findNavController().navigate(
             ChannelPagerFragmentDirections.actionGlobalChannelPagerFragment(
                 channelId = id,

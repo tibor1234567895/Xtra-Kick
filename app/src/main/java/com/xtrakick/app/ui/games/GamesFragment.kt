@@ -175,6 +175,7 @@ class GamesFragment : PagedListFragment(), Scrollable, GamesSortDialog.OnFilter 
                     tagNames = tags.values.toTypedArray(),
                 ).show(childFragmentManager, null)
             }
+            sortBar.sortByText.setText(R.string.filters)
             sortBar.sortText.visibility = View.GONE
             viewLifecycleOwner.lifecycleScope.launch {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {

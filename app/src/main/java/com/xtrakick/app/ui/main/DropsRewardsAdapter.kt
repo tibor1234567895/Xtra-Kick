@@ -74,10 +74,18 @@ class DropsRewardsAdapter(
                 binding.rewardName.minLines = 1
                 binding.progressText.gravity = Gravity.START
                 binding.claimButton.updateLayoutParams<ViewGroup.MarginLayoutParams> {
-                    width = (90 * density).toInt()
+                    width = ViewGroup.LayoutParams.WRAP_CONTENT
                     marginStart = (10 * density).toInt()
                     topMargin = 0
                 }
+                binding.claimButton.minWidth = (90 * density).toInt()
+                val horizontalPad = (12 * density).toInt()
+                binding.claimButton.setPadding(
+                    horizontalPad,
+                    binding.claimButton.paddingTop,
+                    horizontalPad,
+                    binding.claimButton.paddingBottom,
+                )
                 binding.claimedBadge.updateLayoutParams<ViewGroup.MarginLayoutParams> {
                     marginStart = (10 * density).toInt()
                     topMargin = 0
@@ -98,7 +106,9 @@ class DropsRewardsAdapter(
             val progressPct = (reward.progressFraction * 100).toInt()
             binding.progressBar.progress = progressPct
 
+            binding.rewardCard.isEnabled = !reward.claiming
             binding.rewardCard.setOnClickListener {
+                if (reward.claiming) return@setOnClickListener
                 if (reward.isClaimable) {
                     onClaimClick(reward)
                 } else {
@@ -115,7 +125,8 @@ class DropsRewardsAdapter(
                 reward.isClaimable -> {
                     binding.claimedBadge.isVisible = false
                     binding.claimButton.isVisible = true
-                    binding.claimButton.isEnabled = true
+                    binding.claimButton.isEnabled = !reward.claiming
+                    binding.claimButton.setText(if (reward.claiming) R.string.drops_claiming else R.string.daily_reward_claim)
                     binding.progressText.text = context.getString(R.string.drops_reward_claimable)
                     binding.claimButton.setOnClickListener {
                         onClaimClick(reward)

@@ -32,6 +32,22 @@ import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.prefs
 
+internal fun sameVideoContent(a: Video, b: Video): Boolean =
+    a.id == b.id &&
+        a.channelId == b.channelId &&
+        a.channelLogin == b.channelLogin &&
+        a.channelName == b.channelName &&
+        a.title == b.title &&
+        a.uploadDate == b.uploadDate &&
+        a.thumbnailUrl == b.thumbnailUrl &&
+        a.viewCount == b.viewCount &&
+        a.duration == b.duration &&
+        a.source == b.source && a.url == b.url && a.type == b.type &&
+        a.gameId == b.gameId && a.gameSlug == b.gameSlug && a.gameName == b.gameName &&
+        a.profileImageUrl == b.profileImageUrl && a.animatedPreviewURL == b.animatedPreviewURL &&
+        a.uuid == b.uuid && a.slug == b.slug && a.vodId == b.vodId && a.isLive == b.isLive &&
+        a.videoRecordId == b.videoRecordId && a.startedAt == b.startedAt
+
 class VideosAdapter(
     private val fragment: Fragment,
     private val showDownloadDialog: (Video) -> Unit,
@@ -44,11 +60,7 @@ class VideosAdapter(
             oldItem.id == newItem.id && oldItem.source == newItem.source
 
         override fun areContentsTheSame(oldItem: Video, newItem: Video): Boolean =
-            oldItem.viewCount == newItem.viewCount &&
-                    oldItem.thumbnailUrl == newItem.thumbnailUrl &&
-                    oldItem.title == newItem.title &&
-                    oldItem.duration == newItem.duration && oldItem.isLive == newItem.isLive &&
-                    oldItem.uuid == newItem.uuid && oldItem.videoRecordId == newItem.videoRecordId
+            sameVideoContent(oldItem, newItem)
     }) {
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PagingViewHolder {

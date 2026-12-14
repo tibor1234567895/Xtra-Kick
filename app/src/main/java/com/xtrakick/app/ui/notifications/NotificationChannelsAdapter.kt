@@ -45,8 +45,12 @@ class NotificationChannelsAdapter(
             binding.subtitle.isVisible = !entry.followed
             binding.switchWidget.setOnCheckedChangeListener(null)
             binding.switchWidget.isChecked = entry.enabled
-            binding.switchWidget.setOnCheckedChangeListener { _, checked ->
-                onToggle(entry, checked)
+            binding.switchWidget.setOnCheckedChangeListener { button, checked ->
+                // Keep the stored state until permission and the write succeed.
+                if (checked != entry.enabled) {
+                    button.isChecked = entry.enabled
+                    onToggle(entry, checked)
+                }
             }
             val logo = entry.logoUrl
             binding.userImage.isVisible = true

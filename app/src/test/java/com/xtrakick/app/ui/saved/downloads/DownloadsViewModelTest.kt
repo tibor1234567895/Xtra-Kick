@@ -58,6 +58,40 @@ import java.util.concurrent.CopyOnWriteArrayList
 @Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class DownloadsViewModelTest {
+    @Test fun pendingDownloadsRecoverFromCancellationAndMissingOutput() = runBlocking {
+        val vod = OfflineVideo(progress = 33, maxProgress = 1082)
+        vod.id = repository.saveVideo(vod).toInt()
+        viewModel.recoverPendingDownload(vod, androidx.work.WorkInfo.State.RUNNING)
+        assertEquals(OfflineVideo.STATUS_PENDING, repository.getVideoById(vod.id)?.status)
+        viewModel.recoverPendingDownload(vod, androidx.work.WorkInfo.State.CANCELLED)
+        assertEquals(OfflineVideo.STATUS_PAUSED, repository.getVideoById(vod.id)?.status)
+        assertEquals(33, repository.getVideoById(vod.id)?.progress)
+
+        val clip = OfflineVideo(progress = 100, maxProgress = 100, url = "/missing/clip.mp4")
+        clip.id = repository.saveVideo(clip).toInt()
+        viewModel.recoverPendingDownload(clip, null)
+        assertEquals(OfflineVideo.STATUS_FAILED, repository.getVideoById(clip.id)?.status)
+
+        // Cancelling a queued chat redownload on an intact completed video must preserve STATUS_DOWNLOADED.
+        val intactFile = File.createTempFile("intact", ".mp4", RuntimeEnvironment.getApplication().cacheDir).apply {
+            writeBytes(byteArrayOf(1, 2, 3))
+        }
+        try {
+            val completedWithChatRetry = OfflineVideo(
+                status = OfflineVideo.STATUS_PENDING,
+                progress = 100,
+                maxProgress = 100,
+                downloadChat = false,
+                url = intactFile.absolutePath,
+            )
+            completedWithChatRetry.id = repository.saveVideo(completedWithChatRetry).toInt()
+            viewModel.recoverPendingDownload(completedWithChatRetry, androidx.work.WorkInfo.State.CANCELLED)
+            assertEquals(OfflineVideo.STATUS_DOWNLOADED, repository.getVideoById(completedWithChatRetry.id)?.status)
+        } finally {
+            intactFile.delete()
+        }
+    }
+
     @Test fun workTracksTheCurrentRecordingEvenWhenAnotherRowSharesTheChannel() = runBlocking {
         val waiting = OfflineVideo(live = true, channelLogin = "same", status = OfflineVideo.STATUS_WAITING_FOR_STREAM)
         waiting.id = repository.saveVideo(waiting).toInt()

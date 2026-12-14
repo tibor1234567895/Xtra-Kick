@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.widget.SearchView
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.isVisible
@@ -32,6 +33,7 @@ import com.xtrakick.app.R
 import com.xtrakick.app.databinding.FragmentNotificationChannelsBinding
 import com.xtrakick.app.ui.channel.ChannelPagerFragmentDirections
 import com.xtrakick.app.ui.notifications.NotificationChannelsViewModel.ChannelUi
+import com.xtrakick.app.ui.notifications.NotificationChannelsViewModel.EnableRequest
 import com.xtrakick.app.util.getAlertDialogBuilder
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.launch
@@ -44,20 +46,13 @@ class NotificationChannelsFragment : Fragment() {
     private val viewModel: NotificationChannelsViewModel by viewModels()
     private lateinit var adapter: NotificationChannelsAdapter
 
-    // Toggle waiting on the Android 13 notification permission prompt; the row must
-    // not be enabled until the permission is actually granted.
-    private var pendingEnableEntry: ChannelUi? = null
     private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        val entry = pendingEnableEntry
-        pendingEnableEntry = null
-        if (entry != null) {
-            if (granted) {
-                viewModel.setEnabled(entry, true)
-            } else {
-                // Nothing was enabled: re-render so the switch snaps back to off.
-                viewModel.refresh()
-                Toast.makeText(requireContext(), R.string.live_notification_channels_permission_denied, Toast.LENGTH_SHORT).show()
-            }
+        val request = viewModel.permissionRequest
+        viewModel.permissionRequest = null
+        if (!granted) {
+            showBlocked()
+        } else if (request != null) {
+            applyEnable(request)
         }
     }
 
@@ -87,7 +82,7 @@ class NotificationChannelsFragment : Fragment() {
         binding.toolbar.setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
                 R.id.action_undo -> {
-                    viewModel.undo()
+                    requestUndo()
                     true
                 }
                 R.id.action_enable_all -> {
@@ -169,17 +164,22 @@ class NotificationChannelsFragment : Fragment() {
                     viewModel.feedbackEvent.collect { feedback ->
                         val message = when (feedback) {
                             is NotificationChannelsViewModel.BulkActionFeedback.EnabledAll ->
-                                getString(R.string.live_notification_channels_enabled_all_snackbar)
+                                resources.getQuantityString(R.plurals.live_notification_channels_enabled_all_snackbar, feedback.count, feedback.count)
                             is NotificationChannelsViewModel.BulkActionFeedback.DisabledAll ->
-                                getString(R.string.live_notification_channels_disabled_all_snackbar)
+                                resources.getQuantityString(R.plurals.live_notification_channels_disabled_all_snackbar, feedback.count, feedback.count)
                             is NotificationChannelsViewModel.BulkActionFeedback.Undone ->
                                 getString(R.string.live_notification_channels_restored_snackbar)
                         }
                         val snackbar = Snackbar.make(binding.root, message, Snackbar.LENGTH_LONG)
                         if (viewModel.canUndo.value) {
-                            snackbar.setAction(R.string.undo) { viewModel.undo() }
+                            snackbar.setAction(R.string.undo) { requestUndo() }
                         }
                         snackbar.show()
+                    }
+                }
+                launch {
+                    viewModel.reactivatedEvent.collect {
+                        Toast.makeText(requireContext(), R.string.alerts_reactivated, Toast.LENGTH_LONG).show()
                     }
                 }
                 launch {
@@ -227,7 +227,8 @@ class NotificationChannelsFragment : Fragment() {
     }
 
     private fun confirmEnableAll() {
-        val count = viewModel.channels.value?.size ?: 0
+        val targets = viewModel.channels.value.orEmpty()
+        val count = targets.size
         val message = if (count > 0) {
             getString(R.string.live_notification_channels_enable_all_message, count)
         } else {
@@ -237,7 +238,7 @@ class NotificationChannelsFragment : Fragment() {
             .setTitle(getString(R.string.live_notification_channels_enable_all))
             .setMessage(message)
             .setPositiveButton(getString(R.string.live_notification_channels_enable_all)) { _, _ ->
-                viewModel.enableAll()
+                requestEnable(EnableRequest.All(targets))
             }
             .setNegativeButton(getString(android.R.string.cancel), null)
             .show()
@@ -261,14 +262,66 @@ class NotificationChannelsFragment : Fragment() {
     }
 
     private fun onToggleChannel(entry: ChannelUi, enabled: Boolean) {
-        if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (enabled) requestEnable(EnableRequest.Single(entry)) else viewModel.setEnabled(entry, false)
+    }
+
+    private fun requestUndo() {
+        val target = viewModel.undoTarget() ?: return
+        if (target.master && target.ids.isNotEmpty()) requestEnable(EnableRequest.Undo(target)) else viewModel.undo(target)
+    }
+
+    private fun requestEnable(request: EnableRequest) {
+        if (viewModel.permissionRequest != null) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ActivityCompat.checkSelfPermission(requireContext(), Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
-            pendingEnableEntry = entry
+            viewModel.permissionRequest = request
             permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            applyEnable(request)
+        }
+    }
+
+    private fun isChannelBlocked(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        requireContext().getSystemService(android.app.NotificationManager::class.java)
+            ?.getNotificationChannel(getString(R.string.notification_live_channel_id))?.importance == android.app.NotificationManager.IMPORTANCE_NONE
+
+    private fun applyEnable(request: EnableRequest) {
+        if (isChannelBlocked() || !NotificationManagerCompat.from(requireContext()).areNotificationsEnabled()) {
+            showBlocked()
             return
         }
-        viewModel.setEnabled(entry, enabled)
+        when (request) {
+            is EnableRequest.Single -> viewModel.setEnabled(request.entry, true)
+            is EnableRequest.All -> viewModel.enableAll(request.targets)
+            is EnableRequest.Undo -> viewModel.undo(request.target)
+        }
+    }
+
+    private fun showBlocked() {
+        val root = _binding?.root ?: return
+        adapter.notifyDataSetChanged()
+        Snackbar.make(root, R.string.notifications_blocked, Snackbar.LENGTH_LONG)
+            .setAction(R.string.settings) {
+                val id = getString(R.string.notification_live_channel_id)
+                val pkg = requireContext().packageName
+                val intent = if (isChannelBlocked()) {
+                    android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, id)
+                } else {
+                    android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                }.putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, pkg)
+                runCatching { startActivity(intent) }.onFailure {
+                    val _ = runCatching {
+                        startActivity(
+                            android.content.Intent(
+                                android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                android.net.Uri.fromParts("package", pkg, null),
+                            )
+                        )
+                    }
+                }
+            }.show()
     }
 
     private fun openChannel(entry: ChannelUi) {

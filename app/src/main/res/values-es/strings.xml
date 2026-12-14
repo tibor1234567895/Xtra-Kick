@@ -28,7 +28,6 @@
     <string name="downloading">Descargando…</string>
     <string name="downloaded">Descarga completa</string>
     <string name="uploaded_date">Subido %s</string>
-    <string name="downloaded_date">Descargado %s</string>
     <string name="log_in">Iniciar sesión</string>
     <string name="log_out">Cerrar sesión</string>
     <string name="specify_time">Especificar tiempo</string>
@@ -87,6 +86,8 @@
     <string name="stream_ended">La transmisión ha terminado.</string>
     <string name="view_channel">Ver canal</string>
     <string name="download_pending">Pendiente</string>
+    <string name="download_paused">En pausa</string>
+    <string name="download_failed">Error en la descarga</string>
     <string name="downloading_progress">Descargando: %d%%</string>
     <string name="pause">Pausar</string>
     <string name="play">Reproducir</string>
@@ -144,7 +145,6 @@
     <string name="playback_speed">Velocidad de reproducción</string>
     <string name="hold_to_speed">Velocidad al mantener presionado</string>
     <string name="quality">Calidad</string>
-    <string name="saved_value">Valor guardado</string>
     <string name="video_type_archive">Transmisión pasada</string>
     <string name="video_type_highlight">Mejor momento</string>
     <string name="video_type_upload">Subida</string>
@@ -725,9 +725,10 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="opening_stream">Abriendo el directo…</string>
     <string name="no_file_explorer">No se encontró explorador de archivos</string>
     <string name="chat_downloading_progress">Chat: %d%%</string>
+    <string name="chat_finalizing">Guardando chat…</string>
+    <string name="video_download_size_progress">Vídeo: %1$d%% · %2$.1f MB</string>
     <string name="change_chat_file">Cambiar archivo del chat</string>
     <string name="download_queued">En cola</string>
-    <string name="download_blocked">Esperando conexión a Internet</string>
     <string name="download_blocked_wifi">Esperando conexión Wi-Fi</string>
     <string name="download_wifi_only">Descargar solo con Wi-Fi</string>
     <string name="download_waiting_for_stream">Esperando la transmisión</string>
@@ -767,7 +768,7 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="update_check_frequency_daily">Diaria (una vez al día)</string>
     <string name="update_check_frequency_weekly">Semanal (cada 7 días)</string>
     <string name="update_check_frequency_monthly">Mensual (cada 30 días)</string>
-    <string name="update_remind_later">Recordarme después</string>
+    <string name="update_remind_later">En la próxima comprobación</string>
     <string name="update_skip_version">Omitir esta versión</string>
     <string name="update_action_update">Actualizar</string>
     <string name="update_whats_new">Novedades</string>
@@ -789,8 +790,14 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="live_notification_channels_disable_all">Desactivar todo</string>
     <string name="live_notification_channels_disable_all_message">¿Desactivar las notificaciones en vivo de todos los canales?</string>
     <string name="live_notification_channels_disable_all_count_message">¿Desactivar las notificaciones en vivo de los %1$d canales activados?</string>
-    <string name="live_notification_channels_enabled_all_snackbar">Notificaciones en vivo activadas para todos los canales</string>
-    <string name="live_notification_channels_disabled_all_snackbar">Notificaciones en vivo desactivadas para todos los canales</string>
+    <plurals name="live_notification_channels_enabled_all_snackbar">
+        <item quantity="one">Alertas guardadas para %1$d canal</item>
+        <item quantity="other">Alertas guardadas para %1$d canales</item>
+    </plurals>
+    <plurals name="live_notification_channels_disabled_all_snackbar">
+        <item quantity="one">Alertas desactivadas para %1$d canal</item>
+        <item quantity="other">Alertas desactivadas para %1$d canales</item>
+    </plurals>
     <string name="live_notification_channels_restored_snackbar">Configuración anterior de notificaciones restaurada</string>
     <string name="undo">Deshacer</string>
     <string name="live_notification_channels_empty">Aún no hay canales. Sigue canales, o activa notificaciones desde la página de un canal, para gestionarlos aquí.</string>
@@ -803,7 +810,7 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="live_notification_channels_permission_denied">Permiso de notificaciones denegado — actívalo en los ajustes del sistema para recibir notificaciones en vivo.</string>
     <string name="daily_rewards_category">Recompensas diarias y seguimiento</string>
     <string name="kick_daily_rewards_enabled_title">Activar recompensas diarias y seguimiento</string>
-    <string name="kick_daily_rewards_enabled_summary">Enviar telemetría de visualización para ganar recompensas diarias, rachas y reclamar premios. Desactívalo para ver transmisiones de forma anónima sin seguimiento.</string>
+    <string name="kick_daily_rewards_enabled_summary">Informa a Kick del tiempo de visualización para obtener recompensas diarias y rachas. Al desactivarlo se detienen los informes y el progreso.</string>
     <string name="reward_auto_claim">Reclamar recompensas de Kick automáticamente</string>
     <string name="reward_auto_claim_summary">Reclama automáticamente tu recompensa diaria y los drops terminados. Requiere un inicio de sesión en kick.com hecho dentro de la app.</string>
     <string name="reward_claim_notifications">Avisar sobre recompensas reclamadas</string>
@@ -1235,7 +1242,7 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="welcome_offers_bullet3">• Recompensas diarias: sigue tu tiempo de visualización y progreso de drops</string>
     <string name="welcome_section_account_title">Invitado o con sesión iniciada</string>
     <string name="welcome_account_bullet1">• Invitado: mira todas las transmisiones, PiP y marcadores locales</string>
-    <string name="welcome_account_bullet2">• Con sesión: chat y emotes, sincronización en la nube, alertas en vivo</string>
+    <string name="welcome_account_bullet2">• Inicia sesión para chatear e importar tus canales. Algunas recompensas también requieren una sesión de kick.com en la aplicación.</string>
     <string name="welcome_section_security_title">Seguridad y privacidad transparentes</string>
     <string name="welcome_security_bullet1">• Inicio de sesión seguro: OAuth directo (PKCE) en kick.com</string>
     <string name="welcome_security_bullet2">• Cero fugas: Xtra nunca ve tu contraseña ni tu 2FA</string>
@@ -1368,4 +1375,44 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="followed_videos_partial_failure">No se pudieron actualizar algunos canales. Se muestran los vídeos disponibles.</string>
     <string name="kick_follow_update_failed">No se pudo actualizar el seguimiento en Kick. Inténtalo de nuevo.</string>
     <string name="kick_follow_update_failed_channel">No se pudo actualizar el seguimiento de %1$s.</string>
+    <string name="save_default_order">Guardar orden predeterminado</string>
+    <string name="refresh_failed">No se pudo actualizar. Desliza hacia abajo para reintentar.</string>
+    <string name="load_failed_retry">Error al cargar. Toca para reintentar.</string>
+    <string name="tag_no_comma">Escribe una etiqueta sin comas.</string>
+    <string name="save_filters_hint">Guarda filtros en Popular → Ordenar.</string>
+    <string name="download_added_date">Añadido %s</string>
+    <string name="chat_download_failed">Error de chat · Reintenta en el menú</string>
+    <string name="chat_download_incomplete">Chat incompleto</string>
+    <string name="download_access_lost">Restablece el acceso a la carpeta en los ajustes de descarga.</string>
+    <string name="download_incomplete">Descarga incompleta</string>
+    <string name="download_unreadable">No se puede leer el archivo. Comprueba el acceso.</string>
+    <string name="chat_draft_failed">Entrega sin confirmar</string>
+    <string name="load_older_replies">Cargar respuestas anteriores</string>
+    <string name="reply_thread_title">Hilo de respuestas</string>
+    <string name="open_reply_thread_action">Abrir hilo de respuestas</string>
+    <string name="message_copied">Mensaje copiado</string>
+    <string name="command_user">Toca un nombre del chat para ver el perfil.</string>
+    <string name="command_mods">La lista de moderadores no está disponible aquí.</string>
+    <string name="command_vips">La lista VIP no está disponible aquí.</string>
+    <string name="command_category">Cambia la categoría en el panel de creador de Kick.</string>
+    <string name="drops_claiming">Reclamando…</string>
+    <string name="drops_no_match">No hay campañas que coincidan. Toca para borrar filtros.</string>
+    <string name="clip_preview_unavailable">Vista previa no disponible o caducada. Reintenta para crear otro clip con este título.</string>
+    <string name="clip_save_uncertain">Revisa tus clips antes de volver a guardar.</string>
+    <string name="notifications_blocked">Notificaciones bloqueadas</string>
+    <string name="alerts_reactivated">También se reactivan los avisos de tus otros canales habilitados.</string>
+    <string name="notifications_sync_pending">Guardado localmente. Sincronización de avisos pendiente.</string>
+    <string name="live_widget_cached">Guardado · %1$s</string>
+    <string name="live_widget_no_follows">Aún no sigues ningún canal</string>
+    <string name="live_widget_failed">No se pudo actualizar</string>
+    <string name="seek_duration_range">Introduce entre 1 y 300 segundos</string>
+    <string name="quality_search_terms">resolución tasa de bits</string>
+    <string name="links_search_terms">navegador predeterminado</string>
+    <string name="restore_database">Base de datos de la aplicación</string>
+    <string name="restore_both">Ajustes y base de datos de la aplicación</string>
+    <string name="restore_confirm">Copia compatible. Se reemplazará lo siguiente y se reiniciará la aplicación.\n\n%1$s</string>
+    <string name="login_denied">Inicio de sesión cancelado. Puedes seguir viendo como invitado.</string>
+    <string name="login_expired">Este enlace ya no es válido. Vuelve a iniciar sesión.</string>
+    <string name="update_verifying">Verificando actualización…</string>
+    <string name="update_preparing_install">Preparando instalación…</string>
 </resources>

@@ -28,7 +28,6 @@
     <string name="downloading">Baixando...</string>
     <string name="downloaded">Download concluído</string>
     <string name="uploaded_date">Enviado %s</string>
-    <string name="downloaded_date">Baixado %s</string>
     <string name="log_in">Entrar</string>
     <string name="log_out">Sair</string>
     <string name="specify_time">Especificar horário</string>
@@ -87,6 +86,8 @@
     <string name="stream_ended">A transmissão terminou.</string>
     <string name="view_channel">Ver canal</string>
     <string name="download_pending">Pendente</string>
+    <string name="download_paused">Pausado</string>
+    <string name="download_failed">Falha no download</string>
     <string name="downloading_progress">Baixando: %d%%</string>
     <string name="pause">Pausar</string>
     <string name="play">Reproduzir</string>
@@ -144,7 +145,6 @@
     <string name="playback_speed">Velocidade de reprodução</string>
     <string name="hold_to_speed">Velocidade ao manter pressionado</string>
     <string name="quality">Qualidade</string>
-    <string name="saved_value">Valor salvo</string>
     <string name="video_type_archive">Transmissão passada</string>
     <string name="video_type_highlight">Destaque</string>
     <string name="video_type_upload">Vídeo enviado</string>
@@ -725,9 +725,10 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="opening_stream">Abrindo a transmissão…</string>
     <string name="no_file_explorer">Nenhum gerenciador de arquivos encontrado</string>
     <string name="chat_downloading_progress">Chat: %d%%</string>
+    <string name="chat_finalizing">Salvando chat…</string>
+    <string name="video_download_size_progress">Vídeo: %1$d%% · %2$.1f MB</string>
     <string name="change_chat_file">Alterar arquivo do chat</string>
     <string name="download_queued">Na fila</string>
-    <string name="download_blocked">Aguardando conexão com a internet</string>
     <string name="download_blocked_wifi">Aguardando conexão Wi-Fi</string>
     <string name="download_wifi_only">Baixar somente por Wi-Fi</string>
     <string name="download_waiting_for_stream">Aguardando a transmissão</string>
@@ -767,7 +768,7 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="update_check_frequency_daily">Diariamente (uma vez por dia)</string>
     <string name="update_check_frequency_weekly">Semanalmente (a cada 7 dias)</string>
     <string name="update_check_frequency_monthly">Mensalmente (a cada 30 dias)</string>
-    <string name="update_remind_later">Lembrar mais tarde</string>
+    <string name="update_remind_later">Na próxima verificação</string>
     <string name="update_skip_version">Ignorar esta atualização</string>
     <string name="update_action_update">Atualizar</string>
     <string name="update_whats_new">Novidades</string>
@@ -789,8 +790,14 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="live_notification_channels_disable_all">Desativar todos</string>
     <string name="live_notification_channels_disable_all_message">Desativar as notificações ao vivo de todos os canais?</string>
     <string name="live_notification_channels_disable_all_count_message">Desativar as notificações ao vivo de todos os %1$d canais ativados?</string>
-    <string name="live_notification_channels_enabled_all_snackbar">Notificações ao vivo ativadas para todos os canais</string>
-    <string name="live_notification_channels_disabled_all_snackbar">Notificações ao vivo desativadas para todos os canais</string>
+    <plurals name="live_notification_channels_enabled_all_snackbar">
+        <item quantity="one">Alertas salvos para %1$d canal</item>
+        <item quantity="other">Alertas salvos para %1$d canais</item>
+    </plurals>
+    <plurals name="live_notification_channels_disabled_all_snackbar">
+        <item quantity="one">Alertas desativados para %1$d canal</item>
+        <item quantity="other">Alertas desativados para %1$d canais</item>
+    </plurals>
     <string name="live_notification_channels_restored_snackbar">Configuração anterior de notificações restaurada</string>
     <string name="undo">Desfazer</string>
     <string name="live_notification_channels_empty">Você ainda não tem canais. Siga canais ou ative as notificações na página de um canal para gerenciá-los aqui.</string>
@@ -803,7 +810,7 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="live_notification_channels_permission_denied">Permissão para notificações negada — ative-a nas configurações do sistema para receber notificações de transmissões ao vivo.</string>
     <string name="daily_rewards_category">Recompensas diárias e acompanhamento</string>
     <string name="kick_daily_rewards_enabled_title">Ativar recompensas diárias e acompanhamento de transmissões</string>
-    <string name="kick_daily_rewards_enabled_summary">Envie dados de visualização para ganhar recompensas diárias, manter sequências e resgatar prêmios. Desative para assistir a transmissões anonimamente, sem rastreamento.</string>
+    <string name="kick_daily_rewards_enabled_summary">Envie o tempo assistido à Kick para ganhar recompensas diárias e sequências. Desativar interrompe o envio e o progresso.</string>
     <string name="reward_auto_claim">Resgatar recompensas do Kick automaticamente</string>
     <string name="reward_auto_claim_summary">Resgata automaticamente sua recompensa diária e os drops concluídos. É necessário fazer login no kick.com pelo app.</string>
     <string name="reward_claim_notifications">Notificar sobre recompensas resgatadas</string>
@@ -1230,7 +1237,7 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="welcome_offers_bullet3">• Recompensas diárias: acompanha automaticamente o tempo assistido e o progresso nas recompensas</string>
     <string name="welcome_section_account_title">Convidado ou conectado</string>
     <string name="welcome_account_bullet1">• Convidado: assista a todas as lives, use PiP e salve favoritos no dispositivo</string>
-    <string name="welcome_account_bullet2">• Conectado: converse e use emotes, sincronize na nuvem e receba alertas de lives</string>
+    <string name="welcome_account_bullet2">• Entre para conversar e importar canais seguidos. Algumas recompensas também exigem uma sessão do kick.com no aplicativo.</string>
     <string name="welcome_section_security_title">Segurança e privacidade sem rodeios</string>
     <string name="welcome_security_bullet1">• Login seguro: OAuth direto (PKCE) em kick.com</string>
     <string name="welcome_security_bullet2">• Sem vazamentos: o Xtra nunca vê sua senha nem seu código de autenticação em duas etapas</string>
@@ -1363,4 +1370,44 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="followed_videos_partial_failure">Não foi possível atualizar alguns canais. Exibindo os vídeos disponíveis.</string>
     <string name="kick_follow_update_failed">Não foi possível atualizar o seguimento na Kick. Tente novamente.</string>
     <string name="kick_follow_update_failed_channel">Não foi possível atualizar o acompanhamento de %1$s.</string>
+    <string name="save_default_order">Salvar ordem padrão</string>
+    <string name="refresh_failed">Falha ao atualizar. Puxe para baixo para tentar de novo.</string>
+    <string name="load_failed_retry">Falha ao carregar. Toque para tentar novamente.</string>
+    <string name="tag_no_comma">Digite uma tag sem vírgulas.</string>
+    <string name="save_filters_hint">Salve filtros em Popular → Ordenar.</string>
+    <string name="download_added_date">Adicionado em %s</string>
+    <string name="chat_download_failed">Erro no chat · Tente pelo menu</string>
+    <string name="chat_download_incomplete">Chat incompleto</string>
+    <string name="download_access_lost">Restaure o acesso à pasta nas configurações de download.</string>
+    <string name="download_incomplete">Download incompleto</string>
+    <string name="download_unreadable">Não foi possível ler o arquivo. Verifique o acesso.</string>
+    <string name="chat_draft_failed">Envio não confirmado</string>
+    <string name="load_older_replies">Carregar respostas anteriores</string>
+    <string name="reply_thread_title">Tópico de respostas</string>
+    <string name="open_reply_thread_action">Abrir tópico de respostas</string>
+    <string name="message_copied">Mensagem copiada</string>
+    <string name="command_user">Toque em um nome no chat para abrir o perfil.</string>
+    <string name="command_mods">A lista de moderadores não está disponível aqui.</string>
+    <string name="command_vips">A lista VIP não está disponível aqui.</string>
+    <string name="command_category">Altere a categoria no painel do criador da Kick.</string>
+    <string name="drops_claiming">Resgatando…</string>
+    <string name="drops_no_match">Nenhuma campanha encontrada. Toque para limpar os filtros.</string>
+    <string name="clip_preview_unavailable">Prévia indisponível ou expirada. Tente de novo para iniciar outro clipe com este título.</string>
+    <string name="clip_save_uncertain">Confira seus clipes antes de salvar novamente.</string>
+    <string name="notifications_blocked">Notificações bloqueadas</string>
+    <string name="alerts_reactivated">Isso também reativa alertas dos outros canais habilitados.</string>
+    <string name="notifications_sync_pending">Salvo no dispositivo. Sincronização de alertas pendente.</string>
+    <string name="live_widget_cached">Em cache · %1$s</string>
+    <string name="live_widget_no_follows">Você ainda não segue nenhum canal</string>
+    <string name="live_widget_failed">Falha ao atualizar</string>
+    <string name="seek_duration_range">Digite entre 1 e 300 segundos</string>
+    <string name="quality_search_terms">resolução taxa de bits</string>
+    <string name="links_search_terms">navegador padrão</string>
+    <string name="restore_database">Banco de dados do aplicativo</string>
+    <string name="restore_both">Configurações e banco de dados do aplicativo</string>
+    <string name="restore_confirm">Backup compatível. O conteúdo abaixo será substituído e o aplicativo será reiniciado.\n\n%1$s</string>
+    <string name="login_denied">Login cancelado. Você pode continuar assistindo como visitante.</string>
+    <string name="login_expired">Este link não é mais válido. Inicie o login de novo.</string>
+    <string name="update_verifying">Verificando atualização…</string>
+    <string name="update_preparing_install">Preparando instalação…</string>
 </resources>

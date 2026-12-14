@@ -74,6 +74,8 @@ class OfflineVideo(
     var id = 0
 
     companion object {
+        const val CHAT_UNAVAILABLE = -2
+        const val CHAT_FAILED = -1
         const val STATUS_PENDING = 0
         const val STATUS_DOWNLOADING = 1
         const val STATUS_DOWNLOADED = 2
@@ -85,5 +87,7 @@ class OfflineVideo(
         const val STATUS_QUEUED_WIFI = 8
         const val STATUS_WAITING_FOR_STREAM = 9
         const val STATUS_DELETING_COMPLETED = 10
+        const val STATUS_PAUSED = 11
+        const val STATUS_FAILED = 12
     }
 }

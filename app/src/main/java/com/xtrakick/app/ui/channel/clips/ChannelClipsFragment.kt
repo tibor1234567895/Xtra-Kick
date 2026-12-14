@@ -30,6 +30,7 @@ import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.common.VideosSortDialog
 import com.xtrakick.app.ui.download.DownloadDialog
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -117,10 +118,10 @@ class ChannelClipsFragment : PagedListFragment(), Scrollable, Sortable, VideosSo
         initializeAdapter(binding, pagingAdapter)
     }
 
-    override fun setupSortBar(sortBar: SortBarBinding) {
+    override fun setupSortBar(sortBar: SortBarBinding, scope: CoroutineScope) {
         sortBar.root.visibility = View.VISIBLE
         sortBar.root.setOnClickListener {
-            viewLifecycleOwner.lifecycleScope.launch {
+            scope.launch {
                 VideosSortDialog.newInstance(
                     sort = viewModel.sort,
                     period = viewModel.period,
@@ -129,8 +130,8 @@ class ChannelClipsFragment : PagedListFragment(), Scrollable, Sortable, VideosSo
                 ).show(childFragmentManager, null)
             }
         }
-        viewLifecycleOwner.lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.STARTED) {
+        scope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.sortText.collectLatest {
                     sortBar.sortText.text = it
                 }

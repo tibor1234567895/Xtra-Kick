@@ -114,8 +114,9 @@ class FollowedLiveStreamsRepository @Inject constructor(
         val networkSucceeded: Boolean = true,
     )
 
-    private data class LiveCache(val account: String, val cachedAt: Long, val items: List<Stream>)
+    internal data class LiveCache(val account: String, val cachedAt: Long, val items: List<Stream>)
     @Volatile private var liveCache: LiveCache? = null
+    @Volatile private var progressiveCache: LiveCache? = null
 
     /**
      * @param forceRefresh ignore TTL cache
@@ -150,9 +151,13 @@ class FollowedLiveStreamsRepository @Inject constructor(
                     return@withLock LoadResult(it, true)
                 }
             }
-            loadLiveFollowedUncached(allowPerChannelFallback, account, forceRefresh) { items ->
-                liveCache = LiveCache(account, System.currentTimeMillis(), items)
-                publish(items)
+            try {
+                loadLiveFollowedUncached(allowPerChannelFallback, account, forceRefresh) { items ->
+                    progressiveCache = LiveCache(account, System.currentTimeMillis(), items)
+                    publish(items)
+                }
+            } finally {
+                progressiveCache = null
             }.also {
                 if (it.networkSucceeded) {
                     lastLoadAllowedFallback = allowPerChannelFallback
@@ -357,15 +362,23 @@ class FollowedLiveStreamsRepository @Inject constructor(
 
     private fun accountKey(): String = applicationContext.tokenPrefs().getString(AppConstants.KICK_USER_ID, null).orEmpty()
 
-    private fun freshCache(maxAgeMs: Long = CACHE_TTL_MS): List<Stream>? {
+    internal suspend fun hasFollows() = localFollowsChannel.loadFollows().isNotEmpty()
+
+    private fun freshCache(maxAgeMs: Long = CACHE_TTL_MS) = progressiveCache?.takeIf {
+        it.account == accountKey() && System.currentTimeMillis() - it.cachedAt in 0..maxAgeMs
+    }?.items ?: cachedSnapshot(maxAgeMs)?.items
+
+    internal fun cachedSnapshot(maxAgeMs: Long): LiveCache? {
+        val account = accountKey()
+        val now = System.currentTimeMillis()
         liveCache?.let {
-            if (it.account == accountKey() && System.currentTimeMillis() - it.cachedAt <= maxAgeMs) return it.items
+            if (it.account == account && now - it.cachedAt in 0..maxAgeMs) return it
         }
         val payload = applicationContext.prefs().getString(CACHE_KEY, null)
             ?.let { encoded -> runCatching { json.decodeFromString<CachePayload>(encoded) }.getOrNull() }
             ?: return null
-        if (payload.account != accountKey() || System.currentTimeMillis() - payload.cachedAt > maxAgeMs) return null
-        return payload.items.map { it.toStream() }.sortedByViewersDesc()
+        if (payload.account != account || now - payload.cachedAt !in 0..maxAgeMs) return null
+        return LiveCache(account, payload.cachedAt, payload.items.map { it.toStream() }.sortedByViewersDesc())
     }
 
     private data class PartialResult(
@@ -642,6 +655,7 @@ class FollowedLiveStreamsRepository @Inject constructor(
                 )
             }
         )
+        liveCache = LiveCache(account, payload.cachedAt, items)
         applicationContext.prefs().edit()
             .putString(CACHE_KEY, json.encodeToString(payload))
             .apply()

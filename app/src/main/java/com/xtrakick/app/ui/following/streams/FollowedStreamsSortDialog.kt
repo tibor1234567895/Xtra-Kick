@@ -114,8 +114,11 @@ class FollowedStreamsSortDialog : BottomSheetDialogFragment(), AddTagDialog.OnTa
     }
 
     override fun onTagSelected(tag: String) {
-        if (!selectedTags.any { it.equals(tag, ignoreCase = true) }) {
-            selectedTags.add(tag)
+        val normalized = tag.trim()
+        if (com.xtrakick.app.ui.common.TagFilterHelper.cleanTag(normalized).isNotEmpty() &&
+            !com.xtrakick.app.ui.common.TagFilterHelper.isTagActive(normalized, selectedTags)
+        ) {
+            selectedTags.add(normalized)
             updateTagGroup()
         }
     }

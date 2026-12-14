@@ -199,8 +199,17 @@ class ClipTimelineView @JvmOverloads constructor(
         canvas.drawCircle(playheadX, bottom - playheadCapRadiusPx, playheadCapRadiusPx, playheadPaint)
     }
 
+    override fun setEnabled(enabled: Boolean) {
+        if (!enabled && dragTarget != DragTarget.NONE) {
+            dragTarget = DragTarget.NONE
+            parent?.requestDisallowInterceptTouchEvent(false)
+        }
+        super.setEnabled(enabled)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!isEnabled) return false
         val x = event.x
 
         when (event.actionMasked) {

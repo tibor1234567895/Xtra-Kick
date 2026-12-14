@@ -21,10 +21,10 @@ import androidx.core.net.toUri
 import androidx.hilt.work.HiltWorker
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.xtrakick.app.R
-import com.xtrakick.app.model.chat.Emote
 import com.xtrakick.app.model.chat.ChatBadge
 import com.xtrakick.app.model.chat.ChatEmote
 import com.xtrakick.app.model.kick.KickMessage
@@ -48,19 +48,22 @@ import dagger.assisted.AssistedInject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -73,9 +76,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import com.xtrakick.app.util.NetworkUtils
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 import okhttp3.OkHttpClient
@@ -83,11 +86,13 @@ import okhttp3.Request
 import org.chromium.net.CronetEngine
 import java.io.File
 import java.io.FileOutputStream
+import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 import java.time.Instant
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicIntegerArray
 import java.util.concurrent.atomic.AtomicLong
@@ -187,6 +192,10 @@ class VideoDownloadWorker @AssistedInject constructor(
         return offlineRepository.withVideoFiles(video, wait = true) { runDownload() } ?: Result.failure()
     }
 
+    private fun ensureDownloadRunning() {
+        if (isStopped) throw CancellationException("download stopped")
+    }
+
     private suspend fun runDownload(): Result {
         offlineVideo = offlineRepository.getVideoById(inputData.getInt(KEY_VIDEO_ID, 0)) ?: return Result.failure()
         val forceChatRedownload = inputData.getBoolean(KEY_FORCE_CHAT_REDOWNLOAD, false)
@@ -205,21 +214,18 @@ class VideoDownloadWorker @AssistedInject constructor(
         val http = NetworkUtils.resolveHttpEngine(networkLibrary, httpEngine)
         val cronet = NetworkUtils.resolveCronetEngine(networkLibrary, cronetEngine)
         val sourceUrl = offlineVideo.sourceUrl!!
-        if (isStopped) {
-            val _ = runCatching { offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_PENDING }) }
-            return Result.failure()
-        }
+        ensureDownloadRunning()
         val downloadPath = offlineVideo.downloadPath
         if (downloadPath != null && downloadPath.toUri().scheme == ContentResolver.SCHEME_CONTENT &&
             !context.hasPersistedUriPermission(downloadPath, read = true, write = true)) {
             DiagnosticLogger.e("VideoDownloadWorker", "Shared directory permission missing or revoked for $downloadPath")
-            offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_BLOCKED })
+            offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_FAILED })
             return Result.failure()
         }
         if (forceChatRedownload) {
             if (!DownloadStorage.isOutputIntact(context, offlineVideo.url)) {
                 DiagnosticLogger.e("VideoDownloadWorker", "Redownload chat refused: saved video file is missing")
-                offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_PENDING })
+                offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_FAILED })
                 return Result.failure()
             }
             videoPhaseSkipped = true
@@ -233,17 +239,7 @@ class VideoDownloadWorker @AssistedInject constructor(
             val path = offlineVideo.downloadPath!!
             val from = offlineVideo.fromTime ?: 0L
             val to = offlineVideo.toTime
-            // Chat runs alongside video when its inputs are already known (clips,
-            // or resumes with a refined range). Fresh VODs launch once the playlist
-            // range is resolved below.
-            val chatPrerequisitesReady = !offlineVideo.clipId.isNullOrBlank() ||
-                (offlineVideo.sourceStartPosition != null && offlineVideo.duration != null)
             val chatScope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { ownedChatScope = it }
-            var earlyChatJob: Job? = if (chatPrerequisitesReady) {
-                chatScope.launch {
-                    startChatJobSafely(path, forceChatRedownload)
-                }
-            } else null
             val isShared = path.toUri().scheme == ContentResolver.SCHEME_CONTENT
             var playlistUrl = sourceUrl
             var playlist = when {
@@ -313,19 +309,12 @@ class VideoDownloadWorker @AssistedInject constructor(
                     }
                 }).let { if (it < 0) -it - 1 else it }.coerceIn(fromIndex, size - 1)
             }
-            // Fresh VOD: the download range is resolved, so chat can start downloading
-            // in parallel with the segment phase instead of after it. The persisted
-            // range is what startChatJob reads; the branches below re-persist the
-            // same values alongside their own fields.
-            if (offlineVideo.clipId.isNullOrBlank() && earlyChatJob == null) {
+            if (!chatRangeKnown) {
                 val chatStartPosition = relativeStartTimes[fromIndex]
                 offlineRepository.updateSourceRange(offlineVideo.apply {
                     sourceStartPosition = chatStartPosition
                     duration = relativeStartTimes[toIndex] + durations[toIndex] - chatStartPosition - 1000L
                 })
-                earlyChatJob = chatScope.launch {
-                    startChatJobSafely(path, forceChatRedownload)
-                }
             }
             val resolvedCount = toIndex - fromIndex + 1
             var resetSingleFile = false
@@ -385,7 +374,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                 } else {
                     if (!DownloadStorage.isOutputIntact(context, resumeUrl)) {
                         DiagnosticLogger.e("VideoDownloadWorker", "Resume refused: converted video file is missing")
-                        offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_PENDING })
+                        offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_FAILED })
                         return Result.failure()
                     }
                     videoPhaseSkipped = true
@@ -397,10 +386,14 @@ class VideoDownloadWorker @AssistedInject constructor(
             val concurrency = context.prefs().getInt(AppConstants.DOWNLOAD_CONCURRENT_LIMIT, 10).coerceIn(1, 32)
             val count = MutableStateFlow(0)
             videoOutputTouched = !videoPhaseSkipped
-            val jobs = if (videoPhaseSkipped) {
-                emptyList<Job>()
-            } else if (offlineVideo.playlistToFile) {
-                val remainingSegments = selectedSegments.drop(offlineVideo.progress.coerceAtLeast(0))
+            val savedCount = offlineVideo.progress.coerceIn(0, selectedSegments.size)
+            // Start history alongside the first segment, after playlist and resume checks.
+            // join() also starts a lazy job when only chat remains.
+            val chatJob = chatScope.launch(start = CoroutineStart.LAZY) {
+                startChatJobSafely(path, forceChatRedownload)
+            }
+            if (!videoPhaseSkipped && offlineVideo.playlistToFile) {
+                val remainingSegments = selectedSegments.subList(savedCount, selectedSegments.size)
                 val videoFileUri = if (!offlineVideo.url.isNullOrBlank()) {
                     var fileUri = offlineVideo.url!!
                     if (resetSingleFile) {
@@ -472,6 +465,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                     clearStaleDownloadSegments(context.cacheDir)
                     val stagingRunToken = System.nanoTime()
                     downloadSegments(remainingSegments, concurrency) { id, segment ->
+                        if (id == 0) chatJob.start()
                         // Download to a staging file first, then append in write
                         // order. Waiting for the write turn while holding the open
                         // network response buffers every in-flight stream in memory
@@ -525,7 +519,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                         updateDownloadNotification()
                     }
                 }
-            } else {
+            } else if (!videoPhaseSkipped) {
                 val assetNames = (selectedSegments.map { it.uri } + listOfNotNull(playlist.initSegmentUri))
                     .distinct().associateWith(PlaylistUtils::assetFileName)
                 val dirDoc = if (isShared) DownloadStorage.containerDoc(context, path.toUri(), offlineVideo) else null
@@ -551,7 +545,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                     segments = selectedSegments.map { it.copy(uri = localReference(it.uri)) },
                 )
                 openDownloadOutput(playlistFileUri, isShared).use { PlaylistUtils.writeMediaPlaylist(localPlaylist, it) }
-                val savedSegments = selectedSegments.take(offlineVideo.progress.coerceAtLeast(0))
+                val savedSegments = selectedSegments.subList(0, savedCount)
                 val requiredSizes = PlaylistUtils.requiredAssetSizes(selectedSegments)
                 val childSizes = if (dirDoc != null && savedSegments.isNotEmpty()) {
                     DownloadStorage.childDocumentSizes(context, dirDoc.uri)
@@ -560,7 +554,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                     val sizes = if (index == 0) emptyMap() else childSizes
                     DownloadStorage.isAssetReadable(context, assetTargets.getValue(uri), requiredSizes[uri] ?: 1L, sizes)
                 }.toSet()
-                val resumeProgress = savedSegments.takeWhile { it.uri in verifiedAssets }.size
+                val resumeProgress = savedSegments.asSequence().takeWhile { it.uri in verifiedAssets }.count()
                 if (offlineVideo.progress != resumeProgress) {
                     offlineRepository.updateProgress(offlineVideo.apply { progress = resumeProgress })
                 }
@@ -579,7 +573,8 @@ class VideoDownloadWorker @AssistedInject constructor(
                     downloadedAssets.add(uri)
                 }
                 val assetLocks = assetNames.keys.associateWith { Mutex() }
-                downloadSegments(selectedSegments.drop(resumeProgress), concurrency) { id, segment ->
+                downloadSegments(selectedSegments.subList(resumeProgress, selectedSegments.size), concurrency) { id, segment ->
+                    if (id == 0) chatJob.start()
                     assetLocks.getValue(segment.uri).withLock {
                         if (segment.uri !in downloadedAssets) {
                             val target = assetTargets.getValue(segment.uri)
@@ -595,12 +590,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                     updateDownloadNotification()
                 }
             }
-            jobs.joinAll()
-            if (earlyChatJob != null) {
-                earlyChatJob.join()
-            } else {
-                startChatJobSafely(path, forceChatRedownload)
-            }
+            chatJob.join()
 
         } else {
             val path = offlineVideo.downloadPath!!
@@ -652,12 +642,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                 offlineRepository.updateProgress(offlineVideo.apply { progress = offlineVideo.maxProgress })
                 setForeground(createForegroundInfo())
             }
-            val chatJob = earlyChatJob
-            if (chatJob != null) {
-                chatJob.join()
-            } else {
-                startChatJobSafely(path, forceChatRedownload)
-            }
+            earlyChatJob?.join() ?: startChatJobSafely(path, forceChatRedownload)
 
         }
         // Both the video jobs and the chat job have joined above, so neither can
@@ -727,19 +712,24 @@ class VideoDownloadWorker @AssistedInject constructor(
         } else {
             // The counter ended off the freshly resolved range: surface a repairable
             // state instead of declaring a broken download complete.
-            offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_PENDING })
+            offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_FAILED })
             return Result.failure()
         }
         return Result.success()
         } catch (e: CancellationException) {
-            withContext(kotlinx.coroutines.NonCancellable) {
+            withContext(NonCancellable) {
                 runCatching {
                     val completedIntact = !videoOutputTouched &&
                         (preRunStatus == OfflineVideo.STATUS_DOWNLOADED || forceChatRedownload ||
                             (offlineVideo.maxProgress > 0 && offlineVideo.progress == offlineVideo.maxProgress)) &&
                         DownloadStorage.isOutputIntact(context, offlineVideo.url)
                     offlineRepository.updateStatus(offlineVideo.apply {
-                        status = if (completedIntact) OfflineVideo.STATUS_DOWNLOADED else OfflineVideo.STATUS_PENDING
+                        status = when {
+                            completedIntact -> OfflineVideo.STATUS_DOWNLOADED
+                            isStopped && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                stopReason != WorkInfo.STOP_REASON_CANCELLED_BY_APP -> OfflineVideo.STATUS_QUEUED
+                            else -> OfflineVideo.STATUS_PAUSED
+                        }
                     })
                 }
             }
@@ -757,12 +747,12 @@ class VideoDownloadWorker @AssistedInject constructor(
                         (offlineVideo.maxProgress > 0 && offlineVideo.progress == offlineVideo.maxProgress)) &&
                     DownloadStorage.isOutputIntact(context, offlineVideo.url)
                 offlineRepository.updateStatus(offlineVideo.apply {
-                    status = if (completedIntact) OfflineVideo.STATUS_DOWNLOADED else OfflineVideo.STATUS_PENDING
+                    status = if (completedIntact) OfflineVideo.STATUS_DOWNLOADED else OfflineVideo.STATUS_FAILED
                 })
             }
             return Result.failure()
         } finally {
-            withContext(kotlinx.coroutines.NonCancellable) {
+            withContext(NonCancellable) {
                 val job = ownedChatScope?.coroutineContext?.get(Job)
                 if (job?.children?.any { it.isActive } == true) delay(2_000L)
                 job?.cancel()
@@ -776,32 +766,43 @@ class VideoDownloadWorker @AssistedInject constructor(
         val comments = mutableListOf<JsonObject>()
         val badgePairs = linkedSetOf<Pair<String, String>>()
         val emoteIds = linkedSetOf<String>()
-        val words = linkedSetOf<String>()
         var pages = 0
     }
 
     // Chat failures must neither fail the video download nor leave it stuck in
     // STATUS_DOWNLOADING; the force-chat-redownload flow can repair chat later.
     private suspend fun startChatJobSafely(path: String, forceChatRedownload: Boolean) {
+        var staged: String? = null
         try {
-            startChatJob(path, forceChatRedownload)
+            startChatJob(path, forceChatRedownload) { staged = it }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: ChatUnavailable) {
+            recordChatFailure(e, OfflineVideo.CHAT_UNAVAILABLE)
         } catch (e: Exception) {
-            if (!currentCoroutineContext().isActive || isStopped) {
-                // Stopped mid-write: JsonWriter.close() throws "Incomplete document"
-                // while unwinding. Cancellation wins; a resume redoes the chat file.
-                throw CancellationException("chat job cancelled", e)
-            }
-            Log.e("VideoDownloadWorker", "chat download failed", e)
-            offlineRepository.updateChatProgress(offlineVideo.apply {
-                chatProgress = offlineVideo.maxChatProgress
-            })
+            recordChatFailure(e, OfflineVideo.CHAT_FAILED)
+        } finally {
+            staged?.takeIf { it != offlineVideo.chatUrl }?.let(::removeChatOutput)
         }
     }
 
-    private suspend fun startChatJob(path: String, forceChatRedownload: Boolean) {
-        if ((offlineVideo.downloadChat || forceChatRedownload) && offlineVideo.chatProgress < offlineVideo.maxChatProgress) {
+    private suspend fun recordChatFailure(error: Exception, status: Int) {
+        if (!currentCoroutineContext().isActive || isStopped) {
+            throw CancellationException("chat job cancelled", error)
+        }
+        Log.e("VideoDownloadWorker", "chat download failed", error)
+        if (status == OfflineVideo.CHAT_UNAVAILABLE) {
+            ChatPageCheckpoint.directory(context.noBackupFilesDir, offlineVideo.id).deleteRecursively()
+        }
+        offlineRepository.updateChatProgress(offlineVideo.apply { chatProgress = status })
+    }
+
+    private class ChatUnavailable : IOException()
+
+    private fun <T : Any> T?.requireChatData(): T = this ?: throw ChatUnavailable()
+
+    private suspend fun startChatJob(path: String, forceChatRedownload: Boolean, onCreated: (String) -> Unit) {
+        if (forceChatRedownload || (offlineVideo.downloadChat && offlineVideo.chatProgress < offlineVideo.maxChatProgress)) {
             val isClip = !offlineVideo.clipId.isNullOrBlank()
             // Clips resolve their real-time start from the playlist (same as live
             // playback); VODs use the stored source position.
@@ -815,31 +816,16 @@ class VideoDownloadWorker @AssistedInject constructor(
                         }
                 }.getOrNull()
             } else null
-            suspend fun markChatComplete() {
-                offlineRepository.updateChatProgress(offlineVideo.apply {
-                    chatProgress = maxChatProgress
-                })
-            }
-            val videoId: String = if (isClip) {
+            val videoId: String = (if (isClip) {
                 (offlineVideo.clipId ?: offlineVideo.videoId).takeIf { !it.isNullOrBlank() && clipStartMs != null }
             } else {
                 offlineVideo.videoId.takeIf { !it.isNullOrBlank() }
-            } ?: run {
-                // No chat source: mark complete so the download can finish.
-                markChatComplete()
-                return
-            }
-            val startPosition: Long = if (isClip) 0L else (offlineVideo.sourceStartPosition ?: run {
-                markChatComplete()
-                return
-            })
+            }).requireChatData()
+            val startPosition: Long = if (isClip) 0L else offlineVideo.sourceStartPosition.requireChatData()
             val duration: Long = if (isClip) {
                 offlineVideo.duration?.takeIf { it > 0 } ?: 300_000L
             } else {
-                (offlineVideo.duration ?: run {
-                    markChatComplete()
-                    return
-                })
+                offlineVideo.duration.requireChatData()
             }
             videoId.let {
                 val isShared = path.toUri().scheme == ContentResolver.SCHEME_CONTENT
@@ -848,67 +834,31 @@ class VideoDownloadWorker @AssistedInject constructor(
                 val requestedDurationSeconds = offlineVideo.fromTime?.let { from ->
                     offlineVideo.toTime?.let { to -> ((to - from).coerceAtLeast(0L) / 1000L).toInt() }
                 } ?: 0
-                val durationSeconds = maxOf((duration / 1000).toInt(), requestedDurationSeconds)
+                val durationSeconds = maxOf((duration / 1000).toInt(), requestedDurationSeconds, 2)
                 val requestedEndTimeSeconds = offlineVideo.toTime?.let { (it / 1000L).toInt() } ?: 0
                 val endTimeSeconds = maxOf(startTimeSeconds + durationSeconds, requestedEndTimeSeconds + 120)
-                val fileName = "${DownloadStorage.sanitizeSegment(videoId, "video")}${offlineVideo.quality ?: ""}${offlineVideo.downloadDate}_chat.json"
+                val stem = DownloadStorage.sanitizeSegment(videoId, "video") +
+                    DownloadStorage.sanitizeSegment(offlineVideo.quality.orEmpty(), "") + offlineVideo.downloadDate
+                val fileName = stem + "_" + UUID.randomUUID() + "_chat.json"
                 val savedChatEmotes = hashSetOf<String>()
                 val savedBadges = hashSetOf<Pair<String, String>>()
-                val savedEmotes = hashSetOf<String>()
                 val existingChatFileUri = offlineVideo.chatUrl
-                val existingChatFileAccessible = if (!existingChatFileUri.isNullOrBlank()) {
-                    canOpenChatFile(existingChatFileUri, isShared)
+                val container = offlineVideo.url?.let { DownloadStorage.containerOfUrl(it, path) }
+                val fileUri = if (isShared) {
+                    val parent = container?.takeIf { it != path }?.toUri()
+                        ?: DownloadStorage.containerDoc(context, path.toUri(), offlineVideo).uri
+                    checkNotNull(android.provider.DocumentsContract.createDocument(context.contentResolver, parent, "application/json", fileName)) {
+                        "Could not create chat file"
+                    }.toString()
                 } else {
-                    false
+                    val parent = container?.let(::File) ?: DownloadStorage.containerFile(path, offlineVideo)
+                    parent.mkdirs()
+                    File(parent, fileName).also { check(it.createNewFile()) }.absolutePath
                 }
-                val fileUri = if (forceChatRedownload && existingChatFileAccessible) {
-                    existingChatFileUri!!
-                } else if (!offlineVideo.url.isNullOrBlank()) {
-                    // Co-locate chat with the video container (new subfolder or legacy flat).
-                    val container = DownloadStorage.containerOfUrl(offlineVideo.url, path)
-                    val resolved = if (isShared) {
-                        val parentUri = runCatching { container?.toUri() ?: path.toUri() }.getOrNull() ?: path.toUri()
-                        runCatching {
-                            context.contentResolver.let { resolver ->
-                                val existing = runCatching {
-                                    androidx.documentfile.provider.DocumentFile.fromTreeUri(context, path.toUri())
-                                        ?.findFile(fileName)?.takeIf { it.isFile }?.uri
-                                }.getOrNull()
-                                existing?.toString()
-                                    ?: android.provider.DocumentsContract.createDocument(resolver, parentUri, "application/json", fileName)?.toString()
-                                    ?: run {
-                                        val dirDoc = DownloadStorage.containerDoc(context, path.toUri(), offlineVideo)
-                                        SafStorageUtils.getOrCreateFileInDir(dirDoc, fileName, "application/json").toString()
-                                    }
-                            }
-                        }.getOrNull() ?: run {
-                            val dirDoc = DownloadStorage.containerDoc(context, path.toUri(), offlineVideo)
-                            SafStorageUtils.getOrCreateFileInDir(dirDoc, fileName, "application/json").toString()
-                        }
-                    } else {
-                        val parent = container ?: path
-                        File(parent).mkdirs()
-                        "$parent${File.separator}$fileName"
-                    }
-                    offlineRepository.updateChatLocation(offlineVideo.apply {
-                        maxChatProgress = durationSeconds
-                        chatUrl = resolved
-                    })
-                    resolved
-                } else {
-                    val fileUri = if (isShared) {
-                        val dirDoc = DownloadStorage.containerDoc(context, path.toUri(), offlineVideo)
-                        SafStorageUtils.getOrCreateFileInDir(dirDoc, fileName, "application/json").toString()
-                    } else {
-                        val dir = DownloadStorage.containerFile(path, offlineVideo)
-                        "$dir${File.separator}$fileName"
-                    }
-                    offlineRepository.updateChatLocation(offlineVideo.apply {
-                        maxChatProgress = durationSeconds
-                        chatUrl = fileUri
-                    })
-                    fileUri
-                }
+                check(fileUri != existingChatFileUri)
+                onCreated(fileUri)
+                offlineVideo.maxChatProgress = durationSeconds
+                offlineRepository.updateChatTotal(offlineVideo)
                 val downloadEmotes = offlineVideo.downloadChatEmotes
                 val networkLibrary = context.prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp")
                 val http = NetworkUtils.resolveHttpEngine(networkLibrary, httpEngine)
@@ -919,40 +869,42 @@ class VideoDownloadWorker @AssistedInject constructor(
                 val useWebp = context.prefs().getBoolean(AppConstants.CHAT_USE_WEBP, true)
                 val channelId = offlineVideo.channelId
                 val channelLogin = offlineVideo.channelLogin
-                val emoteList = emptyList<Emote>()
-                var completedChatBytes = 0L
-                if (isShared) {
-                    context.contentResolver.openFileDescriptor(fileUri.toUri(), "rw")?.use {
-                        FileOutputStream(it.fileDescriptor).use { output ->
-                            output.channel.truncate(0L)
-                        }
-                    }
+                val checkpoints = ChatPageCheckpoint.directory(context.noBackupFilesDir, offlineVideo.id)
+                val destination = if (isShared) {
+                    checkNotNull(context.contentResolver.openOutputStream(fileUri.toUri(), "w")) { "Cannot write chat" }
                 } else {
-                    FileOutputStream(fileUri, false).use { output ->
-                        output.channel.truncate(0L)
+                    FileOutputStream(fileUri, false)
+                }
+                // Count the actual UTF-8 bytes, including JSON escaping and downloaded images.
+                val output = object : FilterOutputStream(destination) {
+                    var written = 0L
+
+                    override fun write(value: Int) {
+                        out.write(value)
+                        written++
+                    }
+
+                    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                        out.write(bytes, offset, length)
+                        written += length
                     }
                 }
-                if (isShared) {
-                    context.contentResolver.openOutputStream(fileUri.toUri(), "w")!!.bufferedWriter()
-                } else {
-                    FileOutputStream(fileUri, false).bufferedWriter()
-                }.use { fileWriter ->
+                output.bufferedWriter().use { fileWriter ->
                     JsonWriter(fileWriter).use { writer ->
-                        var position = 0L
-                        writer.beginObject().also { position += 1 }
-                        writer.name("video".also { position += it.length + 3 })
-                        writer.beginObject().also { position += 1 }
-                        writer.name("id".also { position += it.length + 3 }).value(videoId.also { position += it.length + 2 })
-                        offlineVideo.name?.let { value -> writer.name("title".also { position += it.length + 4 }).value(value.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 }) }
-                        offlineVideo.uploadDate?.let { value -> writer.name("uploadDate".also { position += it.length + 4 }).value(value.also { position += it.toString().length }) }
-                        offlineVideo.channelId?.let { value -> writer.name("channelId".also { position += it.length + 4 }).value(value.also { position += it.length + 2 }) }
-                        offlineVideo.channelLogin?.let { value -> writer.name("channelLogin".also { position += it.length + 4 }).value(value.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 }) }
-                        offlineVideo.channelName?.let { value -> writer.name("channelName".also { position += it.length + 4 }).value(value.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 }) }
-                        offlineVideo.gameId?.let { value -> writer.name("gameId".also { position += it.length + 4 }).value(value.also { position += it.length + 2 }) }
-                        offlineVideo.gameSlug?.let { value -> writer.name("gameSlug".also { position += it.length + 4 }).value(value.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 }) }
-                        offlineVideo.gameName?.let { value -> writer.name("gameName".also { position += it.length + 4 }).value(value.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 }) }
-                        writer.endObject().also { position += 1 }
-                        writer.name("startTime".also { position += it.length + 4 }).value(startTimeSeconds.also { position += it.toString().length })
+                        writer.beginObject()
+                        writer.name("video")
+                        writer.beginObject()
+                        writer.name("id").value(videoId)
+                        offlineVideo.name?.let { value -> writer.name("title").value(value) }
+                        offlineVideo.uploadDate?.let { value -> writer.name("uploadDate").value(value) }
+                        offlineVideo.channelId?.let { value -> writer.name("channelId").value(value) }
+                        offlineVideo.channelLogin?.let { value -> writer.name("channelLogin").value(value) }
+                        offlineVideo.channelName?.let { value -> writer.name("channelName").value(value) }
+                        offlineVideo.gameId?.let { value -> writer.name("gameId").value(value) }
+                        offlineVideo.gameSlug?.let { value -> writer.name("gameSlug").value(value) }
+                        offlineVideo.gameName?.let { value -> writer.name("gameName").value(value) }
+                        writer.endObject()
+                        writer.name("startTime").value(startTimeSeconds)
                         val downloadedComments = mutableListOf<JsonObject>()
                         // Prefetch channel metadata and badge catalog so subscriber, founder,
                         // and channel-specific badges resolve their image URLs properly.
@@ -969,19 +921,9 @@ class VideoDownloadWorker @AssistedInject constructor(
                         // on the video. getChatHistoryId fetches this specifically.
                         val chatSourceId = channelLogin
                             ?.takeIf { it.isNotBlank() }
-                            ?.let { login ->
-                                runCatching {
-                                    kickRepository.getChatHistoryId(login)
-                                }.getOrNull()
-                            }
+                            ?.let { kickRepository.getChatHistoryId(it) }
                             ?: channelId?.takeIf { it.isNotBlank() }
-                        if (chatSourceId.isNullOrBlank()) {
-                            Log.w("OfflineChatDownload", "skipping chat download because no chat source id was available for videoId=$videoId")
-                            offlineRepository.updateChatProgress(offlineVideo.apply {
-                                chatProgress = offlineVideo.maxChatProgress
-                            })
-                            return@use
-                        }
+                            ?: throw ChatUnavailable()
                         val actualStartTimeMs = (if (isClip) clipStartMs else offlineVideo.uploadDate) ?: 0L
                         val writtenMessageIds = mutableSetOf<String>()
                         // Parallel backward cursor walks: the history API caps pages at 25
@@ -1000,24 +942,39 @@ class VideoDownloadWorker @AssistedInject constructor(
                         }
                         val chatBadgesList = mutableListOf<ChatBadge>()
                         val chatEmotesList = mutableListOf<ChatEmote>()
-                        val emotesList = mutableListOf<Emote>()
 
-                        suspend fun walkChain(chain: Int): ChatWalkResult {
+                        checkpoints.mkdirs()
+                        suspend fun walkChain(chain: Int, checkpoint: ChatPageCheckpoint): ChatWalkResult {
                             val sliceStartSec = sliceStartsSec[chain]
                             val sliceEndSec = sliceEndsSec[chain]
                             val result = ChatWalkResult()
                             var cursor: String? = ((actualStartTimeMs + sliceEndSec * 1000L) * 1000L).toString()
                             val seenCursors = mutableSetOf<String>()
+                            val seenPageMessageIds = mutableSetOf<String>()
                             val commentIds = mutableSetOf<String>()
-                            var previousOldest = Int.MAX_VALUE
+                            var previousOldest = Long.MAX_VALUE
+                            var lastPageSize = 0
                             while (true) {
-                                if (isStopped) throw CancellationException("download stopped")
+                                ensureDownloadRunning()
                                 val requestCursor = cursor
-                                if (requestCursor == null || !seenCursors.add(requestCursor)) break
-                                val response = kickRepository.getChatHistory(chatSourceId, requestCursor, requestCursor)
+                                if (requestCursor == null) break
+                                if (!seenCursors.add(requestCursor)) {
+                                    if (lastPageSize < 25) break
+                                    throw IOException("Repeated chat cursor")
+                                }
+                                currentCoroutineContext().ensureActive()
+                                val response = checkpoint.next {
+                                    kickRepository.getChatHistory(chatSourceId, requestCursor, requestCursor, requireCompletePage = true)
+                                }
                                 val messages = response.messages
+                                lastPageSize = messages.size
                                 result.pages += 1
                                 if (messages.isEmpty()) break
+                                var sawAnyNewMessage = false
+                                for (message in messages) {
+                                    val msgKey = message.id ?: "kick:${message.hashCode()}"
+                                    if (seenPageMessageIds.add(msgKey)) sawAnyNewMessage = true
+                                }
                                 val messageObjects = messages.mapNotNull { message ->
                                     val offsetSeconds = getKickChatOffsetSeconds(message, actualStartTimeMs)
                                         ?: return@mapNotNull null
@@ -1030,41 +987,50 @@ class VideoDownloadWorker @AssistedInject constructor(
                                     createKickChatCommentJson(message, actualStartTimeMs, result, downloadEmotes)
                                 }
                                 result.comments.addAll(messageObjects)
-                                val pageOldestOffset = messages.mapNotNull { getKickChatOffsetSeconds(it, actualStartTimeMs) }.minOrNull()
-                                if (pageOldestOffset != null) {
-                                    // Guard against a server looping identical pages with
-                                    // changing cursors: require strict backward progress.
-                                    if (pageOldestOffset >= previousOldest) break
-                                    previousOldest = pageOldestOffset
-                                    chainOldest.updateAndGet(chain) { current -> if (pageOldestOffset < current) pageOldestOffset else current }
-                                    if (pageOldestOffset < sliceStartSec) {
-                                        // Walked past this slice's start; the slice is covered.
-                                        break
-                                    }
+                                // Multiple pages can fall in one second in a busy chat; measure progress
+                                // across all messages on the page, not only those inside the target slice.
+                                val oldest = checkNotNull(messages.mapNotNull { it.createdAt?.let(KickApiHelper::parseIso8601DateUTC) }.minOrNull()) {
+                                    "History page without timestamps"
                                 }
-                                cursor = response.cursor
+                                if (oldest > previousOldest || (oldest == previousOldest && !sawAnyNewMessage)) {
+                                    throw IOException("History stopped advancing")
+                                }
+                                previousOldest = oldest
+                                val pageOldestOffset = Math.floorDiv(oldest - actualStartTimeMs, 1000L).toInt()
+                                chainOldest.updateAndGet(chain) { current -> if (pageOldestOffset < current) pageOldestOffset else current }
+                                if (pageOldestOffset < sliceStartSec) {
+                                    // Walked past this slice's start; the slice is covered.
+                                    break
+                                }
+                                cursor = response.cursor?.takeIf { it.isNotBlank() }
                             }
                             return result
                         }
                         val chainResults = coroutineScope {
                             val progressJob = launch {
                                 while (isActive) {
-                                    val covered = (0 until walkChains).sumOf { i ->
+                                    val seconds = (0 until walkChains).sumOf { i ->
                                         (sliceEndsSec[i] - chainOldest[i]).coerceIn(0, sliceEndsSec[i] - sliceStartsSec[i])
-                                    }.coerceIn(0, (offlineVideo.maxChatProgress - 1).coerceAtLeast(0))
-                                    if (covered != offlineVideo.chatProgress) {
+                                    }
+                                    val covered = (seconds.toLong() * (durationSeconds - 2) / (endTimeSeconds - historyStartSeconds)).toInt()
+                                    if (covered > offlineVideo.chatProgress) {
                                         offlineRepository.updateChatProgress(offlineVideo.apply { chatProgress = covered })
                                     }
                                     delay(400)
                                 }
                             }
                             val results = (0 until walkChains).map { chain ->
-                                async { walkChain(chain) }
+                                async {
+                                    val key = "${offlineVideo.downloadDate}_${actualStartTimeMs}_${sliceStartsSec[chain]}_${sliceEndsSec[chain]}"
+                                    ChatPageCheckpoint(File(checkpoints, key)).use { walkChain(chain, it) }
+                                }
                             }
                             val done = results.awaitAll()
-                            progressJob.cancel()
+                            progressJob.cancelAndJoin()
                             done
                         }
+                        // Reserve the last step for badges, emotes and the final JSON write.
+                        offlineRepository.updateChatProgress(offlineVideo.apply { chatProgress = durationSeconds - 1 })
                         val reachedRangeStart = chainOldest[0] <= sliceStartsSec[0]
                         val pages = chainResults.sumOf { it.pages }
                         // Merge chain results in slice order; boundary overlaps dedupe here.
@@ -1094,11 +1060,6 @@ class VideoDownloadWorker @AssistedInject constructor(
                                         url3x = "https://files.kick.com/emotes/$emoteId/fullsize",
                                         url4x = "https://files.kick.com/emotes/$emoteId/fullsize"
                                     ))
-                                }
-                            }
-                            result.words.forEach { word ->
-                                if (savedEmotes.add(word)) {
-                                    emoteList.find { it.name == word }?.let { emotesList.add(it) }
                                 }
                             }
                         }
@@ -1131,9 +1092,8 @@ class VideoDownloadWorker @AssistedInject constructor(
                                 urlOf(item)?.takeIf { url -> url.isNotBlank() }?.let { url -> item to url }
                             }
                             if (resolvable.isEmpty()) return
-                            writer.name(name.also { position += it.length + 4 })
-                            writer.beginArray().also { position += 1 }
-                            val lastItem = resolvable.last().first
+                            writer.name(name)
+                            writer.beginArray()
                             resolvable.chunked(6).forEach { chunk ->
                                 val responses = coroutineScope {
                                     chunk.map { (_, url) -> async { fetchImageBytes(url) } }.awaitAll()
@@ -1141,12 +1101,9 @@ class VideoDownloadWorker @AssistedInject constructor(
                                 chunk.forEachIndexed { index, (item, _) ->
                                     val response = responses[index] ?: return@forEachIndexed
                                     writeItem(item, response)
-                                    if (item != lastItem) {
-                                        position += 1
-                                    }
                                 }
                             }
-                            writer.endArray().also { position += 1 }
+                            writer.endArray()
                         }
                         if (downloadEmotes && chatEmotesList.isNotEmpty()) {
                             writeImageArray("chatEmotes", chatEmotesList, { emote ->
@@ -1157,13 +1114,13 @@ class VideoDownloadWorker @AssistedInject constructor(
                                     else -> emote.url1x
                                 }
                             }) { emote, response ->
-                                writer.beginObject().also { position += 1 }
-                                writer.name("data".also { position += it.length + 3 }).value(Base64.encodeToString(response, Base64.NO_WRAP or Base64.NO_PADDING).also { position += it.toByteArray().size + 2 })
-                                writer.name("id".also { position += it.length + 4 }).value(emote.id.also { position += it.toString().toByteArray().size + it.toString().count { c -> c == '"' || c == '\\' } + 2 })
-                                writer.endObject().also { position += 1 }
+                                writer.beginObject()
+                                writer.name("data").value(Base64.encodeToString(response, Base64.NO_WRAP or Base64.NO_PADDING))
+                                writer.name("id").value(emote.id)
+                                writer.endObject()
                             }
                         }
-                        if (downloadEmotes && chatBadgesList.isNotEmpty()) {
+                        if (chatBadgesList.isNotEmpty()) {
                             writeImageArray("ChatBadges", chatBadgesList, { badge ->
                                 when (emoteQuality) {
                                     "4" -> badge.url4x ?: badge.url3x ?: badge.url2x ?: badge.url1x
@@ -1172,46 +1129,14 @@ class VideoDownloadWorker @AssistedInject constructor(
                                     else -> badge.url1x
                                 }
                             }) { badge, response ->
-                                writer.beginObject().also { position += 1 }
-                                writer.name("data".also { position += it.length + 3 }).value(Base64.encodeToString(response, Base64.NO_WRAP or Base64.NO_PADDING).also { position += it.toByteArray().size + 2 })
-                                writer.name("setId".also { position += it.length + 4 }).value(badge.setId.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 })
-                                writer.name("version".also { position += it.length + 4 }).value(badge.version.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 })
-                                writer.endObject().also { position += 1 }
-                            }
-                        }
-                        if (downloadEmotes && emotesList.isNotEmpty()) {
-                            writeImageArray("emotes", emotesList, { emote ->
-                                when (emoteQuality) {
-                                    "4" -> emote.url4x ?: emote.url3x ?: emote.url2x ?: emote.url1x
-                                    "3" -> emote.url3x ?: emote.url2x ?: emote.url1x
-                                    "2" -> emote.url2x ?: emote.url1x
-                                    else -> emote.url1x
-                                }
-                            }) { emote, response ->
-                                writer.beginObject().also { position += 1 }
-                                writer.name("data".also { position += it.length + 3 }).value(Base64.encodeToString(response, Base64.NO_WRAP or Base64.NO_PADDING).also { position += it.toByteArray().size + 2 })
-                                writer.name("name".also { position += it.length + 4 }).value(emote.name.also { position += it.toString().toByteArray().size + it.toString().count { c -> c == '"' || c == '\\' } + 2 })
-                                writer.name("isZeroWidth".also { position += it.length + 4 }).value(emote.isOverlayEmote.also { position += it.toString().length })
-                                writer.endObject().also { position += 1 }
+                                writer.beginObject()
+                                writer.name("data").value(Base64.encodeToString(response, Base64.NO_WRAP or Base64.NO_PADDING))
+                                writer.name("setId").value(badge.setId)
+                                writer.name("version").value(badge.version)
+                                writer.endObject()
                             }
                         }
                         // Badges save whenever chat downloads, not just with the emote toggle.
-                        if (!downloadEmotes && chatBadgesList.isNotEmpty()) {
-                            writeImageArray("ChatBadges", chatBadgesList, { badge ->
-                                when (emoteQuality) {
-                                    "4" -> badge.url4x ?: badge.url3x ?: badge.url2x ?: badge.url1x
-                                    "3" -> badge.url3x ?: badge.url2x ?: badge.url1x
-                                    "2" -> badge.url2x ?: badge.url1x
-                                    else -> badge.url1x
-                                }
-                            }) { badge, response ->
-                                writer.beginObject().also { position += 1 }
-                                writer.name("data".also { position += it.length + 3 }).value(Base64.encodeToString(response, Base64.NO_WRAP or Base64.NO_PADDING).also { position += it.toByteArray().size + 2 })
-                                writer.name("setId".also { position += it.length + 4 }).value(badge.setId.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 })
-                                writer.name("version".also { position += it.length + 4 }).value(badge.version.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 })
-                                writer.endObject().also { position += 1 }
-                            }
-                        }
                         if (!reachedRangeStart) {
                             Log.w(
                                 "OfflineChatDownload",
@@ -1220,93 +1145,70 @@ class VideoDownloadWorker @AssistedInject constructor(
                                     "pages=$pages written=${writtenMessageIds.size} progress=${offlineVideo.chatProgress}/${offlineVideo.maxChatProgress}"
                             )
                         }
-                        if (downloadedComments.isNotEmpty()) {
-                            // Backward pages arrive newest-first; restore chronological order.
-                            downloadedComments.sortBy { json ->
-                                (json["contentOffsetSeconds"] as? JsonPrimitive)?.intOrNull ?: Int.MAX_VALUE
-                            }
-                            writer.name("comments".also { position += it.length + 4 })
-                            writer.beginArray().also { position += 1 }
-                            downloadedComments.forEach {
-                                val length = writeJsonElement(null, it, writer)
-                                if (length > 0L) {
-                                    position += length + 1
-                                }
-                            }
-                            writer.endArray().also { position += 1 }
+                        if (downloadedComments.isEmpty()) throw ChatUnavailable()
+                        // Backward pages arrive newest-first; restore chronological order.
+                        downloadedComments.sortBy { json ->
+                            (json["contentOffsetSeconds"] as? JsonPrimitive)?.intOrNull ?: Int.MAX_VALUE
                         }
-                        writer.endObject().also { position += 1 }
-                        completedChatBytes = position
+                        writer.name("comments")
+                        writer.beginArray()
+                        downloadedComments.forEach { writeJsonElement(null, it, writer) }
+                        writer.endArray()
+                        writer.endObject()
                     }
                 }
-                offlineRepository.updateChatDownloadProgress(offlineVideo.apply {
-                    chatProgress = offlineVideo.maxChatProgress
-                    chatBytes = completedChatBytes
-                })
+                currentCoroutineContext().ensureActive()
+                ensureDownloadRunning()
+                val completedChatBytes = output.written
+                check(completedChatBytes > 0L && DownloadStorage.isAssetReadable(context, fileUri, completedChatBytes)) {
+                    "Incomplete chat output"
+                }
+                currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) {
+                    offlineRepository.commitChat(offlineVideo, fileUri, completedChatBytes, durationSeconds)
+                    checkpoints.deleteRecursively()
+                    // Retire only a generated file alongside this video, never an arbitrary imported chat.
+                    if (existingChatFileUri != null && existingChatFileUri != fileUri &&
+                        DownloadStorage.containerOfUrl(existingChatFileUri, path) == DownloadStorage.containerOfUrl(fileUri, path)
+                    ) {
+                        val previousName = if (DownloadStorage.isContentUri(existingChatFileUri)) {
+                            existingChatFileUri.toUri().lastPathSegment
+                                ?.substringAfterLast('/')
+                                ?.substringAfterLast(':')
+                        } else {
+                            File(existingChatFileUri).name
+                        }
+                        if (previousName == stem + "_chat.json" ||
+                            previousName?.matches(Regex(Regex.escape(stem) + "_[0-9a-f-]{36}_chat[.]json")) == true
+                        ) removeChatOutput(existingChatFileUri)
+                    }
+                }
             }
         }
     }
 
-    private fun writeJsonElement(key: String?, value: JsonElement, writer: JsonWriter): Long {
-        var position = 0L
-        if (key != "__typename") {
-            when (value) {
-                is JsonObject -> {
-                    if (key != null) {
-                        writer.name(key.also { position += it.length + 3 })
-                    }
-                    writer.beginObject().also { position += 1 }
-                    var empty = true
-                    value.jsonObject.entries.forEach {
-                        val length = writeJsonElement(it.key, it.value, writer)
-                        if (length > 0L) {
-                            position += length + 1
-                            empty = false
-                        }
-                    }
-                    writer.endObject().also { if (empty) { position += 1 } }
-                }
-                is JsonArray -> {
-                    if (key != null) {
-                        writer.name(key.also { position += it.length + 3 })
-                    }
-                    writer.beginArray().also { position += 1 }
-                    var empty = true
-                    value.jsonArray.forEach {
-                        val length = writeJsonElement(null, it, writer)
-                        if (length > 0L) {
-                            position += length + 1
-                            empty = false
-                        }
-                    }
-                    writer.endArray().also { if (empty) { position += 1 } }
-                }
-                is JsonPrimitive -> {
-                    if (value !is JsonNull) {
-                        if (value.isString) {
-                            if (key != null) {
-                                writer.name(key.also { position += it.length + 3 })
-                            }
-                            writer.value(value.content.also { position += it.toByteArray().size + it.count { c -> c == '"' || c == '\\' } + 2 })
-                        } else {
-                            value.intOrNull?.let { int ->
-                                if (key != null) {
-                                    writer.name(key.also { position += it.length + 3 })
-                                }
-                                writer.value(int.also { position += it.toString().length })
-                            }
-                            value.booleanOrNull?.let { boolean ->
-                                if (key != null) {
-                                    writer.name(key.also { position += it.length + 3 })
-                                }
-                                writer.value(boolean.also { position += it.toString().length })
-                            }
-                        }
-                    }
-                }
+    private fun writeJsonElement(key: String?, value: JsonElement, writer: JsonWriter) {
+        if (key == "__typename" || value is JsonNull) return
+        if (key != null) writer.name(key)
+        when (value) {
+            is JsonObject -> {
+                writer.beginObject()
+                value.forEach { (name, child) -> writeJsonElement(name, child, writer) }
+                writer.endObject()
+            }
+            is JsonArray -> {
+                writer.beginArray()
+                value.forEach { writeJsonElement(null, it, writer) }
+                writer.endArray()
+            }
+            is JsonPrimitive -> when {
+                value.isString -> writer.value(value.content)
+                value.booleanOrNull != null -> writer.value(value.booleanOrNull!!)
+                value.longOrNull != null -> writer.value(value.longOrNull!!)
+                value.doubleOrNull != null -> writer.value(value.doubleOrNull!!)
+                else -> writer.value(value.content)
             }
         }
-        return position
     }
 
     private fun formatIso8601Utc(timestampMs: Long): String {
@@ -1356,8 +1258,7 @@ class VideoDownloadWorker @AssistedInject constructor(
             walkResult?.badgePairs?.add(Pair(badge.setId, badge.version))
         }
         if (downloadEmotes && walkResult != null) {
-            chatMessage.emotes?.mapNotNull { it.id }?.forEach { walkResult.emoteIds.add(it) }
-            content.split(" ").filter { it.isNotBlank() }.forEach { walkResult.words.add(it) }
+            chatMessage.emotes?.mapNotNullTo(walkResult.emoteIds) { it.id }
         }
         return buildJsonObject {
             put("id", JsonPrimitive(message.id ?: "kick:${message.hashCode()}"))
@@ -1431,16 +1332,15 @@ class VideoDownloadWorker @AssistedInject constructor(
         }
     }
 
-    private fun canOpenChatFile(fileUri: String, isShared: Boolean): Boolean {
-        return runCatching {
-            if (isShared) {
-                context.contentResolver.openInputStream(fileUri.toUri())?.close() != null
+    private fun removeChatOutput(url: String) {
+        runCatching {
+            if (DownloadStorage.isContentUri(url)) {
+                android.provider.DocumentsContract.deleteDocument(context.contentResolver, url.toUri())
             } else {
-                File(fileUri).exists()
+                File(url).delete()
             }
-        }.getOrDefault(false)
+        }.onFailure { Log.w("OfflineChatDownload", "Could not remove chat output", it) }
     }
-
     private suspend fun updateDownloadNotification(force: Boolean = false) = notificationMutex.withLock {
         val now = SystemClock.elapsedRealtime()
         if (force || now - lastNotificationAt >= 1_000L) {
@@ -1539,7 +1439,7 @@ class VideoDownloadWorker @AssistedInject constructor(
         val cronet = NetworkUtils.resolveCronetEngine(networkLibrary, cronetEngine)
         val bytesWritten = AtomicLong()
         val contentLength = AtomicLong(-1L)
-        val countedOutput = object : java.io.FilterOutputStream(output) {
+        val countedOutput = object : FilterOutputStream(output) {
             override fun write(value: Int) {
                 out.write(value)
                 bytesWritten.incrementAndGet()

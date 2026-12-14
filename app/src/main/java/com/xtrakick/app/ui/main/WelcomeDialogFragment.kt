@@ -52,9 +52,10 @@ class WelcomeDialogFragment : BottomSheetDialogFragment() {
         }
 
         binding.btnSignIn.setOnClickListener {
+            val signIn = onSignInAction ?: return@setOnClickListener
+            signIn()
             markCompleted()
             dismissAllowingStateLoss()
-            onSignInAction?.invoke()
         }
 
         binding.btnContinueGuest.setOnClickListener {
@@ -63,9 +64,9 @@ class WelcomeDialogFragment : BottomSheetDialogFragment() {
         }
     }
 
-    override fun onDismiss(dialog: DialogInterface) {
+    override fun onCancel(dialog: DialogInterface) {
         markCompleted()
-        super.onDismiss(dialog)
+        super.onCancel(dialog)
     }
 
     private fun markCompleted() {
@@ -92,7 +93,10 @@ class WelcomeDialogFragment : BottomSheetDialogFragment() {
                 prefs.edit().putBoolean(AppConstants.KEY_ONBOARDING_COMPLETED, true).apply()
                 return
             }
-            if (activity.supportFragmentManager.findFragmentByTag(TAG) == null) {
+            val restored = activity.supportFragmentManager.findFragmentByTag(TAG) as? WelcomeDialogFragment
+            if (restored != null) {
+                restored.onSignInAction = onSignIn
+            } else {
                 val dialog = newInstance()
                 dialog.onSignInAction = onSignIn
                 dialog.show(activity.supportFragmentManager, TAG)

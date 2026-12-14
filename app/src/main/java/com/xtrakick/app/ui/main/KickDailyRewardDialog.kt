@@ -120,7 +120,14 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
     private var lastKnownStreak: Long? = null
     private var shareCardUrl: String? = null
     private var pollJob: Job? = null
+    private var refreshGeneration = 0L
     private var isClaiming = false
+        set(value) {
+            field = value
+            if (value) refreshGeneration++
+            val chips = _binding?.challengeChips ?: return
+            for (index in 0 until chips.childCount) chips.getChildAt(index).isEnabled = !value
+        }
     private var pendingStreakPop = false
     private val cardAdapter = ChallengeCardAdapter()
     private val preloadedDrawables = ConcurrentHashMap<String, Drawable>()
@@ -257,7 +264,10 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
     }
 
     private suspend fun loadReward(isPeriodicRefresh: Boolean = false, keepActiveCardView: Boolean = false) {
+        if (isClaiming) return
+        val generation = ++refreshGeneration
         val originalBinding = _binding ?: return
+        fun stillCurrent() = generation == refreshGeneration && isAdded && _binding === originalBinding
         if (!isPeriodicRefresh) {
             showLoading()
         }
@@ -273,12 +283,12 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
             throw e
         } catch (e: Exception) {
             com.xtrakick.app.util.DiagnosticLogger.w("KickRewards", "getDailyChallenges failed: ${e.message}", e)
-            if (!isPeriodicRefresh && isAdded && _binding === originalBinding) {
+            if (!isPeriodicRefresh && stillCurrent()) {
                 showLoadError(R.string.daily_reward_load_failed)
             }
             return
         }
-        if (!isAdded || _binding !== originalBinding) return
+        if (!stillCurrent()) return
         val currentContext = context ?: return
         val userId = currentContext.tokenPrefs()
             .getString(AppConstants.KICK_USER_ID, null)
@@ -292,7 +302,7 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
                 null
             }
         }
-        if (!isAdded || _binding !== originalBinding) return
+        if (!stillCurrent()) return
         lastKnownStreak = streak
 
         val sorted = KickRewardsPolicy.sortChallenges(fetchedChallenges)
@@ -399,6 +409,7 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
                 val chip = chipGroup.getChildAt(i) as? Chip ?: continue
                 val ch = challengeList[i]
                 val isChecked = (ch.id == selectedChallengeId)
+                chip.text = challengeTitle(ch)
                 chip.isChecked = isChecked
                 updateChipIcon(chip, ch)
                 if (isChecked) {
@@ -422,10 +433,13 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
                 updateChipIcon(this, ch)
                 setOnClickListener {
                     val b = _binding ?: return@setOnClickListener
-                    if (selectedChallengeId != ch.id) {
-                        selectedChallengeId = ch.id
-                        b.cardViewPager.setCurrentItem(i, true)
-                        renderChallengeDetails(ch, lastKnownStreak)
+                    if (isClaiming) return@setOnClickListener
+                    val index = challenges.indexOfFirst { it.id == tag }
+                    if (index >= 0 && selectedChallengeId != tag) {
+                        val current = challenges[index]
+                        selectedChallengeId = current.id
+                        b.cardViewPager.setCurrentItem(index, true)
+                        renderChallengeDetails(current, lastKnownStreak)
                     }
                 }
             }
@@ -611,7 +625,9 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
     }
 
     private fun claimReward() {
+        if (isClaiming) return
         val activeChallenge = selectedChallenge ?: return
+        if (KickRewardsPolicy.decide(activeChallenge) != KickRewardsPolicy.DailyAction.CLAIM_NOW) return
         val currentBinding = _binding ?: return
         isClaiming = true
         currentBinding.cardViewPager.isUserInputEnabled = false
@@ -621,14 +637,41 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
         lifecycleScope.launch {
             val result = try {
                 rewardsRepository.claimDailyChallenge(activeChallenge.id)
-            } catch (e: Exception) {
-                com.xtrakick.app.util.DiagnosticLogger.w("KickRewards", "claimDailyChallenge failed: ${e.message}", e)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                val refreshedList = rewardsRepository.refreshDailyChallenges()
+                val sorted = refreshedList?.let(KickRewardsPolicy::sortChallenges)
+                if (sorted != null) {
+                    challenges = sorted
+                    selectedChallengeId = sorted.firstOrNull { it.id == activeChallenge.id }?.id ?: sorted.firstOrNull()?.id
+                }
+                val latest = sorted?.firstOrNull { it.id == activeChallenge.id }
                 isClaiming = false
                 _binding?.let { b ->
-                    b.statusText.setText(R.string.daily_reward_claim_failed)
-                    b.claimButton.isEnabled = true
-                    b.claimButton.alpha = 1f
                     b.cardViewPager.isUserInputEnabled = true
+                    b.claimButton.animate().cancel()
+                    b.claimButton.alpha = 1f
+                    if (sorted != null) {
+                        cardAdapter.notifyDataSetChanged()
+                        val selectedIndex = sorted.indexOfFirst { it.id == selectedChallengeId }.coerceAtLeast(0)
+                        if (b.cardViewPager.currentItem != selectedIndex) {
+                            b.cardViewPager.setCurrentItem(selectedIndex, false)
+                        }
+                        updateChallengeChips(sorted)
+                    }
+                    if (sorted != null && latest == null) {
+                        renderChallengeDetails(selectedChallenge, lastKnownStreak)
+                    } else if (latest != null && KickRewardsPolicy.decide(latest) != KickRewardsPolicy.DailyAction.CLAIM_NOW) {
+                        renderChallengeDetails(latest, lastKnownStreak)
+                    } else {
+                        b.statusText.setText(R.string.daily_reward_claim_failed)
+                        b.claimButton.isEnabled = true
+                        if (latest == null) {
+                            b.claimButton.setText(R.string.retry)
+                            b.claimButton.setOnClickListener { viewLifecycleOwner.lifecycleScope.launch { loadReward() } }
+                        }
+                    }
                 }
                 return@launch
             }

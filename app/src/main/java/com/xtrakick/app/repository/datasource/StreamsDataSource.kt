@@ -224,7 +224,6 @@ class StreamsDataSource(
                     val matchTag = streamTags.any { tag ->
                         tag == query ||
                         tag.contains(query) ||
-                        query.contains(tag) ||
                         (queryClean.isNotEmpty() && tag.replace(" ", "").replace("_", "").replace("-", "").contains(queryClean))
                     }
                     if (matchTag) return@any true

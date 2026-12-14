@@ -65,7 +65,6 @@ class ChatAdapter(
     private val redeemedChatMsg: String,
     private val redeemedNoMsg: String,
     private val rewardChatMsg: String,
-    private val replyMessage: String,
     private var useRandomColors: Boolean,
     private var useReadableColors: Boolean,
     private val isLightTheme: Boolean,
@@ -93,7 +92,7 @@ class ChatAdapter(
     private val channelId: String?,
     var loggedInUser: String?,
     private val messageClickListener: ((String?, ChatMessage?) -> Unit)?,
-    private val replyClickListener: (() -> Unit)?,
+    private val replyClickListener: ((ChatMessage, Boolean) -> Unit)?,
     private val replyModeClickListener: ((ChatMessage) -> Unit)?,
     private val imageClickListener: ((String?, String?, String?, Boolean?, Int?, Boolean?, String?) -> Unit)?,
     private var messageSpacingDp: Int = DEFAULT_MESSAGE_SPACING_DP,
@@ -260,7 +259,6 @@ class ChatAdapter(
         result = 31L * result + redeemedChatMsg.hashCode()
         result = 31L * result + redeemedNoMsg.hashCode()
         result = 31L * result + rewardChatMsg.hashCode()
-        result = 31L * result + replyMessage.hashCode()
         result = 31L * result + (if (useRandomColors) 1 else 0)
         result = 31L * result + (if (useReadableColors) 1 else 0)
         result = 31L * result + (if (isLightTheme) 1 else 0)
@@ -400,7 +398,7 @@ class ChatAdapter(
         ChatAdapterUtils.beginImageBinding(holder.textView)
         val result = ChatAdapterUtils.prepareChatMessage(
             chatMessage, renderSignature(), enableTimestamps, timestampFormat, firstMsgVisibility, firstChatMsg, redeemedChatMsg, redeemedNoMsg,
-            rewardChatMsg, replyMessage, null, useRandomColors, random, useReadableColors, isLightTheme, nameDisplay, useBoldNames, showNamePaints,
+            rewardChatMsg, null, useRandomColors, random, useReadableColors, isLightTheme, nameDisplay, useBoldNames, showNamePaints,
             namePaints, showStvBadges, showKickBadges, stvBadges, showPersonalEmotes, personalEmoteSets, stvUsers, enableOverlayEmotes, showSystemMessageEmotes,
             loggedInUser, chatUrl, getEmoteBytes, userColors, savedColors, localChatEmotes, thirdPartyEmotes, globalBadges, channelBadges, savedLocalChatEmotes, savedLocalBadges,
             savedLocalEmotes, holder.textView.context
@@ -455,33 +453,81 @@ class ChatAdapter(
         }
     }
 
-    fun createMessageClickedChatAdapter(selectedMessageOverride: ChatMessage? = selectedMessage): MessageClickedChatAdapter {
-        return MessageClickedChatAdapter(
-            messages, localChatEmotes, thirdPartyEmotes, globalBadges, channelBadges, namePaints, stvBadges, personalEmoteSets,
-            stvUsers, enableTimestamps, timestampFormat, firstMsgVisibility, firstChatMsg, redeemedChatMsg, redeemedNoMsg, rewardChatMsg, replyMessage,
-            { chatMessage ->
-                if (!chatMessage.isPending && chatMessage.id?.startsWith("pending") != true) {
-                    selectedMessage = chatMessage
-                    replyClickListener?.invoke()
-                }
+    private fun buildDialogChatRenderConfig(): DialogChatRenderConfig {
+        return DialogChatRenderConfig(
+            localChatEmotes = localChatEmotes,
+            thirdPartyEmotes = thirdPartyEmotes,
+            globalBadges = globalBadges,
+            channelBadges = channelBadges,
+            namePaints = namePaints,
+            stvBadges = stvBadges,
+            personalEmoteSets = personalEmoteSets,
+            stvUsers = stvUsers,
+            enableTimestamps = enableTimestamps,
+            timestampFormat = timestampFormat,
+            firstMsgVisibility = firstMsgVisibility,
+            firstChatMsg = firstChatMsg,
+            redeemedChatMsg = redeemedChatMsg,
+            redeemedNoMsg = redeemedNoMsg,
+            rewardChatMsg = rewardChatMsg,
+            imageClick = { url, name, format, isAnimated, source, thirdParty, emoteId ->
+                imageClickListener?.invoke(url, name, format, isAnimated, source, thirdParty, emoteId)
             },
-            { url, name, format, isAnimated, source, thirdParty, emoteId -> imageClickListener?.invoke(url, name, format, isAnimated, source, thirdParty, emoteId) },
-            useRandomColors, useReadableColors, isLightTheme, nameDisplay, useBoldNames, showNamePaints, showStvBadges, showKickBadges, showPersonalEmotes,
-            enableAlternatingLineShadows, alternatingLineShadowStrength, showSystemMessageEmotes, chatUrl, getEmoteBytes, fragment, dialogBackgroundColor, messageTextSize, emoteSize.coerceAtLeast(1), badgeSize.coerceAtLeast(1),
-            emoteQuality, animateGifs, enableOverlayEmotes, random, userColors,
-            savedColors, savedLocalChatEmotes, savedLocalBadges, savedLocalEmotes, loggedInUser, selectedMessageOverride
+            useRandomColors = useRandomColors,
+            useReadableColors = useReadableColors,
+            isLightTheme = isLightTheme,
+            nameDisplay = nameDisplay,
+            useBoldNames = useBoldNames,
+            showNamePaints = showNamePaints,
+            showStvBadges = showStvBadges,
+            showKickBadges = showKickBadges,
+            showPersonalEmotes = showPersonalEmotes,
+            enableAlternatingLineShadows = enableAlternatingLineShadows,
+            alternatingLineShadowStrength = alternatingLineShadowStrength,
+            showSystemMessageEmotes = showSystemMessageEmotes,
+            chatUrl = chatUrl,
+            getEmoteBytes = getEmoteBytes,
+            fragment = fragment,
+            backgroundColor = dialogBackgroundColor,
+            messageTextSize = messageTextSize,
+            emoteSize = emoteSize.coerceAtLeast(1),
+            badgeSize = badgeSize.coerceAtLeast(1),
+            emoteQuality = emoteQuality,
+            animateGifs = animateGifs,
+            animatedEmoteFps = animatedEmoteFps,
+            enableOverlayEmotes = enableOverlayEmotes,
+            random = random,
+            userColors = userColors,
+            savedColors = savedColors,
+            savedLocalChatEmotes = savedLocalChatEmotes,
+            savedLocalBadges = savedLocalBadges,
+            savedLocalEmotes = savedLocalEmotes,
+            loggedInUser = loggedInUser,
         )
     }
 
-    fun createReplyClickedChatAdapter(): ReplyClickedChatAdapter {
+    fun createMessageClickedChatAdapter(selectedMessageOverride: ChatMessage? = selectedMessage): MessageClickedChatAdapter {
+        return MessageClickedChatAdapter(
+            sourceMessagesProvider = { currentList },
+            config = buildDialogChatRenderConfig(),
+            replyClick = { chatMessage ->
+                if (!chatMessage.isPending && chatMessage.id?.startsWith("pending") != true) {
+                    replyClickListener?.invoke(chatMessage, true)
+                }
+            },
+            selectedMessage = selectedMessageOverride,
+        )
+    }
+
+    fun createReplyClickedChatAdapter(
+        selectedMessageOverride: ChatMessage? = selectedMessage,
+        visibleMessage: (ChatMessage) -> ChatMessage? = { it },
+    ): ReplyClickedChatAdapter {
         return ReplyClickedChatAdapter(
-            messages, localChatEmotes, thirdPartyEmotes, globalBadges, channelBadges, namePaints, stvBadges, personalEmoteSets,
-            stvUsers, enableTimestamps, timestampFormat, firstMsgVisibility, firstChatMsg, redeemedChatMsg, redeemedNoMsg, rewardChatMsg, replyMessage,
-            { url, name, format, isAnimated, source, thirdParty, emoteId -> imageClickListener?.invoke(url, name, format, isAnimated, source, thirdParty, emoteId) },
-            useRandomColors, useReadableColors, isLightTheme, nameDisplay, useBoldNames, showNamePaints, showStvBadges, showKickBadges, showPersonalEmotes,
-            enableAlternatingLineShadows, alternatingLineShadowStrength, showSystemMessageEmotes, chatUrl, getEmoteBytes, fragment, dialogBackgroundColor, messageTextSize, emoteSize.coerceAtLeast(1), badgeSize.coerceAtLeast(1),
-            emoteQuality, animateGifs, enableOverlayEmotes, random, userColors,
-            savedColors, savedLocalChatEmotes, savedLocalBadges, savedLocalEmotes, loggedInUser, selectedMessage
+            sourceMessages = currentList,
+            config = buildDialogChatRenderConfig(),
+            selectedMessage = selectedMessageOverride,
+            visibleMessage = visibleMessage,
         )
     }
 
@@ -687,7 +733,7 @@ class ChatAdapter(
                 alpha = when {
                     chatMessage.isPending && dimPendingMessages -> 0.55f
                     chatMessage.isDeleted -> 0.62f
-                    chatMessage.isReply -> 0.78f
+                    chatMessage.isReply -> if (isLightTheme) 1f else 0.88f
                     else -> 1f
                 }
                 when {
@@ -805,16 +851,24 @@ class ChatAdapter(
                         true
                     } else {
                         if (!gestureHasMultiplePointers && !chatMessage.isPending) {
-                            // Long-press is a precise gesture: holding a quote preview row opens
-                            // the quoted chatter's card, holding a message row opens the sender's.
-                            val tappedMessage = if (isSyntheticQuoteRow(chatMessage)) {
-                                chatMessage.replyParent ?: chatMessage
+                            // Long-press on a quote preview row opens the reply conversation thread;
+                            // long-press on a regular message row opens the sender's user card.
+                            if (isSyntheticQuoteRow(chatMessage)) {
+                                val threadSeed = findPairedReplyMessage(chatMessage, bindingAdapterPosition)
+                                    ?: chatMessage.replyParent
+                                    ?: chatMessage
+                                val hasThreadId = !threadSeed.reply?.threadParentId.isNullOrBlank() || !threadSeed.id.isNullOrBlank()
+                                if (!threadSeed.isPending &&
+                                    threadSeed.id?.startsWith("pending") != true &&
+                                    hasThreadId
+                                ) {
+                                    replyClickListener?.invoke(threadSeed, false)
+                                }
                             } else {
-                                chatMessage
-                            }
-                            selectedMessage = tappedMessage
-                            if (ChatAdapterUtils.hasUserIdentity(tappedMessage)) {
-                                messageClickListener?.invoke(channelId, tappedMessage)
+                                selectedMessage = chatMessage
+                                if (ChatAdapterUtils.hasUserIdentity(chatMessage)) {
+                                    messageClickListener?.invoke(channelId, chatMessage)
+                                }
                             }
                         }
                         true
@@ -854,12 +908,8 @@ class ChatAdapter(
             if (!isDoubleTap) return
             // The synthetic quote preview row (isReply, no server id) precedes its reply message; a
             // double-tap on either targets the reply message itself.
-            val target = if (isSyntheticQuoteRow(message) &&
-                position != RecyclerView.NO_POSITION && position + 1 < currentList.size
-            ) {
-                currentList.getOrNull(position + 1)?.takeIf {
-                    !it.isReply && it.id != null && it.reply?.threadParentId == message.reply?.threadParentId
-                }
+            val target = if (isSyntheticQuoteRow(message)) {
+                findPairedReplyMessage(message, position)
             } else {
                 message
             }
@@ -867,6 +917,16 @@ class ChatAdapter(
                 if (target.isPending || target.id?.startsWith("pending") == true) return
                 selectedMessage = target
                 replyModeClickListener?.invoke(target)
+            }
+        }
+
+        private fun findPairedReplyMessage(message: ChatMessage, position: Int): ChatMessage? {
+            if (!isSyntheticQuoteRow(message) || position == RecyclerView.NO_POSITION || position + 1 >= currentList.size) {
+                return null
+            }
+            val parentId = message.reply?.threadParentId?.takeIf { it.isNotBlank() } ?: return null
+            return currentList.getOrNull(position + 1)?.takeIf {
+                !it.isReply && it.id != null && it.reply?.threadParentId == parentId
             }
         }
 

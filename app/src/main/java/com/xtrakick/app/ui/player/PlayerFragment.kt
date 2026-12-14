@@ -117,6 +117,7 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.timepicker.MaterialTimePicker
 import com.google.android.material.timepicker.TimeFormat
 import com.xtrakick.app.util.NetworkMonitor
+import com.xtrakick.app.util.playerDefaultQuality
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
@@ -2423,7 +2424,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                             suppressReplayUnavailable = requireArguments().getString(KEY_VIDEO_SOURCE).equals(AppConstants.KICK, true),
                             kickReplayFallback = requireArguments().getString(KEY_VIDEO_SOURCE).equals(AppConstants.KICK, true),
                             kickReplayStartTime = requireArguments().getString(KEY_UPLOAD_DATE),
-                            kickReplayUrl = requireArguments().getString(KEY_URL),
+                            kickReplayUrl = activePlaybackUrl ?: requireArguments().getString(KEY_URL),
                             source = requireArguments().getString(KEY_VIDEO_SOURCE)
                         )
                     }
@@ -3613,16 +3614,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     protected fun resolveConfiguredQualityPreference(cellular: Boolean): String? {
-        val defaultQuality = if (cellular) {
-            prefs.getString(AppConstants.PLAYER_DEFAULT_CELLULAR_QUALITY, "saved")
-        } else {
-            prefs.getString(AppConstants.PLAYER_DEFAULTQUALITY, "saved")
-        }?.substringBefore(" ")
-        return if (defaultQuality == "saved") {
-            prefs.getString(AppConstants.PLAYER_QUALITY, "720p60")?.substringBefore(" ")
-        } else {
-            defaultQuality
-        }
+        return requireContext().playerDefaultQuality(cellular)
     }
 
     protected fun resolvePreferredQuality(cellular: Boolean): String? {
@@ -5292,27 +5284,6 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             vodId = directVodId,
             positionSeconds = positionSeconds,
         ).show(childFragmentManager, ClipCreatorSheet.TAG)
-    }
-
-    fun saveClip(
-        clipId: String,
-        title: String?,
-        startSeconds: Int,
-        durationSeconds: Int,
-        channelLogin: String?,
-        onResult: (KickClipApi.FinalizedClip?) -> Unit,
-    ) {
-        viewLifecycleOwner.lifecycleScope.launch {
-            try {
-                val finalized = viewModel.finalizeKickClip(clipId, title, startSeconds, durationSeconds, channelLogin)
-                onResult(finalized)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                DiagnosticLogger.w("PlayerFragment", "Clip save failed: ${e.message}")
-                onResult(null)
-            }
-        }
     }
 
     fun openCreatedClip(clipId: String) {

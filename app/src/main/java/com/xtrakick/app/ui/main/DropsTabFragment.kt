@@ -237,7 +237,15 @@ class DropsTabFragment : Fragment() {
         val activeCampaigns = currentCampaigns.filter { it.isActive }
         val filtered = applyFilters(activeCampaigns)
         campaignsAdapter.submitList(filtered)
-        updateEmptyState(filtered.isEmpty(), R.string.drops_empty_active)
+        val noMatch = filtered.isEmpty() && activeCampaigns.isNotEmpty() && errorResId == null
+        updateEmptyState(filtered.isEmpty(), if (noMatch) R.string.drops_no_match else R.string.drops_empty_active)
+        binding.emptyText.setOnClickListener(if (noMatch) View.OnClickListener {
+            selectedCategoryName = null
+            filterOnlyProgress = false
+            binding.filterChipsGroup.clearCheck()
+            filterAndSubmitActive()
+        } else null)
+        binding.emptyText.isClickable = noMatch
     }
 
     private fun applyFilters(campaigns: List<KickDropCampaignFull>): List<KickDropCampaignFull> {

@@ -37,6 +37,12 @@ object ChatReplayPacing {
      */
     const val MIN_SPACING_MS = 16L
 
+    /** Keep the same number of emission ticks per video second during fast playback. */
+    fun replayTickMs(intervalMs: Long, speed: Float?): Long {
+        if (speed == null || !speed.isFinite() || speed <= 1f) return intervalMs
+        return (intervalMs / speed).toLong().coerceAtLeast(MIN_SPACING_MS)
+    }
+
     /**
      * Clamps a stagger into the bucket it belongs to.
      *

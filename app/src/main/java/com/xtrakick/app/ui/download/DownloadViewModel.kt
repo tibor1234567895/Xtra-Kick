@@ -190,13 +190,7 @@ class DownloadViewModel @Inject constructor(
                     _qualities.value = buildPreviewQualities(animatedPreviewUrl, videoType)
                     return@launch
                 }
-                val url = if (!channelLogin.isNullOrBlank()) {
-                    kickRepository.getChannelVideos(channelLogin, channelId, 100)
-                        .firstOrNull { it.id == videoId }
-                        ?.url
-                } else {
-                    null
-                }
+                val url = kickRepository.getVodDownloadUrl(videoId, channelLogin, channelId)
                 if (!url.isNullOrBlank()) {
                     val playlist = runCatching {
                         playerRepository.loadTextFromUrl(networkLibrary, url)

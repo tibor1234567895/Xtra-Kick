@@ -345,7 +345,7 @@ class ChannelPagerViewModel @Inject constructor(
 
     fun updateNotifications(networkLibrary: String?, kickWebHeaders: Map<String, String>, kickPublicApiHeaders: Map<String, String>) {
         viewModelScope.launch {
-            shownNotificationsRepository.getNewKickStreams(notificationUsersRepository)
+            shownNotificationsRepository.getNewKickStreams(notificationUsersRepository, markSeenOnly = true)
         }
     }
 

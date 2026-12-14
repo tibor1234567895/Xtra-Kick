@@ -30,11 +30,11 @@
 
             <ImageButton
                 android:id="@+id/clipCloseButton"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/close"
-                android:padding="6dp"
+                android:padding="12dp"
                 android:src="@drawable/baseline_close_24"
                 app:tint="?android:attr/textColorSecondary" />
         </LinearLayout>
@@ -105,7 +105,7 @@
                     android:layout_height="56dp"
                     android:layout_gravity="center"
                     android:background="@drawable/bg_clip_preview_play"
-                    android:contentDescription="@null"
+                    android:contentDescription="@string/play"
                     android:padding="12dp"
                     android:src="@drawable/baseline_play_arrow_black_48"
                     app:tint="@android:color/white" />
@@ -113,13 +113,13 @@
                 <!-- Mute / Unmute Button Overlay -->
                 <ImageButton
                     android:id="@+id/clipMuteButton"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
                     android:layout_gravity="top|end"
                     android:layout_margin="10dp"
                     android:background="@drawable/bg_clip_preview_play"
                     android:contentDescription="@string/mute"
-                    android:padding="7dp"
+                    android:padding="13dp"
                     android:src="@drawable/ic_volume_high"
                     app:tint="@android:color/white" />
 
@@ -137,6 +137,7 @@
 
             <!-- Playback Info & Quick Actions -->
             <LinearLayout
+                android:id="@+id/clipPlaybackControlsRow"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
@@ -145,11 +146,11 @@
 
                 <ImageButton
                     android:id="@+id/clipPlayPauseButton"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
                     android:background="?attr/selectableItemBackgroundBorderless"
-                    android:contentDescription="@null"
-                    android:padding="6dp"
+                    android:contentDescription="@string/play"
+                    android:padding="12dp"
                     android:src="@drawable/baseline_play_arrow_black_48"
                     app:tint="?attr/colorPrimary" />
 
@@ -182,7 +183,7 @@
                     android:id="@+id/clipSetStartButton"
                     style="?attr/materialButtonOutlinedStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="48dp"
                     android:layout_marginEnd="6dp"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
@@ -194,7 +195,7 @@
                     android:id="@+id/clipSetEndButton"
                     style="?attr/materialButtonOutlinedStyle"
                     android:layout_width="wrap_content"
-                    android:layout_height="36dp"
+                    android:layout_height="48dp"
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:paddingHorizontal="10dp"
@@ -328,11 +329,11 @@
 
                 <ImageButton
                     android:id="@+id/clipSuccessPlayPause"
-                    android:layout_width="36dp"
-                    android:layout_height="36dp"
+                    android:layout_width="48dp"
+                    android:layout_height="48dp"
                     android:background="?attr/selectableItemBackgroundBorderless"
                     android:contentDescription="@null"
-                    android:padding="6dp"
+                    android:padding="12dp"
                     android:src="@drawable/baseline_pause_black_48"
                     app:tint="#53FC18" />
 
@@ -394,7 +395,7 @@
                     android:id="@+id/clipCopyButton"
                     style="?attr/materialButtonOutlinedStyle"
                     android:layout_width="0dp"
-                    android:layout_height="44dp"
+                    android:layout_height="48dp"
                     android:layout_weight="1"
                     android:text="@string/copy_link"
                     android:textAllCaps="false"
@@ -406,7 +407,7 @@
                     android:id="@+id/clipWatchButton"
                     style="?attr/materialButtonOutlinedStyle"
                     android:layout_width="0dp"
-                    android:layout_height="44dp"
+                    android:layout_height="48dp"
                     android:layout_marginStart="8dp"
                     android:layout_weight="1"
                     android:text="@string/watch_clip"

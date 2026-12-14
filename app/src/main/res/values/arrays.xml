@@ -151,7 +151,6 @@
     </string-array>
 
     <string-array name="playerQualityEntries">
-        <item>@string/saved_value</item>
         <item>@string/auto</item>
         <item>@string/source</item>
         <item>1080p60</item>
@@ -166,7 +165,6 @@
     </string-array>
 
     <string-array name="playerQualityValues">
-        <item>saved</item>
         <item>auto</item>
         <item>Source</item>
         <item>1080p60</item>

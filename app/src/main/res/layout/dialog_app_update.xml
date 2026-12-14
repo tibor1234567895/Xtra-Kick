@@ -62,24 +62,30 @@
 
             <ImageButton
                 android:id="@+id/closeButton"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="@string/close"
-                android:padding="6dp"
+                android:padding="12dp"
                 android:src="@drawable/baseline_close_black_36"
                 app:tint="?attr/colorControlNormal" />
         </LinearLayout>
 
         <TextView
             android:id="@+id/whatsNewHeader"
+            android:minHeight="48dp"
+            android:gravity="center_vertical"
+            android:background="?attr/selectableItemBackground"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
+            android:drawablePadding="6dp"
             android:text="@string/update_whats_new"
             android:textAppearance="?attr/textAppearanceLabelLarge"
             android:textColor="?attr/colorPrimary"
-            android:textStyle="bold" />
+            android:textStyle="bold"
+            app:drawableEndCompat="@drawable/ic_open_in_new_16"
+            app:drawableTint="?attr/colorPrimary" />
 
         <!-- Flexible, scrollable Changelog Card bounded by UpdateDialogContentLayout -->
         <com.google.android.material.card.MaterialCardView
@@ -157,7 +163,7 @@
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:maxLines="2"
-                    android:minHeight="40dp"
+                    android:minHeight="48dp"
                     android:paddingStart="10dp"
                     android:paddingTop="6dp"
                     android:paddingEnd="10dp"
@@ -177,7 +183,7 @@
                     android:insetTop="0dp"
                     android:insetBottom="0dp"
                     android:maxLines="2"
-                    android:minHeight="40dp"
+                    android:minHeight="48dp"
                     android:paddingStart="10dp"
                     android:paddingTop="6dp"
                     android:paddingEnd="10dp"

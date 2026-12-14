@@ -38,7 +38,11 @@
 
     <TextView
         android:id="@+id/nothingHere"
-        android:layout_width="wrap_content"
+        android:minHeight="48dp"
+        android:gravity="center"
+        android:paddingHorizontal="24dp"
+        android:paddingVertical="8dp"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:text="@string/nothing_here"
         android:textAppearance="?attr/textAppearanceBodyMedium"

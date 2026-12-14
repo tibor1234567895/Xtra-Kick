@@ -87,14 +87,14 @@ class KickSlashCommandSupportTest {
             "ban", "clear", "timeout", "unban", "title",
             "mod", "unmod", "raid", "vip", "unvip", "og", "unog",
             "slow", "slowoff", "emoteonly", "emoteonlyoff", "followers", "followersoff",
-            "subscribers", "subscribersoff", "delete", "disconnect", "mods", "vips",
+            "subscribers", "subscribersoff", "delete", "disconnect",
         )) {
             assertTrue("missing command: $expected", commands.contains(expected))
         }
         // Commands that do not exist on Kick must not be offered.
         for (removed in listOf(
             "announce", "color", "commercial", "marker", "w", "unraid", "uniquechat",
-            "uniquechatoff", "category", "user",
+            "uniquechatoff", "category", "user", "mods", "vips",
         )) {
             assertFalse("unexpected command: $removed", commands.contains(removed))
         }

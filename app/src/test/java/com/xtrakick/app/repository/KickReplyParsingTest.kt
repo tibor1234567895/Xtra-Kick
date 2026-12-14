@@ -73,6 +73,7 @@ class KickReplyParsingTest {
         val reply = chatMessage.reply
         assertNotNull(reply)
         assertEquals("parent-msg-202", reply?.threadParentId)
+        assertEquals("12345", reply?.userId)
         assertEquals("PurpleW0lf", reply?.userName)
         assertEquals("purplew0lf", reply?.userLogin)
         assertEquals("going to need a storage unit", reply?.message)

@@ -144,4 +144,33 @@ class FcmSyncManagerTest {
             client.dispatcher.executorService.shutdownNow()
         }
     }
+
+    @Test fun revertingAfterIncompleteRegistrationForcesThePreviousSubscriptionToBeSentAgain() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()
+        val calls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            calls.add(request.url.encodedPath)
+            val status = if (calls.size == 2) 503 else 200
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("fixture")
+                .body("""{"ok":true,"complete":true}""".toResponseBody()).build()
+        }.build()
+        try {
+            withContext(Dispatchers.IO) { database.notificationsDao().insert(NotificationUser("123")) }
+            suspend fun sync(enabled: Boolean): Boolean {
+                context.prefs().edit().putBoolean(AppConstants.LIVE_NOTIFICATIONS_ENABLED, enabled).commit()
+                return FcmSyncManager(context, database.notificationsDao(), okHttpClient = client)
+                    .reconcileSubscriptions("https://example.invalid", scheduleRetry = false) { "revert-token" }
+            }
+            assertTrue(sync(false))
+            assertFalse(sync(true))
+            assertTrue(sync(false))
+            assertTrue(sync(false))
+            assertEquals(listOf("/v1/fcm/unsubscribe", "/v1/fcm/subscribe", "/v1/fcm/unsubscribe"), calls)
+        } finally {
+            database.close()
+            client.dispatcher.executorService.shutdownNow()
+        }
+    }
 }

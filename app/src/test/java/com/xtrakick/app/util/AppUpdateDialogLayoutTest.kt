@@ -71,6 +71,10 @@ class AppUpdateDialogLayoutTest {
             onSkip = {},
         )
 
+        val title = dialog.findViewById<android.widget.TextView>(R.id.updateTitle)!!.text
+        if (releaseTitle == "Latest") assertEquals(activity.getString(R.string.update_available), title)
+        val date = android.text.format.DateFormat.getMediumDateFormat(activity).format(java.util.Date(info.updatedAt))
+        assertTrue(dialog.findViewById<android.widget.TextView>(R.id.updateSubtitle)!!.text.contains(date))
         val window = dialog.window!!
         val windowBg = window.decorView.background as? ColorDrawable
         assertEquals(Color.TRANSPARENT, windowBg?.color)
@@ -317,5 +321,69 @@ class AppUpdateDialogLayoutTest {
         assertEquals(2, dismissCallbacks)
         assertEquals(1, consumedCount)
         assertNull(trackedDialog)
+    }
+
+    @Test
+    fun whatsNewNotesDialogAvoidsDuplicatesAndDismissesWithParentDialog() {
+        val activity = Robolectric.buildActivity(AppCompatActivity::class.java).setup().get()
+        activity.setTheme(R.style.BaseDarkTheme)
+        val info = AppUpdateInfo(
+            downloadUrl = "https://example.test/app.apk",
+            size = 14_000_000L,
+            updatedAt = 1_700_000_000_000L,
+            releaseTitle = "Latest",
+            releaseNotes = mediumNotes(),
+        )
+        val dialog = AppUpdateDialogHelper.showUpdateDialog(
+            context = activity,
+            updateInfo = info,
+            onUpdate = {},
+            onRemindLater = {},
+            onSkip = {},
+        )
+        val header = dialog.findViewById<android.widget.TextView>(R.id.whatsNewHeader)!!
+        org.junit.Assert.assertFalse(header.text.toString().contains("↗"))
+
+        header.performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        val notesDialog = org.robolectric.shadows.ShadowAlertDialog.getLatestDialog()
+        assertTrue(notesDialog != null && notesDialog !== dialog && notesDialog.isShowing)
+
+        // Rapid second tap must not stack a duplicate dialog.
+        header.performClick()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        org.junit.Assert.assertSame(notesDialog, org.robolectric.shadows.ShadowAlertDialog.getLatestDialog())
+
+        // Dismissing parent dialog dismisses the child notes dialog cleanly.
+        dialog.dismiss()
+        Shadows.shadowOf(Looper.getMainLooper()).idle()
+        org.junit.Assert.assertFalse(notesDialog!!.isShowing)
+    }
+
+    @Test
+    fun downloadDialogSwitchesProgressBarToIndeterminateDuringVerifyAndPrepare() {
+        val activity = Robolectric.buildActivity(AppCompatActivity::class.java).setup().get()
+        activity.setTheme(R.style.BaseDarkTheme)
+        val dialog = AppUpdateDialogHelper.showDownloadDialog(
+            context = activity,
+            initial = UpdateDownloadProgress(bytesRead = 0L, totalBytes = 1_000_000L, stage = UpdateStage.DOWNLOADING),
+            onCancel = {},
+        )
+        val alert = org.robolectric.shadows.ShadowAlertDialog.getLatestDialog()!!
+        val progressBar = alert.findViewById<com.google.android.material.progressindicator.LinearProgressIndicator>(R.id.progressBar)!!
+        val textView = alert.findViewById<android.widget.TextView>(R.id.textView)!!
+
+        org.junit.Assert.assertFalse(progressBar.isIndeterminate)
+        dialog.update(UpdateDownloadProgress(bytesRead = 500_000L, totalBytes = 1_000_000L, stage = UpdateStage.DOWNLOADING))
+        assertEquals(50, progressBar.progress)
+
+        dialog.update(UpdateDownloadProgress(bytesRead = 1_000_000L, totalBytes = 1_000_000L, stage = UpdateStage.VERIFYING))
+        assertTrue(progressBar.isIndeterminate)
+        assertEquals(activity.getString(R.string.update_verifying), textView.text.toString())
+
+        dialog.update(UpdateDownloadProgress(bytesRead = 1_000_000L, totalBytes = 1_000_000L, stage = UpdateStage.PREPARING_INSTALL))
+        assertTrue(progressBar.isIndeterminate)
+        assertEquals(activity.getString(R.string.update_preparing_install), textView.text.toString())
+        dialog.dismiss()
     }
 }

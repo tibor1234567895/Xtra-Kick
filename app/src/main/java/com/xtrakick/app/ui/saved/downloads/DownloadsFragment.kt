@@ -28,6 +28,7 @@ import androidx.fragment.app.activityViewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.navigation.fragment.findNavController
 import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.SimpleItemAnimator
@@ -46,6 +47,7 @@ import com.xtrakick.app.ui.common.PagedListFragment
 import com.xtrakick.app.ui.common.Scrollable
 import com.xtrakick.app.ui.download.StreamDownloadWorker
 import com.xtrakick.app.ui.download.VideoDownloadWorker
+import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.ui.saved.LeftoverFilesUi
 import com.xtrakick.app.ui.settings.SettingsViewModel
 import com.xtrakick.app.util.AppConstants
@@ -55,6 +57,7 @@ import com.xtrakick.app.util.prefs
 import dagger.hilt.android.AndroidEntryPoint
 import com.xtrakick.app.util.m3u8.PlaylistUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -234,7 +237,10 @@ class DownloadsFragment : PagedListFragment(), Scrollable {
             // redownloadChat
             viewLifecycleOwner.lifecycleScope.launch {
                 if (isSavedVideoAvailable(it)) {
-                    viewModel.redownloadChat(it)
+                    if (!viewModel.redownloadChat(it)) {
+                        Snackbar.make(binding.root, R.string.chat_download_failed, Snackbar.LENGTH_LONG).show()
+                        return@launch
+                    }
                     WorkManager.getInstance(requireContext()).enqueueUniqueWork(
                         VideoDownloadWorker.workName(it.id),
                         ExistingWorkPolicy.REPLACE,
@@ -284,18 +290,7 @@ class DownloadsFragment : PagedListFragment(), Scrollable {
         }, {
             // deleteVideo
             confirmDelete(it)
-        }, {
-            // fileMissing: files were deleted outside the app (e.g. in a file
-            // explorer). Never open a blank player; offer entry removal instead.
-            requireActivity().getAlertDialogBuilder()
-                .setTitle(getString(R.string.delete))
-                .setMessage(getString(R.string.download_unavailable))
-                .setPositiveButton(getString(R.string.delete)) { _, _ ->
-                    viewModel.delete(it, false)
-                }
-                .setNegativeButton(getString(android.R.string.cancel), null)
-                .show()
-        })
+        }, ::openVideo)
         with(binding) {
             pagingAdapter.registerAdapterDataObserver(object : RecyclerView.AdapterDataObserver() {
                 override fun onItemRangeInserted(positionStart: Int, itemCount: Int) {
@@ -470,6 +465,30 @@ class DownloadsFragment : PagedListFragment(), Scrollable {
             .show()
     }
 
+    private var checkingVideo: Job? = null
+
+    private fun openVideo(video: OfflineVideo, stillBound: () -> Boolean) {
+        if (!stillBound()) return
+        val destination = findNavController().currentBackStackEntry ?: return
+        checkingVideo?.cancel()
+        checkingVideo = viewLifecycleOwner.lifecycleScope.launch {
+            val result = viewModel.checkPlayability(video)
+            val isVisibleHere = stillBound() && isResumed && !isHidden
+            if (!isVisibleHere || findNavController().currentBackStackEntry !== destination) return@launch
+            if (result == null) {
+                (activity as? MainActivity)?.startOfflineVideo(video)
+            } else {
+                val message = Snackbar.make(binding.root, result, Snackbar.LENGTH_LONG)
+                if (video.status == OfflineVideo.STATUS_DOWNLOADED) {
+                    message.setAction(R.string.retry) {
+                        openVideo(video) { isResumed && !isHidden }
+                    }
+                }
+                message.show()
+            }
+        }
+    }
+
     private suspend fun isSavedVideoAvailable(video: OfflineVideo): Boolean {
         val appContext = requireContext().applicationContext
         return withContext(Dispatchers.IO) { DownloadStorage.isOutputIntact(appContext, video.url) }
@@ -486,6 +505,12 @@ class DownloadsFragment : PagedListFragment(), Scrollable {
     /** Redownload-chat/resume on a row whose output file is gone: explain why the
      * action is refused and offer the repair that actually works for the row. */
     private suspend fun showVideoMissingDialog(video: OfflineVideo) {
+        val app = requireContext().applicationContext
+        val reason = withContext(Dispatchers.IO) { DownloadStorage.playability(app, video) }
+        if (reason == R.string.download_access_lost || reason == R.string.download_unreadable) {
+            Snackbar.make(binding.root, reason, Snackbar.LENGTH_LONG).show()
+            return
+        }
         val converted = isConvertedDownload(video)
         requireActivity().getAlertDialogBuilder()
             .setTitle(getString(R.string.saved_video_missing))

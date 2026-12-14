@@ -20,6 +20,7 @@ import android.widget.ImageButton
 import android.widget.Toast
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.widget.SearchView
@@ -87,8 +88,10 @@ import com.xtrakick.app.util.savePendingUpdateDownload
 import com.xtrakick.app.util.setProxyPassword
 import com.xtrakick.app.util.tokenPrefs
 import com.google.android.material.appbar.AppBarLayout
+import com.xtrakick.app.util.playerDefaultQuality
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -99,12 +102,14 @@ import javax.inject.Inject
 class SettingsActivity : BaseStateActivity() {
 
     private lateinit var binding: ActivitySettingsBinding
+    private val settingsViewModel: SettingsViewModel by viewModels()
     private var changed = false
     var searchItem: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         observeAppUpdateResults()
+        observeRestorePreview()
         supportFragmentManager.constrainSheets()
         if (savedInstanceState?.getBoolean(KEY_CHANGED) == true) {
             setResult()
@@ -171,6 +176,28 @@ class SettingsActivity : BaseStateActivity() {
                 return false
             }
         })
+    }
+
+    private fun observeRestorePreview() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                settingsViewModel.restorePreview.collectLatest { preview ->
+                    if (preview == null) return@collectLatest
+                    val dialog = getAlertDialogBuilder()
+                        .setTitle(R.string.restore_settings)
+                        .setMessage(getString(R.string.restore_confirm, getString(preview.scope)))
+                        .setPositiveButton(R.string.leftover_files_restore) { _, _ -> preview.answer.complete(true) }
+                        .setNegativeButton(R.string.cancel) { _, _ -> preview.answer.complete(false) }
+                        .setOnCancelListener { preview.answer.complete(false) }
+                        .show()
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        dialog.dismiss()
+                    }
+                }
+            }
+        }
     }
 
     fun showDragListDialog(list: List<SettingsDragListItem>, prefKey: String, title: CharSequence?) {
@@ -296,7 +323,7 @@ class SettingsActivity : BaseStateActivity() {
                 true
             }
             findPreference<Preference>("action_open_supported_links")?.let { pref ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && requireContext().settingAvailable(pref.key)) {
                     pref.setOnPreferenceClickListener {
                         val pkgUri = "package:${requireContext().packageName}".toUri()
                         val openByDefault = Intent(Settings.ACTION_APP_OPEN_BY_DEFAULT_SETTINGS, pkgUri)
@@ -487,7 +514,7 @@ class SettingsActivity : BaseStateActivity() {
             findPreference<SwitchPreferenceCompat>(AppConstants.UI_THEME_BOTTOM_NAV_COLOR)?.onPreferenceChangeListener = recreateListener
             findPreference<SwitchPreferenceCompat>(AppConstants.UI_THEME_MATERIAL3)?.onPreferenceChangeListener = recreateListener
             findPreference<SwitchPreferenceCompat>(AppConstants.UI_DRAW_BEHIND_CUTOUTS)?.apply {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                if (requireContext().settingAvailable(key)) {
                     onPreferenceChangeListener = recreateListener
                 } else {
                     isVisible = false
@@ -683,6 +710,8 @@ class SettingsActivity : BaseStateActivity() {
         private val viewModel: SettingsViewModel by activityViewModels()
 
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+            requireContext().playerDefaultQuality(cellular = false)
+            requireContext().playerDefaultQuality(cellular = true)
             setPreferencesFromResource(R.xml.player_overview_preferences, rootKey)
             val changeListener = Preference.OnPreferenceChangeListener { _, _ ->
                 (requireActivity() as? SettingsActivity)?.setResult()
@@ -750,17 +779,8 @@ class SettingsActivity : BaseStateActivity() {
                 (requireActivity() as? SettingsActivity)?.setResult()
                 true
             }
-            val isPipSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                requireActivity().packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
-            listOf(
-                AppConstants.PLAYER_PICTURE_IN_PICTURE,
-                AppConstants.PIP_SHOW_AUDIO_ONLY,
-                AppConstants.PIP_SHOW_MUTE,
-                AppConstants.PIP_REDUCED_VOLUME_LEVEL,
-                AppConstants.PIP_UNMUTE_ON_FULLSCREEN,
-                AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_CLOSED,
-                AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_LOCKED
-            ).forEach { key ->
+            pipSettingKeys.forEach { key ->
+                val isPipSupported = requireContext().settingAvailable(key)
                 findPreference<Preference>(key)?.apply {
                     isVisible = isPipSupported
                     if (isPipSupported) onPreferenceChangeListener = changeListener
@@ -1135,15 +1155,15 @@ class SettingsActivity : BaseStateActivity() {
     class PlayerButtonSettingsFragment : MaterialPreferenceFragment() {
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             setPreferencesFromResource(R.xml.player_button_preferences, rootKey)
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
-                findPreference<SwitchPreferenceCompat>(AppConstants.PLAYER_ROUNDED_CORNER_PADDING)?.isVisible = false
+            findPreference<SwitchPreferenceCompat>(AppConstants.PLAYER_ROUNDED_CORNER_PADDING)?.apply {
+                isVisible = requireContext().settingAvailable(key)
             }
             listOf(AppConstants.PLAYER_REWIND, AppConstants.PLAYER_FORWARD).forEach { key ->
                 findPreference<EditTextPreference>(key)?.apply {
+                    dialogMessage = getString(R.string.seek_duration_range)
                     summary = getString(R.string.seconds_full, requireContext().prefs().getString(key, "10"))
                     setOnPreferenceChangeListener { _, newValue ->
-                        val parsed = newValue?.toString()?.trim()?.toLongOrNull() ?: return@setOnPreferenceChangeListener false
-                        if (parsed !in 1L..300L) return@setOnPreferenceChangeListener false
+                        val parsed = validSeekSeconds(newValue?.toString()) ?: return@setOnPreferenceChangeListener false
                         summary = getString(R.string.seconds_full, parsed.toString())
                         true
                     }
@@ -1153,8 +1173,8 @@ class SettingsActivity : BaseStateActivity() {
                     }
                 }
             }
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
-                findPreference<SwitchPreferenceCompat>(AppConstants.PLAYER_AUDIO_COMPRESSOR_BUTTON)?.isVisible = false
+            findPreference<SwitchPreferenceCompat>(AppConstants.PLAYER_AUDIO_COMPRESSOR_BUTTON)?.apply {
+                isVisible = requireContext().settingAvailable(key)
             }
         }
 

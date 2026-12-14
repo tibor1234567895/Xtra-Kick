@@ -10,7 +10,9 @@ import com.xtrakick.app.model.kick.KickDropCampaignFull
 import com.xtrakick.app.model.kick.KickDropParticipatingChannel
 import com.xtrakick.app.model.kick.KickRewardsParsing
 import com.xtrakick.app.model.kick.KickUserLevel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
@@ -20,6 +22,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -109,7 +112,28 @@ class KickRewardsRepository @Inject constructor(
             KickRewardsParsing.parseUserLevel(it)
         }
 
+    private val pendingClaims = ConcurrentHashMap<Pair<String, String>, CompletableDeferred<Unit>>()
+
     suspend fun claimDropReward(rewardId: String, campaignId: String) {
+        val key = campaignId to rewardId
+        val attempt = CompletableDeferred<Unit>()
+        pendingClaims.putIfAbsent(key, attempt)?.let { return it.await() }
+        try {
+            withContext(NonCancellable) {
+                try {
+                    postDropClaim(rewardId, campaignId)
+                    attempt.complete(Unit)
+                } catch (e: Throwable) {
+                    attempt.completeExceptionally(e)
+                    throw e
+                }
+            }
+        } finally {
+            pendingClaims.remove(key, attempt)
+        }
+    }
+
+    private suspend fun postDropClaim(rewardId: String, campaignId: String) {
         val body = buildJsonObject {
             put("reward_id", JsonPrimitive(rewardId))
             put("campaign_id", JsonPrimitive(campaignId))

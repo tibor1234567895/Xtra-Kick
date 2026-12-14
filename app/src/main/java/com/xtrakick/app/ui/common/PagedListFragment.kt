@@ -9,6 +9,8 @@ import androidx.paging.LoadState
 import androidx.paging.PagingDataAdapter
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.snackbar.Snackbar
+import com.xtrakick.app.R
 import com.xtrakick.app.databinding.CommonRecyclerViewLayoutBinding
 import com.xtrakick.app.model.ui.Stream
 import com.xtrakick.app.repository.KickRepository
@@ -127,15 +129,38 @@ abstract class PagedListFragment : BaseNetworkFragment() {
         return percentage > 3f
     }
 
+    private var lastShownRefreshError: LoadState.Error? = null
+
     override fun onDestroyView() {
         registeredScrollTopButton = null
         pendingScrollToTop = false
         concatAdapter = null
+        lastShownRefreshError = null
         super.onDestroyView()
+    }
+
+    protected fun CommonRecyclerViewLayoutBinding.showLoadResult(
+        adapter: PagingDataAdapter<*, *>,
+        refresh: LoadState,
+        emptyText: CharSequence,
+    ) {
+        val failed = refresh is LoadState.Error
+        if (!failed) {
+            lastShownRefreshError = null
+        }
+        nothingHere.text = if (failed) getString(R.string.load_failed_retry) else emptyText
+        nothingHere.setOnClickListener(if (failed) View.OnClickListener { adapter.retry() } else null)
+        nothingHere.isClickable = failed
+        if (refresh is LoadState.Error && adapter.itemCount > 0 && refresh !== lastShownRefreshError) {
+            lastShownRefreshError = refresh
+            Snackbar.make(root, R.string.connection_error, Snackbar.LENGTH_LONG)
+                .setAction(R.string.retry) { adapter.retry() }.show()
+        }
     }
 
     fun <T : Any, VH : RecyclerView.ViewHolder> initializeAdapter(binding: CommonRecyclerViewLayoutBinding, pagingAdapter: PagingDataAdapter<T, VH>, enableSwipeRefresh: Boolean = true, enableScrollTopButton: Boolean = true) {
         with(binding) {
+            val emptyText = nothingHere.text
             registeredScrollTopButton = scrollTop
             viewLifecycleOwner.lifecycleScope.launch {
                 repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -145,6 +170,7 @@ abstract class PagedListFragment : BaseNetworkFragment() {
                         if (enableSwipeRefresh) {
                             swipeRefresh.isRefreshing = isRefreshing && pagingAdapter.itemCount != 0
                         }
+                        showLoadResult(pagingAdapter, loadState.refresh, emptyText)
                         nothingHere.isVisible = !isRefreshing && loadState.append !is LoadState.Loading && pagingAdapter.itemCount == 0
                     }
                 }

@@ -11,6 +11,7 @@ import android.widget.EditText
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.preference.EditTextPreferenceDialogFragmentCompat
+import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.getAlertDialogBuilder
 
 class MaterialEditTextPreference : EditTextPreferenceDialogFragmentCompat() {
@@ -59,6 +60,20 @@ class MaterialEditTextPreference : EditTextPreferenceDialogFragmentCompat() {
     override fun onStart() {
         super.onStart()
         dialog?.let { requestInputMethod(it) }
+        if (preference.key != AppConstants.PLAYER_REWIND && preference.key != AppConstants.PLAYER_FORWARD) return
+        val alert = dialog as? androidx.appcompat.app.AlertDialog ?: return
+        alert.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+            val field = mEditText ?: return@setOnClickListener
+            val value = validSeekSeconds(field.text.toString())
+            if (value == null) {
+                field.error = preference.dialogMessage
+                field.requestFocus()
+            } else {
+                field.setText(value.toString())
+                onClick(alert, DialogInterface.BUTTON_POSITIVE)
+                alert.dismiss()
+            }
+        }
     }
 
     private fun requestInputMethod(dialog: Dialog) {
@@ -85,3 +100,5 @@ class MaterialEditTextPreference : EditTextPreferenceDialogFragmentCompat() {
         super.onDestroyView()
     }
 }
+
+internal fun validSeekSeconds(input: String?) = input?.trim()?.toIntOrNull()?.takeIf { it in 1..300 }

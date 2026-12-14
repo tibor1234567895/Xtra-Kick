@@ -24,7 +24,9 @@ import androidx.core.widget.TextViewCompat
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentManager
 import androidx.fragment.app.viewModels
+import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.fragment.findNavController
@@ -56,6 +58,7 @@ import com.xtrakick.app.util.tokenPrefs
 import com.google.android.material.appbar.CollapsingToolbarLayout
 import com.google.android.material.color.MaterialColors
 import com.google.android.material.textfield.MaterialAutoCompleteTextView
+import com.xtrakick.app.ui.common.bindPage
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -286,27 +289,19 @@ class GameMediaFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
                 appBar.background = null
                 collapsingToolbar.setContentScrimColor(MaterialColors.getColor(collapsingToolbar, com.google.android.material.R.attr.colorSurface))
             }
-            childFragmentManager.registerFragmentLifecycleCallbacks(object : FragmentManager.FragmentLifecycleCallbacks() {
+            val callbacks = object : FragmentManager.FragmentLifecycleCallbacks() {
                 override fun onFragmentViewCreated(fm: FragmentManager, f: Fragment, v: View, savedInstanceState: Bundle?) {
-                    if (f is Sortable) {
-                        f.setupSortBar(sortBar)
-                        sortBar.root.doOnLayout {
-                            toolbarContainer.layoutParams = (toolbarContainer.layoutParams as CollapsingToolbarLayout.LayoutParams).apply { bottomMargin = toolbarContainer2.height }
-                            val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
-                            toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
-                            collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
-                        }
-                    } else {
-                        sortBar.root.visibility = View.GONE
-                        toolbarContainer2.doOnLayout {
-                            toolbarContainer.layoutParams = (toolbarContainer.layoutParams as CollapsingToolbarLayout.LayoutParams).apply { bottomMargin = toolbarContainer2.height }
-                            val toolbarHeight = toolbarContainer.marginTop + toolbarContainer.marginBottom
-                            toolbar.layoutParams = toolbar.layoutParams.apply { height = toolbarHeight }
-                            collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
-                        }
-                    }
+                    if (f.isHidden || f.tag?.startsWith(TAB_TAG_PREFIX) != true) return
+                    syncSortBarAndToolbar(f)
                 }
-            }, false)
+            }
+            childFragmentManager.registerFragmentLifecycleCallbacks(callbacks, false)
+            viewLifecycleOwner.lifecycle.addObserver(object : DefaultLifecycleObserver {
+                override fun onDestroy(owner: LifecycleOwner) {
+                    childFragmentManager.unregisterFragmentLifecycleCallbacks(callbacks)
+                    sortBar.bindPage(null)
+                }
+            })
             ViewCompat.setOnApplyWindowInsetsListener(view) { _, windowInsets ->
                 val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
                 collapsingToolbar.updateLayoutParams<ViewGroup.MarginLayoutParams> {
@@ -470,9 +465,31 @@ class GameMediaFragment : BaseNetworkFragment(), Scrollable, FragmentHost {
             transaction.add(R.id.fragmentContainer, onSpinnerItemSelected(tabs, position), tag)
         } else {
             transaction.show(fragment)
+            syncSortBarAndToolbar(fragment)
         }
         transaction.commit()
         previousItem = position
+    }
+
+    private fun syncSortBarAndToolbar(fragment: Fragment) {
+        val b = _binding ?: return
+        b.sortBar.bindPage(fragment)
+        val anchor = if (fragment is Sortable) {
+            b.sortBar.root
+        } else {
+            b.sortBar.root.visibility = View.GONE
+            b.toolbarContainer2
+        }
+        anchor.doOnLayout {
+            val current = _binding ?: return@doOnLayout
+            current.toolbarContainer.layoutParams =
+                (current.toolbarContainer.layoutParams as CollapsingToolbarLayout.LayoutParams).apply {
+                    bottomMargin = current.toolbarContainer2.height
+                }
+            val toolbarHeight = current.toolbarContainer.marginTop + current.toolbarContainer.marginBottom
+            current.toolbar.layoutParams = current.toolbar.layoutParams.apply { height = toolbarHeight }
+            current.collapsingToolbar.scrimVisibleHeightTrigger = toolbarHeight + 1
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

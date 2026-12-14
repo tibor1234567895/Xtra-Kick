@@ -1066,7 +1066,6 @@ class IvsPlayerFragment : PlayerFragment() {
             playbackService?.enterChatOnly()
             binding.playerSurface.visibility = View.GONE
             binding.bufferingIndicator.isVisible = false
-            persistSelectedQuality(selectedQuality)
             updatePlayingState()
             changePlayerMode()
             setQualityText()
@@ -1124,7 +1123,6 @@ class IvsPlayerFragment : PlayerFragment() {
                 }
             }
         }
-        persistSelectedQuality(selectedQuality)
         setQualityText()
     }
 
@@ -1195,16 +1193,6 @@ class IvsPlayerFragment : PlayerFragment() {
             runAutomaticQualityChange {
                 changeQuality(preferredQuality)
             }
-        }
-    }
-
-    private fun persistSelectedQuality(selectedQuality: String?) {
-        if (automaticQualityChangeInProgress) {
-            return
-        }
-        val defaultQualityPref = if (networkMonitor.isCellular) AppConstants.PLAYER_DEFAULT_CELLULAR_QUALITY else AppConstants.PLAYER_DEFAULTQUALITY
-        if (prefs.getString(defaultQualityPref, "saved") == "saved") {
-            prefs.edit { putString(AppConstants.PLAYER_QUALITY, selectedQuality) }
         }
     }
 

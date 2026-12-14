@@ -18,21 +18,14 @@ object TagFilterHelper {
 
     private val SEPARATOR_REGEX = Regex("[\\s_\\-]+")
 
-    private fun cleanTag(str: String): String =
+    internal fun cleanTag(str: String): String =
         str.trim().lowercase(Locale.ROOT).replace(SEPARATOR_REGEX, "")
 
     fun isTagActive(tag: String?, activeTags: Collection<String>?): Boolean {
         if (tag.isNullOrBlank() || activeTags.isNullOrEmpty()) return false
         val clean = cleanTag(tag)
         if (clean.isEmpty()) return false
-        return activeTags.any { active ->
-            val cleanActive = cleanTag(active)
-            cleanActive.isNotEmpty() && (
-                clean == cleanActive ||
-                (cleanActive.length >= 3 && clean.contains(cleanActive)) ||
-                (clean.length >= 3 && cleanActive.contains(clean))
-            )
-        }
+        return activeTags.any { cleanTag(it) == clean }
     }
 
     fun applyTagStyle(text: TextView, tag: String, activeTags: Collection<String>?, isEvent: Boolean = false) {
@@ -80,12 +73,10 @@ object TagFilterHelper {
 
     fun toggleTag(currentTags: Collection<String>, tagToToggle: String): Array<String> {
         val normalized = tagToToggle.trim()
-        val isCurrentlyActive = isTagActive(normalized, currentTags)
-        val newTags = if (isCurrentlyActive) {
-            currentTags.filterNot { isTagActive(it, listOf(normalized)) }
-        } else {
-            currentTags + normalized
-        }
+        val key = cleanTag(normalized)
+        if (key.isEmpty()) return currentTags.distinct().sorted().toTypedArray()
+        val remaining = currentTags.filterNot { cleanTag(it) == key }
+        val newTags = if (remaining.size == currentTags.size) currentTags + normalized else remaining
         return newTags.distinct().sorted().toTypedArray()
     }
 

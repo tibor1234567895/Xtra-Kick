@@ -47,6 +47,7 @@ import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import com.xtrakick.app.service.FcmDeliveryWorker
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import javax.inject.Inject
 
@@ -263,7 +264,7 @@ class LoginActivity : BaseStateActivity() {
         val state = uri.getQueryParameter("state")
         val expectedState = tokenPrefs().getString(AppConstants.KICK_AUTH_STATE, null)
         if (state.isNullOrBlank() || expectedState.isNullOrBlank() || state != expectedState) {
-            Toast.makeText(this, R.string.connection_error, Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.login_expired, Toast.LENGTH_LONG).show()
             finish()
             return true
         }
@@ -271,7 +272,12 @@ class LoginActivity : BaseStateActivity() {
 
         val error = uri.getQueryParameter("error")
         if (!error.isNullOrBlank()) {
-            Toast.makeText(this, error, Toast.LENGTH_LONG).show()
+            val message = when (error) {
+                "access_denied", "user_cancelled" -> R.string.login_denied
+                "invalid_grant", "expired_token", "login_required" -> R.string.login_expired
+                else -> R.string.connection_error
+            }
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
             finish()
             return true
         }
@@ -280,7 +286,7 @@ class LoginActivity : BaseStateActivity() {
         val verifier = tokenPrefs().getString(AppConstants.KICK_PKCE_VERIFIER, null)
 
         if (code.isNullOrBlank() || verifier.isNullOrBlank()) {
-            Toast.makeText(this, R.string.connection_error, Toast.LENGTH_LONG).show()
+            Toast.makeText(this, R.string.login_expired, Toast.LENGTH_LONG).show()
             finish()
             return true
         }
@@ -520,6 +526,8 @@ class LoginActivity : BaseStateActivity() {
                 AuthStateHelper.notifyAuthStateChanged(true)
                 setResult(RESULT_OK)
                 finish()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 when {
                     e is IllegalStateException && e.message == "missing scopes" -> {
@@ -528,6 +536,10 @@ class LoginActivity : BaseStateActivity() {
                     }
                     e is IllegalStateException && e.message == "missing kick user" -> {
                         Toast.makeText(this@LoginActivity, R.string.kick_oauth_user_missing, Toast.LENGTH_LONG).show()
+                        finish()
+                    }
+                    KickAuthRequestException.isSessionUnusable(e) -> {
+                        Toast.makeText(this@LoginActivity, R.string.login_expired, Toast.LENGTH_LONG).show()
                         finish()
                     }
                     KickAuthRequestException.isBackendUnavailable(e) -> {
@@ -577,16 +589,18 @@ class LoginActivity : BaseStateActivity() {
                                     backendBaseUrl = backendBaseUrl,
                                     request = KickBackendRevokeRequest(token = token, tokenTypeHint = hint),
                                 )
-                            } catch (error: Exception) {
-                                if (error is kotlinx.coroutines.CancellationException) throw error
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
                                 revokeSucceeded = false
                             }
                         }
                     } else if (!accessToken.isNullOrBlank() || !refreshToken.isNullOrBlank()) {
                         revokeSucceeded = false
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
                     revokeSucceeded = false
                     // Local state is still cleared below so the user isn't stuck, but don't claim
                     // the server-side revoke worked — the tokens may still be live at Kick.

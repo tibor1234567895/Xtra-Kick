@@ -28,7 +28,6 @@
     <string name="downloading">İndiriliyor...</string>
     <string name="downloaded">İndirme tamamlandı</string>
     <string name="uploaded_date">Yüklendi: %s</string>
-    <string name="downloaded_date">İndirildi: %s</string>
     <string name="log_in">Giriş yap</string>
     <string name="log_out">Çıkış yap</string>
     <string name="specify_time">Zaman belirt</string>
@@ -87,6 +86,8 @@
     <string name="stream_ended">Yayın sona erdi.</string>
     <string name="view_channel">Kanalı Görüntüle</string>
     <string name="download_pending">Bekliyor</string>
+    <string name="download_paused">Duraklatıldı</string>
+    <string name="download_failed">Başarısız</string>
     <string name="downloading_progress">İndiriliyor: %%%d</string>
     <string name="pause">Duraklat</string>
     <string name="play">Oynat</string>
@@ -144,7 +145,6 @@
     <string name="playback_speed">Oynatma hızı</string>
     <string name="hold_to_speed">Basılı tutarak hızlandırma</string>
     <string name="quality">Kalite</string>
-    <string name="saved_value">Kaydedilen değer</string>
     <string name="video_type_archive">Geçmiş yayın</string>
     <string name="video_type_highlight">Öne çıkan an</string>
     <string name="video_type_upload">Yükleme</string>
@@ -725,9 +725,10 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="opening_stream">Yayın açılıyor…</string>
     <string name="no_file_explorer">Dosya yöneticisi bulunamadı</string>
     <string name="chat_downloading_progress">Sohbet: %%%d</string>
+    <string name="chat_finalizing">Sohbet kaydediliyor…</string>
+    <string name="video_download_size_progress">Video: %%%1$d · %2$.1f MB</string>
     <string name="change_chat_file">Sohbet dosyasını değiştir</string>
     <string name="download_queued">Sırada</string>
-    <string name="download_blocked">İnternet bağlantısı bekleniyor</string>
     <string name="download_blocked_wifi">Wi-Fi bağlantısı bekleniyor</string>
     <string name="download_wifi_only">Yalnızca Wi-Fi kullanarak indir</string>
     <string name="download_waiting_for_stream">Yayın bekleniyor</string>
@@ -767,7 +768,7 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="update_check_frequency_daily">Günlük (günde bir kez)</string>
     <string name="update_check_frequency_weekly">Haftalık (7 günde bir)</string>
     <string name="update_check_frequency_monthly">Aylık (30 günde bir)</string>
-    <string name="update_remind_later">Daha sonra hatırlat</string>
+    <string name="update_remind_later">Sonraki kontrolde</string>
     <string name="update_skip_version">Bu güncellemeyi atla</string>
     <string name="update_action_update">Güncelle</string>
     <string name="update_whats_new">Yenilikler</string>
@@ -789,8 +790,14 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="live_notification_channels_disable_all">Tümünü devre dışı bırak</string>
     <string name="live_notification_channels_disable_all_message">Tüm kanallar için canlı yayın bildirimleri kapatılsın mı?</string>
     <string name="live_notification_channels_disable_all_count_message">Etkinleştirilmiş %1$d kanal için canlı yayın bildirimleri kapatılsın mı?</string>
-    <string name="live_notification_channels_enabled_all_snackbar">Tüm kanallar için canlı bildirimler etkinleştirildi</string>
-    <string name="live_notification_channels_disabled_all_snackbar">Tüm kanallar için canlı bildirimler devre dışı bırakıldı</string>
+    <plurals name="live_notification_channels_enabled_all_snackbar">
+        <item quantity="one">%1$d kanalın bildirimleri kaydedildi</item>
+        <item quantity="other">%1$d kanalın bildirimleri kaydedildi</item>
+    </plurals>
+    <plurals name="live_notification_channels_disabled_all_snackbar">
+        <item quantity="one">%1$d kanalın bildirimleri kapatıldı</item>
+        <item quantity="other">%1$d kanalın bildirimleri kapatıldı</item>
+    </plurals>
     <string name="live_notification_channels_restored_snackbar">Önceki bildirim ayarları geri yüklendi</string>
     <string name="undo">Geri al</string>
     <string name="live_notification_channels_empty">Henüz kanal yok. Buradan yönetmek için kanalları takip edin veya bir kanal sayfasından bildirimleri açın.</string>
@@ -803,7 +810,7 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="live_notification_channels_permission_denied">Bildirim izni reddedildi • Canlı bildirimleri almak için sistem ayarlarından etkinleştirin.</string>
     <string name="daily_rewards_category">Günlük ödüller ve izleme takibi</string>
     <string name="kick_daily_rewards_enabled_title">Günlük ödülleri ve izleme takibini etkinleştir</string>
-    <string name="kick_daily_rewards_enabled_summary">Günlük ödüller kazanmak, seriler yakalamak ve ödülleri almak için izleme telemetrisi gönderir. İzleme takibi olmadan anonim izlemek için kapatın.</string>
+    <string name="kick_daily_rewards_enabled_summary">Günlük ödüller ve seriler için izleme süresini Kick’e bildirin. Kapatıldığında süre bildirimi ve ilerleme durur.</string>
     <string name="reward_auto_claim">Kick ödüllerini otomatik al</string>
     <string name="reward_auto_claim_summary">Günlük ödülünüzü ve tamamlanan dropları otomatik olarak alır. Uygulama içinde kick.com girişi yapılmış olmasını gerektirir.</string>
     <string name="reward_claim_notifications">Alınan ödüller hakkında bildir</string>
@@ -1230,7 +1237,7 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="welcome_offers_bullet3">• Günlük Ödüller: İzleme süresini ve drop ilerlemesini otomatik takip eder</string>
     <string name="welcome_section_account_title">Misafir vs. Giriş Yapılmış</string>
     <string name="welcome_account_bullet1">• Misafir: Tüm yayınları izleme, PiP, yerel yer işaretleri</string>
-    <string name="welcome_account_bullet2">• Giriş Yapılmış: Sohbet ve ifadeler, bulut eşitleme, canlı uyarıları</string>
+    <string name="welcome_account_bullet2">• Sohbet etmek ve takiplerinizi içe aktarmak için giriş yapın. Bazı ödüller için uygulamada kick.com oturumu da gerekir.</string>
     <string name="welcome_section_security_title">Şeffaf Güvenlik ve Gizlilik</string>
     <string name="welcome_security_bullet1">• Güvenli Giriş: kick.com üzerinde doğrudan OAuth (PKCE)</string>
     <string name="welcome_security_bullet2">• Sıfır Sızıntı: Xtra şifrenizi veya 2FA kodunuzu asla görmez</string>
@@ -1363,4 +1370,44 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="followed_videos_partial_failure">Bazı kanallar yenilenemedi. Mevcut videolar gösteriliyor.</string>
     <string name="kick_follow_update_failed">Kick üzerindeki takip durumu güncellenemedi. Tekrar deneyin.</string>
     <string name="kick_follow_update_failed_channel">%1$s için takip durumu güncellenemedi.</string>
+    <string name="save_default_order">Varsayılan sıralamayı kaydet</string>
+    <string name="refresh_failed">Yenilenemedi. Tekrar denemek için aşağı çekin.</string>
+    <string name="load_failed_retry">Yüklenemedi. Tekrar denemek için dokunun.</string>
+    <string name="tag_no_comma">Virgül kullanmadan bir etiket girin.</string>
+    <string name="save_filters_hint">Popüler → Sırala bölümünden filtre kaydedin.</string>
+    <string name="download_added_date">Eklenme %s</string>
+    <string name="chat_download_failed">Sohbet indirilemedi · Menüden tekrar deneyin</string>
+    <string name="chat_download_incomplete">Sohbet eksik</string>
+    <string name="download_access_lost">İndirme ayarlarında klasör erişimini geri yükleyin.</string>
+    <string name="download_incomplete">İndirme eksik</string>
+    <string name="download_unreadable">Dosya okunamadı. Depolama erişimini kontrol edin.</string>
+    <string name="chat_draft_failed">Teslimat doğrulanamadı</string>
+    <string name="load_older_replies">Eski yanıtları yükleyin</string>
+    <string name="reply_thread_title">Yanıt dizisi</string>
+    <string name="open_reply_thread_action">Yanıt dizisini açın</string>
+    <string name="message_copied">Mesaj kopyalandı</string>
+    <string name="command_user">Profili açmak için sohbette bir ada dokunun.</string>
+    <string name="command_mods">Moderatör listesi burada kullanılamıyor.</string>
+    <string name="command_vips">VIP listesi burada kullanılamıyor.</string>
+    <string name="command_category">Kategoriyi Kick yayıncı panelinden değiştirin.</string>
+    <string name="drops_claiming">Alınıyor…</string>
+    <string name="drops_no_match">Eşleşen kampanya yok. Filtreleri temizlemek için dokunun.</string>
+    <string name="clip_preview_unavailable">Önizleme yok veya süresi doldu. Bu başlıkla yeni klip başlatmak için tekrar deneyin.</string>
+    <string name="clip_save_uncertain">Tekrar kaydetmeden önce kliplerinizi kontrol edin.</string>
+    <string name="notifications_blocked">Bildirimler engellendi</string>
+    <string name="alerts_reactivated">Bu işlem diğer etkin kanallarınızın bildirimlerini de yeniden açar.</string>
+    <string name="notifications_sync_pending">Cihaza kaydedildi. Bildirim eşitlemesi bekleniyor.</string>
+    <string name="live_widget_cached">Önbellek · %1$s</string>
+    <string name="live_widget_no_follows">Henüz takip ettiğiniz kanal yok</string>
+    <string name="live_widget_failed">Yenilenemedi</string>
+    <string name="seek_duration_range">1–300 saniye arasında bir değer girin</string>
+    <string name="quality_search_terms">çözünürlük bit hızı</string>
+    <string name="links_search_terms">varsayılan tarayıcı</string>
+    <string name="restore_database">Uygulama veritabanı</string>
+    <string name="restore_both">Ayarlar ve uygulama veritabanı</string>
+    <string name="restore_confirm">Yedek uyumlu. Aşağıdakiler değiştirilecek ve uygulama yeniden başlatılacak.\n\n%1$s</string>
+    <string name="login_denied">Giriş iptal edildi. Misafir olarak izlemeye devam edebilirsiniz.</string>
+    <string name="login_expired">Bu giriş bağlantısı artık geçerli değil. Girişi tekrar başlatın.</string>
+    <string name="update_verifying">Güncelleme doğrulanıyor…</string>
+    <string name="update_preparing_install">Yükleme hazırlanıyor…</string>
 </resources>
