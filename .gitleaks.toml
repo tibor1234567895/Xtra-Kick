@@ -18,4 +18,6 @@ useDefault = true
   ]
   stopwords = [
     "kat_waGPSvjwaJlY0123456789abcdefghij012345678",
+    # Synthetic alg=none expired VOD URL fixture in Media3FragmentTest (not a credential).
+    "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig",
   ]

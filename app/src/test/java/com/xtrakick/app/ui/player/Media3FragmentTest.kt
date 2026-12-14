@@ -3,6 +3,7 @@ package com.xtrakick.app.ui.player
 import android.app.Application
 import android.os.Bundle
 import android.os.Looper
+import android.util.Base64
 import android.view.ContextThemeWrapper
 import android.view.LayoutInflater
 import android.view.SurfaceHolder
@@ -467,7 +468,11 @@ class Media3FragmentTest {
         playback.error = null
         playback.playRequested = false
 
-        val expiredUrl = "https://stream.kick.com/vod/master.m3u8?token=eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig"
+        val expiredPayload = Base64.encodeToString(
+            """{"exp":1000}""".toByteArray(),
+            Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING,
+        )
+        val expiredUrl = "https://stream.kick.com/vod/master.m3u8?token=header.$expiredPayload.sig"
         fragment.startVideo(expiredUrl, 30_000L, true)
         assertTrue(ReflectionHelpers.getField<Boolean>(fragment, "vodRecovering"))
 
