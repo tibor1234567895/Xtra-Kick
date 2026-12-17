@@ -1,9 +1,12 @@
 package com.xtrakick.app.util
 
 import android.content.Context
+import android.content.res.Resources
 import android.os.Build
+import android.os.Debug
 import android.os.Process
 import android.os.SystemClock
+import android.view.InflateException
 import com.xtrakick.app.BuildConfig
 import com.xtrakick.app.ui.player.KickLivePlayback
 import kotlinx.serialization.json.Json
@@ -45,10 +48,16 @@ object CrashReports {
     )
     private val whitespace = Regex("\\s+")
     private const val MAX_MESSAGE_LENGTH = 160
+    private val safeResourceTypes = setOf("drawable", "color", "mipmap", "layout")
+    private val resourceId = Regex("""resource ID #0x([0-9a-fA-F]{7,8})\b""", RegexOption.IGNORE_CASE)
+    private val xmlLine = Regex("""Binary XML file line #(\d{1,6})\b""")
+    private val allocation = Regex("""^Failed to allocate a (\d{1,16}) byte allocation""")
+    @Volatile private var reportReserve: ByteArray? = null
     private val inFlight = AtomicBoolean(false)
     @Volatile private var lastAttempt = -60_000L
 
     fun capture(context: Context, throwable: Throwable) {
+        reportReserve = null
         if (BuildConfig.DEBUG || !enabled(context)) return
         val _ = runCatching {
             val processAbis = if (Process.is64Bit()) setOf("arm64-v8a", "x86_64") else setOf("armeabi-v7a", "x86")
@@ -61,7 +70,7 @@ object CrashReports {
             enqueue(
                 directory(context),
                 report(throwable, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, Build.VERSION.SDK_INT,
-                    abi = abi, liveEnginePreference = liveEnginePreference),
+                    abi = abi, liveEnginePreference = liveEnginePreference, resources = context.resources),
             )
         }
     }
@@ -74,6 +83,7 @@ object CrashReports {
         now: Long = System.currentTimeMillis(),
         abi: String = "unknown",
         liveEnginePreference: String = "unknown",
+        resources: Resources? = null,
     ): JsonObject = buildJsonObject {
         put("id", UUID.randomUUID().toString())
         put("version", version)
@@ -90,13 +100,14 @@ object CrashReports {
                 causes.add(current)
                 current = current.cause
             }
-            val framesPerCause = minOf(16, 32 / causes.size)
-            for (exception in causes) {
+            val stacks = causes.map { it.stackTrace }
+            val framesPerCause = minOf(16, 32 / stacks.count { it.isNotEmpty() }.coerceAtLeast(1))
+            for ((index, exception) in causes.withIndex()) {
                 add(buildJsonObject {
                     put("type", safeSymbol(exception.javaClass.name))
-                    safeMessage(exception)?.let { put("message", it) }
+                    diagnosticMessage(exception, resources)?.let { put("message", it) }
                     put("frames", buildJsonArray {
-                        for (frame in exception.stackTrace.take(framesPerCause)) {
+                        for (frame in reportFrames(stacks[index], framesPerCause)) {
                             add(buildJsonObject {
                                 put("class", safeSymbol(frame.className))
                                 put("method", safeSymbol(frame.methodName))
@@ -110,8 +121,45 @@ object CrashReports {
         })
     }
 
+    private fun reportFrames(stack: Array<StackTraceElement>, limit: Int): List<StackTraceElement> {
+        if (stack.size <= limit) return stack.asList()
+        // Deep framework stacks can hide the layout or call site that triggered the failure.
+        val caller = stack.indexOfFirst { it.fileName?.startsWith("r8-map-id-") == true }
+        return if (caller >= limit) stack.take(limit - 1) + stack[caller] else stack.take(limit)
+    }
+
     private fun safeSymbol(value: String): String =
         value.takeIf { it.length <= 200 && symbolPattern.matches(it) } ?: "unknown"
+
+    // Generate technical fields locally. Android's raw XML and allocation errors can contain private data.
+    private fun diagnosticMessage(error: Throwable, resources: Resources?): String? = when (error) {
+        is OutOfMemoryError -> {
+            val runtime = Runtime.getRuntime()
+            val used = runtime.totalMemory() - runtime.freeMemory()
+            val requested = allocation.find(error.message.orEmpty())?.groupValues?.get(1)
+            val native = runCatching { Debug.getNativeHeapAllocatedSize() }.getOrNull()
+            "heapBytes=$used maxBytes=${runtime.maxMemory()} nativeBytes=$native " +
+                "requestBytes=${requested ?: "unknown"} foreground=${WebSocketRuntime.isAppInForeground}"
+        }
+        is Resources.NotFoundException -> resourceDescription(error.message, resources)
+        is InflateException -> xmlLine.find(error.message.orEmpty())?.let { "xmlLine=${it.groupValues[1]}" }
+        is org.xmlpull.v1.XmlPullParserException -> error.lineNumber.takeIf { it > 0 }?.let { "xmlLine=$it" }
+        else -> safeMessage(error)
+    }
+
+    private fun resourceDescription(message: String?, resources: Resources?): String? {
+        val id = resourceId.find(message.orEmpty())?.groupValues?.get(1)?.toIntOrNull(16) ?: return null
+        if (id ushr 24 != 0x7f && id ushr 24 != 0x01) return null
+        val label = "resource=0x${id.toString(16)}"
+        if (resources == null) return label
+        return runCatching {
+            val type = resources.getResourceTypeName(id)
+            val name = resources.getResourceEntryName(id)
+            if (type in safeResourceTypes && filePattern.matches(name)) {
+                "$label $type/$name".take(MAX_MESSAGE_LENGTH)
+            } else label
+        }.getOrDefault(label)
+    }
 
     internal fun safeMessage(throwable: Throwable): String? {
         if (throwable.javaClass.name !in safeMessageTypes) return null
@@ -159,7 +207,19 @@ object CrashReports {
     }
 
     fun clear(context: Context) {
+        reportReserve = null
         synchronized(this) { directory(context).listFiles().orEmpty().forEach { it.delete() } }
+    }
+
+    fun armReserve(context: Context) {
+        val appContext = context.applicationContext
+        if (BuildConfig.DEBUG || !enabled(appContext)) {
+            reportReserve = null
+            return
+        }
+        if (reportReserve == null) {
+            val _ = runCatching { reportReserve = ByteArray(128 * 1024) }
+        }
     }
 
     /** True when at least one crash report from a previous run is still queued. */
@@ -187,43 +247,49 @@ object CrashReports {
             clear(appContext)
             return
         }
+        // Release this before serializing a fatal error, when the heap may already be full.
+        armReserve(appContext)
         if (BuildConfig.DEBUG || !inFlight.compareAndSet(false, true)) return
-        Thread({
-            try {
-                if (delayMillis > 0) Thread.sleep(delayMillis)
-                if (SystemClock.elapsedRealtime() - lastAttempt < 60_000L) return@Thread
-                val baseUrl = BuildConfig.KICK_OAUTH_BACKEND_BASE_URL.trim().trimEnd('/')
-                if (!baseUrl.startsWith("https://") || BuildConfig.KICK_OAUTH_BACKEND_HMAC_SECRET.isBlank()) return@Thread
-                sendPending(directory(appContext), { enabled(appContext) }) { body ->
-                    lastAttempt = SystemClock.elapsedRealtime()
-                    val url = "$baseUrl/v1/metrics/crash"
-                    val headers = BackendRequestSigner.sign(
-                        secret = BuildConfig.KICK_OAUTH_BACKEND_HMAC_SECRET,
-                        method = "POST",
-                        url = url,
-                        body = body,
-                    )
-                    val connection = URL(url).openConnection() as HttpURLConnection
-                    try {
-                        connection.instanceFollowRedirects = false
-                        connection.requestMethod = "POST"
-                        connection.connectTimeout = 15_000
-                        connection.readTimeout = 15_000
-                        connection.doOutput = true
-                        connection.setRequestProperty("Content-Type", "application/json")
-                        headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
-                        connection.outputStream.use { it.write(body) }
-                        connection.responseCode
-                    } finally {
-                        connection.disconnect()
+        try {
+            Thread({
+                try {
+                    if (delayMillis > 0) Thread.sleep(delayMillis)
+                    if (SystemClock.elapsedRealtime() - lastAttempt < 60_000L) return@Thread
+                    val baseUrl = BuildConfig.KICK_OAUTH_BACKEND_BASE_URL.trim().trimEnd('/')
+                    if (!baseUrl.startsWith("https://") || BuildConfig.KICK_OAUTH_BACKEND_HMAC_SECRET.isBlank()) return@Thread
+                    sendPending(directory(appContext), { enabled(appContext) }) { body ->
+                        lastAttempt = SystemClock.elapsedRealtime()
+                        val url = "$baseUrl/v1/metrics/crash"
+                        val headers = BackendRequestSigner.sign(
+                            secret = BuildConfig.KICK_OAUTH_BACKEND_HMAC_SECRET,
+                            method = "POST",
+                            url = url,
+                            body = body,
+                        )
+                        val connection = URL(url).openConnection() as HttpURLConnection
+                        try {
+                            connection.instanceFollowRedirects = false
+                            connection.requestMethod = "POST"
+                            connection.connectTimeout = 15_000
+                            connection.readTimeout = 15_000
+                            connection.doOutput = true
+                            connection.setRequestProperty("Content-Type", "application/json")
+                            headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
+                            connection.outputStream.use { it.write(body) }
+                            connection.responseCode
+                        } finally {
+                            connection.disconnect()
+                        }
                     }
+                } catch (_: Exception) {
+                    // Preserve pending reports for a later foreground launch.
+                } finally {
+                    inFlight.set(false)
                 }
-            } catch (_: Exception) {
-                // Preserve pending reports for a later foreground launch.
-            } finally {
-                inFlight.set(false)
-            }
-        }, "CrashReports").apply { isDaemon = true; start() }
+            }, "CrashReports").apply { isDaemon = true; start() }
+        } catch (_: Throwable) {
+            inFlight.set(false)
+        }
     }
 
     private fun enabled(context: Context): Boolean = context.prefs().let {

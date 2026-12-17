@@ -185,6 +185,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         INSTANCE = this
         DiagnosticLogger.init(this)
         followActions.get().resumePending()
+        CrashReports.armReserve(this)
         val previousUncaughtExceptionHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             try {
@@ -552,6 +553,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                     }
                     else -> {
                         val coilClient = okHttpClient.newBuilder()
+                            .addInterceptor(NetworkUtils.boundedResponseInterceptor(IMAGE_MAX_IN_MEMORY_BYTES))
                             .addNetworkInterceptor(Interceptor { chain ->
                                 val request = chain.request()
                                 val extraHeaders = kickImageHeaders(request.url.toString())

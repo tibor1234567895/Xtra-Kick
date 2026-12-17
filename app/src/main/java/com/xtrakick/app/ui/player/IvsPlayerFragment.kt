@@ -61,6 +61,7 @@ class IvsPlayerFragment : PlayerFragment() {
         }
     }
     private var playerListener: Player.Listener? = null
+    private var detachedEarlyListener: Player.Listener? = null
     private var surfaceHolderCallback: SurfaceHolder.Callback? = null
     private var surfaceCreated = false
     private val updateProgressAction = Runnable { if (view != null) updateProgress() }
@@ -135,6 +136,18 @@ class IvsPlayerFragment : PlayerFragment() {
 
     override fun onResume() {
         super.onResume()
+        val service = playbackService
+        if (service != null) {
+            detachedEarlyListener?.let { listener ->
+                if (playerListener == null) {
+                    service.setBackgroundPlaybackEnabled(false)
+                    service.player?.addListener(listener)
+                    playerListener = listener
+                }
+                detachedEarlyListener = null
+            }
+            service.ensureForegroundPromotion()
+        }
         if (viewModel.restoreQuality) {
             viewModel.restoreQuality = false
             val targetQuality = viewModel.previousQuality ?: viewModel.qualities.keys.firstOrNull { it != AUDIO_ONLY_QUALITY }
@@ -179,6 +192,17 @@ class IvsPlayerFragment : PlayerFragment() {
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 surfaceCreated = false
+                if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+                    shouldContinuePlaybackInBackground() &&
+                    playbackService?.isPlaybackRequested() == true
+                ) {
+                    playerListener?.let {
+                        player?.removeListener(it)
+                        detachedEarlyListener = it
+                    }
+                    playerListener = null
+                    playbackService?.setBackgroundPlaybackEnabled(true)
+                }
                 playbackService?.attachSurface(null)
             }
         }
@@ -304,7 +328,9 @@ class IvsPlayerFragment : PlayerFragment() {
                             clearFreezeFrame()
                             lastBufferRecoveryTimeMs = SystemClock.uptimeMillis()
 
-                        } else if (state == Player.State.ENDED && videoType == STREAM && !viewModel.isLiveRewound && playbackService?.isPlaybackRequested() == true) {
+                        } else if (state == Player.State.ENDED && videoType == STREAM &&
+                            playbackService?.shouldRecoverLiveEndInFragment() == true
+                        ) {
                             DiagnosticLogger.logNonUiPause(
                                 context,
                                 "IvsPlayerFragment.onStateChanged",
@@ -330,6 +356,7 @@ class IvsPlayerFragment : PlayerFragment() {
                     }
 
                     override fun onError(exception: PlayerException) {
+                        if (playbackService?.isPaused() == true) return
                         DiagnosticLogger.logPause(
                             callingContext = context,
                             source = "IvsPlayerFragment.onError",
@@ -392,11 +419,9 @@ class IvsPlayerFragment : PlayerFragment() {
                 playerListener = listener
                 if (resumeOnStart && player?.state != Player.State.PLAYING) {
                     resumePlaybackOrReload(boundService, "onServiceConnected")
-                } else if (player?.state == Player.State.PLAYING) {
-                    clearFreezeFrame()
-                }
-                if (!recoveryInProgress) {
-                    recoverEmptyIvsServiceIfNeeded()
+                } else {
+                    if (player?.state == Player.State.PLAYING) clearFreezeFrame()
+                    recoverEmptyIvsServiceIfNeeded(boundService)
                 }
                 val hasPlaybackState = player?.state == Player.State.READY ||
                     player?.state == Player.State.PLAYING || player?.state == Player.State.BUFFERING
@@ -1409,6 +1434,7 @@ class IvsPlayerFragment : PlayerFragment() {
         resetCatchupState()
         playerListener?.let { ivsPlayer?.removeListener(it) }
         playerListener = null
+        detachedEarlyListener = null
         surfaceHolderCallback?.let { bindingOrNull?.playerSurface?.holder?.removeCallback(it) }
         surfaceHolderCallback = null
         service?.attachSurface(null)
@@ -1450,6 +1476,12 @@ class IvsPlayerFragment : PlayerFragment() {
             savePosition()
         }
         if (ivsPlayer != null) {
+            // Detach the fragment listener before flipping background ownership or tearing down the surface
+            // so synchronous surface-detach events cannot trigger competing fragment + service recovery.
+            playerListener?.let { ivsPlayer.removeListener(it) }
+            playerListener = null
+            detachedEarlyListener = null
+            playbackService?.setBackgroundPlaybackEnabled(shouldKeepPlaying)
             // Detach explicitly: the system may destroy the surface only after
             // onStop, when playbackService is already null and the surface callback
             // can no longer reach the service (leaving surfaceAttached stale-true).
@@ -1457,7 +1489,6 @@ class IvsPlayerFragment : PlayerFragment() {
             if (shouldKeepPlaying) {
                 playbackService?.saveLivePosition(force = true)
                 lastBackgroundPauseAtMs = 0L
-                playbackService?.setBackgroundPlaybackEnabled(true)
                 if (isGenuinePip() && !isScreenLockedOrOff() &&
                     prefs.getBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO_PIP_CLOSED, false)
                 ) {
@@ -1474,7 +1505,6 @@ class IvsPlayerFragment : PlayerFragment() {
                         applyAudioSaverCeiling(deferred = true)
                 resumeOnStart = false
             } else {
-                playbackService?.setBackgroundPlaybackEnabled(false)
                 resumeOnStart = playbackService?.isPlaybackRequested() == true
                 DiagnosticLogger.logPause(
                     callingContext = context,
@@ -1500,8 +1530,6 @@ class IvsPlayerFragment : PlayerFragment() {
                 }
             }
             backgroundAudioTransitionRequested = false
-            playerListener?.let { ivsPlayer.removeListener(it) }
-            playerListener = null
         }
         serviceConnection?.let { requireContext().unbindService(it) }
         serviceConnection = null
@@ -1639,8 +1667,9 @@ class IvsPlayerFragment : PlayerFragment() {
         currentPlaybackUrl() ?: currentUrl ?: requireArguments().getString(KEY_RESOLVED_STREAM_URL)
 
     private fun resumePlaybackOrReload(service: IvsPlayerService, reason: String) {
-        val ivsPlayer = player
-        if (ivsPlayer?.state == Player.State.IDLE) {
+        resumeOnStart = false
+        if (!service.canResumeAfterBackground()) return
+        if (service.needsEmptyPlayerRecovery()) {
             if (!reloadIvsLiveStreamWithFreshUrl(reason)) {
                 val url = resolveStreamUrl()
                 if (!url.isNullOrBlank()) {
@@ -1652,15 +1681,13 @@ class IvsPlayerFragment : PlayerFragment() {
         } else {
             service.play()
         }
-        resumeOnStart = false
         clearFreezeFrame()
         updatePlayingState()
     }
 
-    private fun recoverEmptyIvsServiceIfNeeded() {
-        if (!viewModel.started || player?.state != Player.State.IDLE || recoveryInProgress) {
-            return
-        }
+    private fun recoverEmptyIvsServiceIfNeeded(service: IvsPlayerService) {
+        if (!viewModel.started || recoveryInProgress) return
+        if (service.isPaused() || !service.needsEmptyPlayerRecovery()) return
         val url = resolveStreamUrl()
         DiagnosticLogger.i(
             TAG,
@@ -1728,8 +1755,9 @@ class IvsPlayerFragment : PlayerFragment() {
     }
 
     private fun shouldContinueIvsInBackground(player: Player): Boolean {
+        val endRecovering = playbackService?.isBackgroundEndCheckActive() == true
         return viewModel.quality != CHAT_ONLY_QUALITY && !currentUrl.isNullOrBlank() &&
-            player.state != Player.State.ENDED &&
+            (player.state != Player.State.ENDED || endRecovering) &&
             if (backgroundAudioTransitionRequested) {
                 true
             } else {

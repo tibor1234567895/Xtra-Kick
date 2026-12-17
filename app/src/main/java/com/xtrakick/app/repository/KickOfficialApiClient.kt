@@ -33,6 +33,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
+import com.xtrakick.app.util.NetworkUtils.boundedString
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
@@ -342,7 +343,7 @@ class KickOfficialApiClient @Inject constructor(
             .build()
 
         okHttpClient.newCall(request).execute().use { response ->
-            val responseBody = response.body.string()
+            val responseBody = response.body.boundedString()
             if (!response.isSuccessful) {
                 val message = responseBody
                     .replace('\n', ' ')

@@ -144,7 +144,9 @@ android {
     }
 
     namespace = "com.xtrakick.app"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
 
     compileOptions {
         isCoreLibraryDesugaringEnabled = true

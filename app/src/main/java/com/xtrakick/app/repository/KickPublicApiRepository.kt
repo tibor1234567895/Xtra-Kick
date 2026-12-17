@@ -29,6 +29,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
+import com.xtrakick.app.util.NetworkUtils.boundedString
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 
 @Singleton
@@ -85,7 +86,7 @@ class KickPublicApiRepository @Inject constructor(
             else -> {
                 val request = Request.Builder().url(url).headers(headers.toHeaders()).build()
                 okHttpClient.newCall(request).useCancellable { response ->
-                    Pair(response.code, response.body.string())
+                    Pair(response.code, response.body.boundedString())
                 }
             }
         }

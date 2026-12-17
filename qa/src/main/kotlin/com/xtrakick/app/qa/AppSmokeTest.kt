@@ -51,9 +51,17 @@ class AppSmokeTest {
         app.requireObject(downloads)
         app.requireObject(app.id("nothingHere"))
 
+        val portraitTabWidth = app.requireObject(app.id("tabLayout")).visibleBounds.width()
         try {
             app.device.setOrientationLandscape()
             app.await("The emulator did not rotate to landscape") { app.device.displayWidth > app.device.displayHeight }
+            app.await("The Saved tabs did not finish rotating") {
+                try {
+                    (app.device.findObject(app.id("tabLayout"))?.visibleBounds?.width() ?: 0) > portraitTabWidth
+                } catch (_: androidx.test.uiautomator.StaleObjectException) {
+                    false
+                }
+            }
             app.requireObject(downloads).click()
             app.requireObject(app.label("downloads").hasAncestor(app.id("tabLayout")).selected(true))
         } finally {

@@ -79,7 +79,9 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.intOrNull
+import com.xtrakick.app.KickApp
 import com.xtrakick.app.util.NetworkUtils
+import com.xtrakick.app.util.NetworkUtils.boundedBytes
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -1081,7 +1083,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                                 }
                                 else -> {
                                     okHttpClient.newCall(Request.Builder().url(url).build()).execute().use { response ->
-                                        response.body.source().readByteArray()
+                                        response.body.boundedBytes(KickApp.IMAGE_MAX_IN_MEMORY_BYTES)
                                     }
                                 }
                             }

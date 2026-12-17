@@ -3,6 +3,7 @@ package com.xtrakick.app.repository
 import android.content.Context
 import android.net.http.HttpEngine
 import android.os.Build
+import android.os.SystemClock
 import android.os.ext.SdkExtensions
 import com.xtrakick.app.BuildConfig
 import com.xtrakick.app.db.RecentEmotesDao
@@ -15,6 +16,7 @@ import com.xtrakick.app.model.misc.StvGlobalResponse
 import com.xtrakick.app.model.misc.StvResponse
 import com.xtrakick.app.util.HttpEngineUtils
 import com.xtrakick.app.util.NetworkUtils
+import com.xtrakick.app.util.NetworkUtils.boundedString
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 import com.xtrakick.app.util.getByteArrayCronetCallback
 import dagger.Lazy
@@ -46,6 +48,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.buffer
 import okio.source
 import org.chromium.net.CronetEngine
 import org.chromium.net.apihelpers.UploadDataProviders
@@ -55,10 +58,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.OutputStream
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.zip.DeflaterOutputStream
-import java.util.zip.InflaterOutputStream
+import java.util.zip.InflaterInputStream
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -177,7 +179,7 @@ class PlayerRepository @Inject constructor(
                     headers.forEach { (name, value) -> header(name, value) }
                 }.build()).useCancellable { response ->
                     if (response.isSuccessful) {
-                        response.body.string()
+                        response.body.boundedString()
                     } else null
                 }
             }
@@ -199,12 +201,14 @@ class PlayerRepository @Inject constructor(
         }
     }
 
-    private fun readCachedEmoteResponse(name: String): String? = try {
-        val bytes = FileInputStream(File(File(context.cacheDir, "emote_responses"), name)).use { it.readBytes() }
-        val decompressed = ByteArrayOutputStream()
-        InflaterOutputStream(decompressed).use { it.write(bytes) }
-        decompressed.toByteArray().decodeToString()
+    internal fun readCachedEmoteResponse(name: String): String? = try {
+        val file = File(File(context.cacheDir, "emote_responses"), name)
+        InflaterInputStream(FileInputStream(file)).source().buffer().use {
+            if (it.request(NetworkUtils.DEFAULT_MAX_IN_MEMORY_BYTES + 1L)) null else it.readUtf8()
+        }
     } catch (_: Exception) {
+        null
+    } catch (_: OutOfMemoryError) {
         null
     }
 
@@ -220,11 +224,15 @@ class PlayerRepository @Inject constructor(
     }
 
     // REST lookups for emotes, channel style, and presence share the same cache entry.
-    private val stvResponseMemoryCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    // Access-ordered LRU map guarded by synchronized(stvResponseMemoryCache) for O(1) eviction.
+    private val stvResponseMemoryCache = LinkedHashMap<String, Pair<Long, String>>(32, 0.75f, true)
     private val STV_GLOBAL_CACHE_TTL_MS = 6L * 60 * 60 * 1000   // global set changes rarely
     private val STV_EMOTE_SET_CACHE_TTL_MS = 60L * 60 * 1000     // channel emote set
     private val STV_LOOKUP_CACHE_TTL_MS = 10L * 60 * 1000        // style / presence lookups
     private val STV_CACHE_MAX_ENTRIES = 32
+    internal var stvCacheMaxChars = 4 * 1024 * 1024
+    internal var stvResponseMemoryCacheChars = 0
+        private set
     private val stvFetchMutexes = Array(32) { Mutex() }
 
     /**
@@ -233,8 +241,35 @@ class PlayerRepository @Inject constructor(
      * fallbacks still apply on a failed refetch.
      */
     fun clearStvMemoryCache() {
-        stvResponseMemoryCache.clear()
+        synchronized(stvResponseMemoryCache) {
+            stvResponseMemoryCache.clear()
+            stvResponseMemoryCacheChars = 0
+        }
     }
+
+    internal fun putStvMemoryCache(cacheKey: String, body: String, nowMs: Long = SystemClock.elapsedRealtime()) {
+        if (body.length > stvCacheMaxChars || !body.trimStart().startsWith("{")) return
+        synchronized(stvResponseMemoryCache) {
+            val previous = stvResponseMemoryCache.put(cacheKey, nowMs to body)
+            stvResponseMemoryCacheChars += body.length - (previous?.second?.length ?: 0)
+            val iterator = stvResponseMemoryCache.entries.iterator()
+            while (iterator.hasNext() &&
+                (stvResponseMemoryCache.size > STV_CACHE_MAX_ENTRIES || stvResponseMemoryCacheChars > stvCacheMaxChars)
+            ) {
+                val oldest = iterator.next()
+                if (oldest.key == cacheKey && stvResponseMemoryCache.size == 1) break
+                iterator.remove()
+                stvResponseMemoryCacheChars = (stvResponseMemoryCacheChars - oldest.value.second.length).coerceAtLeast(0)
+            }
+        }
+    }
+
+    internal fun getStvMemoryCache(cacheKey: String, ttlMs: Long, nowMs: Long = SystemClock.elapsedRealtime()): String? =
+        synchronized(stvResponseMemoryCache) {
+            stvResponseMemoryCache[cacheKey]?.let { (fetchedAtMs, body) ->
+                if (nowMs - fetchedAtMs <= ttlMs) body else null
+            }
+        }
 
     /**
      * Fetch a 7TV response through the shared memory cache and, when [diskCacheName] is set,
@@ -250,26 +285,15 @@ class PlayerRepository @Inject constructor(
         diskCacheName: String? = null,
         fetch: suspend () -> String? = { stvGet(networkLibrary, cacheKey) },
     ): String? {
-        val now = System.currentTimeMillis()
-        stvResponseMemoryCache[cacheKey]?.let { (fetchedAtMs, body) ->
-            if (now - fetchedAtMs <= ttlMs) return body
-        }
+        getStvMemoryCache(cacheKey, ttlMs)?.let { return it }
         val fetched = stvFetchMutexes[(cacheKey.hashCode() and Int.MAX_VALUE) % stvFetchMutexes.size].withLock {
             // Re-check: another coroutine may have fetched while we waited for the lock.
-            stvResponseMemoryCache[cacheKey]?.let { (fetchedAtMs, body) ->
-                if (System.currentTimeMillis() - fetchedAtMs <= ttlMs) return@withLock body
-            }
+            getStvMemoryCache(cacheKey, ttlMs)?.let { return@withLock it }
             val body = fetch()
-            if (body != null && body.trimStart().startsWith("{")) {
+            if (body != null) {
                 // Only cache JSON-shaped bodies so an error page / CDN response cannot be
                 // replayed from memory later; callers decode it and fall back to disk anyway.
-                synchronized(stvResponseMemoryCache) {
-                    stvResponseMemoryCache[cacheKey] = System.currentTimeMillis() to body
-                    while (stvResponseMemoryCache.size > STV_CACHE_MAX_ENTRIES) {
-                        stvResponseMemoryCache.entries.minByOrNull { it.value.first }
-                            ?.let { stvResponseMemoryCache.remove(it.key) }
-                    }
-                }
+                putStvMemoryCache(cacheKey, body)
             }
             body
         }
@@ -428,7 +452,7 @@ class PlayerRepository @Inject constructor(
                 )
             }.build()).useCancellable { response ->
                 if (response.isSuccessful) {
-                    json.parseToJsonElement(response.body.string()).jsonObject["data"] as? JsonObject
+                    json.parseToJsonElement(response.body.boundedString()).jsonObject["data"] as? JsonObject
                 } else null
             }
         } catch (_: Exception) {

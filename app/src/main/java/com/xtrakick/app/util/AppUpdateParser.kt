@@ -22,6 +22,7 @@ import okhttp3.CacheControl
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import com.xtrakick.app.util.NetworkUtils.boundedString
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
@@ -211,7 +212,7 @@ internal suspend fun <T> executeUpdateCall(
 internal suspend fun fetchAppUpdateText(okHttpClient: OkHttpClient, url: String): String? =
     executeUpdateCall(okHttpClient, url) { response ->
         if (response.isSuccessful) {
-            response.body.string()
+            response.body.boundedString(256 * 1024)
         } else {
             val _ = runCatching {
                 DiagnosticLogger.w("AppUpdate", "Update metadata request failed: HTTP ${response.code} (${response.request.url.host})")

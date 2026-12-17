@@ -27,6 +27,37 @@ import kotlin.concurrent.thread
 @Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class KickRequestCancellationTest {
+    @Test fun badgeChunkCacheReusesParsedResultsIncludingEmptyChunks() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        val requests = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val path = chain.request().url.encodedPath
+            val body = if (path == "/badges.js") {
+                """ "vip":{"image_url":"https://files.kick.com/vip.svg"} """
+            } else "{}"
+            if (path.endsWith(".js")) requests.add(path)
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
+                .body(body.toResponseBody()).build()
+        }.build()
+        try {
+            val repository = repository(client, executor)
+            repeat(2) {
+                val badges = repository.loadChunkBadgeUrls("https://assets.kick.com/badges.js")
+                assertEquals(mapOf("vip" to "https://files.kick.com/vip.svg"), badges)
+                assertTrue(repository.loadChunkBadgeUrls("https://assets.kick.com/empty.js").isEmpty())
+            }
+            assertEquals(listOf("/badges.js", "/empty.js"), requests)
+            repeat(62) { repository.loadChunkBadgeUrls("https://assets.kick.com/$it.js") }
+            repository.loadChunkBadgeUrls("https://assets.kick.com/badges.js")
+            repository.loadChunkBadgeUrls("https://assets.kick.com/overflow.js")
+            repository.loadChunkBadgeUrls("https://assets.kick.com/empty.js")
+            assertEquals(66, requests.size)
+            assertEquals("/empty.js", requests.last())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     @Test fun abandonedChannelRequestClosesSocketAndCanBeRetried() = runBlocking {
         ServerSocket(0).use { server ->
             val started = CompletableDeferred<Unit>()

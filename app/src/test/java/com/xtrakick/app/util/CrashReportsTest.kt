@@ -29,6 +29,24 @@ class CrashReportsTest {
     }
 
     @Test
+    fun emptyWrappersLeaveRoomForFrameworkFramesAndTheFirstRetraceableCaller() {
+        val caller = StackTraceElement("a", "b", "r8-map-id-1234", 12)
+        var error: Throwable? = null
+        repeat(6) { index ->
+            error = RuntimeException(error).apply {
+                stackTrace = if (index % 2 == 0) {
+                    Array(20) { StackTraceElement("android.view.LayoutInflater", "inflate", "LayoutInflater.java", it) } + caller
+                } else emptyArray()
+            }
+        }
+        val report = CrashReports.report(requireNotNull(error), "1.0", 250, 28)
+        val stacks = report.getValue("exceptions").jsonArray.map { it.jsonObject.getValue("frames").jsonArray }
+        assertEquals(listOf(0, 10, 0, 10, 0, 10), stacks.map { it.size })
+        assertEquals("r8-map-id-1234", stacks[1].last().jsonObject.getValue("file").jsonPrimitive.content)
+        assertEquals("0", stacks[1].first().jsonObject.getValue("line").jsonPrimitive.content)
+    }
+
+    @Test
     fun reportsExcludeMessagesAndLimitStackAndCauseDepth() {
         var error: Throwable = IllegalArgumentException("Bearer secret-token https://private.example/user")
         repeat(12) {

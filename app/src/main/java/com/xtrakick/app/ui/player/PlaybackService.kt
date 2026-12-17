@@ -587,6 +587,29 @@ class PlaybackService : MediaSessionService() {
     private lateinit var activeLatencyConfig: LiveLatencyConfig
     private var sleepTimer: Timer? = null
     private var sleepTimerEndTime = 0L
+
+    internal fun updateSleepTimer(duration: Long, onExpired: () -> Unit): Long {
+        val previousDeadline = sleepTimerEndTime
+        sleepTimer?.cancel()
+        sleepTimer = null
+        sleepTimerEndTime = 0L
+        if (duration > 0) {
+            val timer = Timer()
+            sleepTimer = timer
+            sleepTimerEndTime = System.currentTimeMillis() + duration
+            timer.schedule(duration) {
+                mainHandler.post {
+                    // A foreground handoff may have canceled a timer already queued on main.
+                    if (sleepTimer !== timer) return@post
+                    timer.cancel()
+                    sleepTimer = null
+                    onExpired()
+                }
+            }
+        }
+        return previousDeadline
+    }
+
     private var lastSavedPosition: Long? = null
     private var savePositionTimer: Timer? = null
     private var idleStopTimer: Timer? = null
@@ -801,99 +824,7 @@ class PlaybackService : MediaSessionService() {
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
-                    stopKickViewerWatch()
-                    logPlayerError(error)
-                    val httpCode = Media3ErrorUtils.httpResponseCode(error)
-                    trackPlaybackError(error)
-                    if (httpCode == 403 && vodRecovery != null) {
-                        val url = player.currentMediaItem?.mediaId
-                        if (url != null && vodRecovery?.recover(url) == true) return
-                        if (background) {
-                            savePosition()
-                            pauseAllPlayersAndStopSelf()
-                        }
-                        return
-                    }
-                    val isRecording = currentVideoIdString != null || vodRecovery != null || offlineVideoId != null
-                    if (httpCode == 404 && !isRecording) {
-                        DiagnosticLogger.w(TAG, "stream 404 terminal error in service, stopping playback")
-                        savePosition()
-                        clearCurrentLiveStream()
-                        player.clearMediaItems()
-                        player.stop()
-                        if (!background) {
-                            // Foreground: the fragment shows its own ended overlay and
-                            // will bind a fresh session on retry — release this one so
-                            // the notification/session don't outlive the dead stream.
-                            pauseAllPlayersAndStopSelf()
-                        }
-                        return
-                    }
-                    if (!background && !isRecording && !Media3ErrorUtils.isBehindLiveWindowError(error)) {
-                        // Foreground live-stream error: the fragment owns recovery (restart,
-                        // fresh-URL retry, offline overlay, network-restored restart) via
-                        // its still-bound MediaController. But playWhenReady stays true on
-                        // an errored player, and plain pause() leaves the service in the
-                        // foreground for Media3's FGS timeout — use the documented
-                        // immediate teardown instead. VOD/offline playback is excluded:
-                        // those keep the old behavior (fragment-side handling only).
-                        DiagnosticLogger.w(TAG, "foreground live playerError terminal, stopping foreground service")
-                        savePosition()
-                        pauseAllPlayersAndStopSelf()
-                        return
-                    }
-                    if (background) {
-                        if (Media3ErrorUtils.isBehindLiveWindowError(error)) {
-                            DiagnosticLogger.w(
-                                TAG,
-                                "behindLiveWindow recovery start background=$background " +
-                                    "state=${playbackStateName(player.playbackState)} playWhenReady=${player.playWhenReady} " +
-                                    "isPlaying=${player.isPlaying} mediaItemPresent=${player.currentMediaItem != null}"
-                            )
-                            player.seekToDefaultPosition()
-                            player.playWhenReady = true
-                            player.prepare()
-                            Handler(Looper.getMainLooper()).postDelayed({
-                                DiagnosticLogger.w(
-                                    TAG,
-                                    "behindLiveWindow recovery followup background=$background " +
-                                        "state=${playbackStateName(player.playbackState)} playWhenReady=${player.playWhenReady} " +
-                                        "isPlaying=${player.isPlaying} error=${player.playerError?.errorCodeName}"
-                                )
-                            }, 5000L)
-                            return
-                        }
-                        if (error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
-                            error.errorCodeName == "ERROR_CODE_DECODING_FAILED" ||
-                            Media3ErrorUtils.isObsoleteSurfaceError(error) ||
-                            error.cause is androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException ||
-                            error.cause is android.media.MediaCodec.CodecException) {
-                            DiagnosticLogger.w(TAG, "background decoding error on video renderer: disabling video track and clearing surface")
-                            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().apply {
-                                setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, true)
-                            }.build()
-                            player.clearVideoSurface()
-                        }
-                        // Cap prepare() retries so a persistent error (DNS down, 5xx,
-                        // timeouts) can't loop error→prepare forever in the background.
-                        if (backgroundPrepareRetryCount >= BACKGROUND_PREPARE_MAX_RETRIES) {
-                            DiagnosticLogger.w(
-                                TAG,
-                                "background playerError recovery exhausted after $backgroundPrepareRetryCount prepare() retries, stopping playback"
-                            )
-                            savePosition()
-                            pauseAllPlayersAndStopSelf()
-                            return
-                        }
-                        backgroundPrepareRetryCount += 1
-                        DiagnosticLogger.w(
-                            TAG,
-                            "background playerError recovery via prepare retry=$backgroundPrepareRetryCount " +
-                                "code=${error.errorCodeName} " +
-                                "state=${playbackStateName(player.playbackState)} playWhenReady=${player.playWhenReady}"
-                        )
-                        player.prepare()
-                    }
+                    handlePlayerError(player, error)
                 }
 
                 override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -1321,26 +1252,17 @@ class PlaybackService : MediaSessionService() {
                             SET_SLEEP_TIMER -> {
                                 val duration = customCommand.customExtras.getLong(DURATION)
                                 background = duration != -1L
+                                DiagnosticLogger.i(TAG, "Media3 handoff background=$background playWhenReady=${session.player.playWhenReady} state=${session.player.playbackState}")
                                 if (background && prefs().getBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true)) {
                                     session.player.trackSelectionParameters = session.player.trackSelectionParameters.buildUpon().apply {
                                         setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, true)
                                     }.build()
                                     session.player.clearVideoSurface()
                                 }
-                                val endTime = sleepTimerEndTime
-                                sleepTimer?.cancel()
-                                sleepTimerEndTime = 0L
-                                if (duration > 0L) {
-                                    sleepTimer = Timer().apply {
-                                        schedule(duration) {
-                                            Handler(Looper.getMainLooper()).post {
-                                                savePosition()
-                                                mediaSession?.player?.clearMediaItems()
-                                                pauseAllPlayersAndStopSelf()
-                                            }
-                                        }
-                                    }
-                                    sleepTimerEndTime = System.currentTimeMillis() + duration
+                                val endTime = updateSleepTimer(duration) {
+                                    savePosition()
+                                    mediaSession?.player?.clearMediaItems()
+                                    pauseAllPlayersAndStopSelf()
                                 }
                                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(
                                     RESULT to endTime
@@ -1499,6 +1421,91 @@ class PlaybackService : MediaSessionService() {
             return START_NOT_STICKY
         }
         return super.onStartCommand(intent, flags, startId)
+    }
+
+    internal fun handlePlayerError(player: Player, error: PlaybackException) {
+        stopKickViewerWatch()
+        logPlayerError(error)
+        val httpCode = Media3ErrorUtils.httpResponseCode(error)
+        trackPlaybackError(error)
+        if (httpCode == 403 && vodRecovery != null) {
+            val url = player.currentMediaItem?.mediaId
+            if (url != null && vodRecovery?.recover(url) == true) return
+            if (background) {
+                savePosition()
+                pauseAllPlayersAndStopSelf()
+            }
+            return
+        }
+        val isRecording = currentVideoIdString != null || vodRecovery != null || offlineVideoId != null
+        if (httpCode == 404 && !isRecording) {
+            DiagnosticLogger.w(TAG, "stream 404 terminal error in service, stopping playback")
+            savePosition()
+            clearCurrentLiveStream()
+            player.clearMediaItems()
+            player.stop()
+            if (!background) {
+                pauseAllPlayersAndStopSelf()
+            }
+            return
+        }
+        if (!background && !isRecording && !Media3ErrorUtils.isBehindLiveWindowError(error)) {
+            DiagnosticLogger.w(TAG, "foreground live playerError terminal, stopping foreground service")
+            savePosition()
+            pauseAllPlayersAndStopSelf()
+            return
+        }
+        if (background && player.playWhenReady) {
+            if (Media3ErrorUtils.isBehindLiveWindowError(error)) {
+                DiagnosticLogger.w(
+                    TAG,
+                    "behindLiveWindow recovery start background=$background " +
+                        "state=${playbackStateName(player.playbackState)} playWhenReady=${player.playWhenReady} " +
+                        "isPlaying=${player.isPlaying} mediaItemPresent=${player.currentMediaItem != null}"
+                )
+                player.seekToDefaultPosition()
+                player.playWhenReady = true
+                player.prepare()
+                Handler(Looper.getMainLooper()).postDelayed({
+                    DiagnosticLogger.w(
+                        TAG,
+                        "behindLiveWindow recovery followup background=$background " +
+                            "state=${playbackStateName(player.playbackState)} playWhenReady=${player.playWhenReady} " +
+                            "isPlaying=${player.isPlaying} error=${player.playerError?.errorCodeName}"
+                    )
+                }, 5000L)
+                return
+            }
+            val isDecodingCode = error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+                error.errorCodeName == "ERROR_CODE_DECODING_FAILED"
+            val isSurfaceCodecError = Media3ErrorUtils.isObsoleteSurfaceError(error) ||
+                error.cause is androidx.media3.exoplayer.mediacodec.MediaCodecDecoderException ||
+                error.cause is android.media.MediaCodec.CodecException
+            if (isDecodingCode || isSurfaceCodecError) {
+                DiagnosticLogger.w(TAG, "background decoding error on video renderer: disabling video track and clearing surface")
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().apply {
+                    setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, true)
+                }.build()
+                player.clearVideoSurface()
+            }
+            if (backgroundPrepareRetryCount >= BACKGROUND_PREPARE_MAX_RETRIES) {
+                DiagnosticLogger.w(
+                    TAG,
+                    "background playerError recovery exhausted after $backgroundPrepareRetryCount prepare() retries, stopping playback"
+                )
+                savePosition()
+                pauseAllPlayersAndStopSelf()
+                return
+            }
+            backgroundPrepareRetryCount += 1
+            DiagnosticLogger.w(
+                TAG,
+                "background playerError recovery via prepare retry=$backgroundPrepareRetryCount " +
+                    "code=${error.errorCodeName} " +
+                    "state=${playbackStateName(player.playbackState)} playWhenReady=${player.playWhenReady}"
+            )
+            player.prepare()
+        }
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {

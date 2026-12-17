@@ -15,11 +15,13 @@ import androidx.media3.session.SessionResult
 import androidx.room.Room
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.FragmentPlayerBinding
 import com.xtrakick.app.db.AppDatabase
 import com.xtrakick.app.repository.AuthRepository
 import com.xtrakick.app.repository.BookmarksRepository
+import com.xtrakick.app.repository.KickAccountMutedUsersStore
 import com.xtrakick.app.repository.KickOfficialApiClient
 import com.xtrakick.app.repository.KickPublicApiRepository
 import com.xtrakick.app.repository.KickRepository
@@ -28,6 +30,8 @@ import com.xtrakick.app.repository.NotificationUsersRepository
 import com.xtrakick.app.repository.OfflineRepository
 import com.xtrakick.app.repository.PlayerRepository
 import com.xtrakick.app.repository.ShownNotificationsRepository
+import com.xtrakick.app.ui.main.MainActivity
+import com.xtrakick.app.ui.main.MainViewModel
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
 import kotlinx.serialization.json.Json
@@ -53,6 +57,9 @@ import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.schedule
 
 @OptIn(UnstableApi::class)
 @Config(application = Application::class, shadows = [Media3FragmentTest.RecordingController::class])
@@ -179,8 +186,10 @@ class Media3FragmentTest {
         assertEquals(0, playback.defaultSeeks)
     }
 
-    private fun attachForModeChanges(target: PlayerFragment = fragment) {
-        val activity = org.robolectric.Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).get()
+    private fun attachForModeChanges(
+        target: PlayerFragment = fragment,
+        activity: androidx.fragment.app.FragmentActivity = org.robolectric.Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).get(),
+    ) {
         val host = object : androidx.fragment.app.FragmentHostCallback<androidx.fragment.app.FragmentActivity>(
             activity, android.os.Handler(Looper.getMainLooper()), 0,
         ) {
@@ -389,13 +398,188 @@ class Media3FragmentTest {
 
     @Test
     fun backgroundAudioContinuesWithoutRequestingResume() {
-        appContext.prefs().edit().putBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO, true).commit()
+        appContext.prefs().edit()
+            .putBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO, true)
+            .putBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true)
+            .commit()
         fragment.onPause()
+        playback.handoffEvents.clear()
         fragment.onStop()
 
+        assertEquals(listOf("handoff", "disable", "detach"), playback.handoffEvents)
         assertTrue(controller.playWhenReady)
         assertFalse(playbackModel.resume)
         assertTrue(playbackModel.restoreQuality)
+    }
+
+    @Test
+    fun startAudioOnlyHandsOffBeforeDisablingVideoOrDetachingSurface() {
+        appContext.prefs().edit()
+            .putBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO, true)
+            .putBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true)
+            .commit()
+        playback.handoffEvents.clear()
+        ReflectionHelpers.callInstanceMethod<Unit>(fragment, "startAudioOnly")
+
+        assertEquals(listOf("handoff", "disable", "detach"), playback.handoffEvents)
+        assertNull(ReflectionHelpers.getField(fragment, "controllerFuture"))
+    }
+
+    private fun startWithBackgroundAudio(): android.view.SurfaceHolder.Callback {
+        attachForModeChanges()
+        Media3Fragment::class.java.superclass!!.getDeclaredField("componentContext").apply {
+            isAccessible = true
+            set(fragment, android.content.ContextWrapper(appContext))
+        }
+        appContext.prefs().edit()
+            .putBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO, true)
+            .putBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true)
+            .commit()
+        ReflectionHelpers.callInstanceMethod<Unit>(fragment, "registerSurfaceCallback")
+        return ReflectionHelpers.getField(fragment, "surfaceHolderCallback")
+    }
+
+    @Test
+    fun surfaceDestroyedOnlyHandsOffWhenLeavingForeground() {
+        val callback = startWithBackgroundAudio()
+        val binding = ReflectionHelpers.getField<FragmentPlayerBinding>(fragment, "_binding")
+        val lifecycle = fragment.lifecycle as androidx.lifecycle.LifecycleRegistry
+
+        // While RESUMED in foreground, surface destruction must NOT hand off or overwrite quality.
+        lifecycle.currentState = androidx.lifecycle.Lifecycle.State.RESUMED
+        playbackModel.quality = "1080p60"
+        playback.handoffEvents.clear()
+        callback.surfaceDestroyed(binding.playerSurface.holder)
+        assertEquals(listOf("detach"), playback.handoffEvents)
+        assertEquals("1080p60", playbackModel.quality)
+
+        // While STARTED (leaving foreground on minimize), surface destruction must hand off BEFORE disable/detach.
+        lifecycle.currentState = androidx.lifecycle.Lifecycle.State.STARTED
+        playback.handoffEvents.clear()
+        callback.surfaceDestroyed(binding.playerSurface.holder)
+        assertEquals(listOf("handoff", "disable", "detach"), playback.handoffEvents)
+        assertTrue(playbackModel.restoreQuality)
+        assertEquals("audio_only", playbackModel.quality)
+
+        lifecycle.currentState = androidx.lifecycle.Lifecycle.State.RESUMED
+        fragment.onResume()
+        callback.surfaceCreated(binding.playerSurface.holder)
+        assertEquals("1080p60", playbackModel.quality)
+        assertFalse(playbackModel.restoreQuality)
+        assertFalse(androidx.media3.common.C.TRACK_TYPE_VIDEO in playback.tracks.disabledTrackTypes)
+        assertEquals(-1L, playback.commands.last().customExtras.getLong(PlaybackService.DURATION))
+        assertEquals(2, playback.handoffEvents.count { it == "handoff" })
+        assertEquals("attach", playback.handoffEvents.last())
+        assertEquals(binding.playerSurface.holder.surface, playback.attachedSurface)
+    }
+
+    @Test
+    fun canceledMinimizePreservesActivityTimerAndStopTransfersRemainingTimeOnce() {
+        val main = org.robolectric.Shadows.shadowOf(Looper.getMainLooper())
+        val activity = org.robolectric.Robolectric.buildActivity(MainActivity::class.java).get()
+        val model = MainViewModel(
+            appContext, publicApi, kick, PlayerRepository(
+                appContext, null, null, executor, client, json, kick, database.recentEmotes(), database.videoPositions(),
+            ), OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()),
+            auth, client, json, dagger.Lazy { error("Unused FCM") }, KickAccountMutedUsersStore(kick),
+        )
+        val store = androidx.lifecycle.ViewModelStore().apply { put("main", model) }
+        val service = org.robolectric.Robolectric.buildService(PlaybackService::class.java).get()
+        try {
+            ReflectionHelpers.setField(activity, "viewModel\$delegate", lazyOf(model))
+            attachForModeChanges(activity = activity)
+            ReflectionHelpers.setField(fragment, "componentContext", android.content.ContextWrapper(appContext))
+            appContext.prefs().edit().putBoolean(AppConstants.PLAYER_BACKGROUND_AUDIO, true).commit()
+            ReflectionHelpers.callInstanceMethod<Unit>(fragment, "registerSurfaceCallback")
+            val callback = ReflectionHelpers.getField<SurfaceHolder.Callback>(fragment, "surfaceHolderCallback")
+            val holder = ReflectionHelpers.getField<FragmentPlayerBinding>(fragment, "_binding").playerSurface.holder
+            playback.onHandoff = { duration -> service.updateSleepTimer(duration) { controller.stop() } }
+            activity.setSleepTimer(400L)
+            val deadline = model.sleepTimerEndTime
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+            callback.surfaceDestroyed(holder)
+            fragment.onResume()
+            assertEquals(deadline, model.sleepTimerEndTime)
+            assertEquals(0L, ReflectionHelpers.getField<Long>(service, "sleepTimerEndTime"))
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+            callback.surfaceDestroyed(holder)
+            fragment.onStop()
+            val serviceDeadline = ReflectionHelpers.getField<Long>(service, "sleepTimerEndTime")
+            assertTrue(
+                "Expected service deadline near $deadline, was $serviceDeadline",
+                kotlin.math.abs(serviceDeadline - deadline) <= 250L,
+            )
+            assertEquals(0, playback.stops)
+            val queued = CountDownLatch(1)
+            val waitMs = (serviceDeadline - System.currentTimeMillis()).coerceAtLeast(1L) + 50L
+            ReflectionHelpers.getField<java.util.Timer>(service, "sleepTimer").schedule(waitMs) { queued.countDown() }
+            assertTrue(queued.await(3, TimeUnit.SECONDS))
+            main.idleFor(1, TimeUnit.SECONDS)
+            assertEquals(listOf(deadline), model.sleepTimerExpired.replayCache)
+            assertEquals(1, playback.stops)
+            assertFalse(controller.playWhenReady)
+        } finally {
+            service.updateSleepTimer(-1L) {}
+            store.clear()
+        }
+    }
+
+    @Test
+    fun canceledMinimizeRestoresAnAlreadyCreatedSurfaceBeforeCommandReplies() {
+        val callback = startWithBackgroundAudio()
+        val holder = ReflectionHelpers.getField<FragmentPlayerBinding>(fragment, "_binding").playerSurface.holder
+        val lifecycle = fragment.lifecycle as androidx.lifecycle.LifecycleRegistry
+        playbackModel.quality = "1080p60"
+        lifecycle.currentState = androidx.lifecycle.Lifecycle.State.STARTED
+        val background = SettableFuture.create<SessionResult>()
+        val foreground = SettableFuture.create<SessionResult>()
+        playback.handoffReply = background
+        callback.surfaceDestroyed(holder)
+        callback.surfaceCreated(holder)
+        assertNull(playback.attachedSurface)
+        assertEquals(0L, playback.commands.last().customExtras.getLong(PlaybackService.DURATION))
+        playback.handoffReply = foreground
+        lifecycle.currentState = androidx.lifecycle.Lifecycle.State.RESUMED
+        fragment.onResume()
+        assertEquals(holder.surface, playback.attachedSurface)
+        assertEquals(-1L, playback.commands.last().customExtras.getLong(PlaybackService.DURATION))
+        foreground.set(SessionResult(SessionResult.RESULT_SUCCESS))
+        background.set(SessionResult(SessionResult.RESULT_SUCCESS))
+        org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("1080p60", playbackModel.quality)
+        assertFalse(androidx.media3.common.C.TRACK_TYPE_VIDEO in playback.tracks.disabledTrackTypes)
+        assertEquals(holder.surface, playback.attachedSurface)
+    }
+
+    @Test
+    @Config(shadows = [RecordingController::class, ControllerBuilder::class])
+    fun canceledMinimizeReplacesADisconnectedControllerWithoutLosingQuality() {
+        val callback = startWithBackgroundAudio()
+        val holder = ReflectionHelpers.getField<FragmentPlayerBinding>(fragment, "_binding").playerSurface.holder
+        playbackModel.quality = "720p"
+        callback.surfaceDestroyed(holder)
+        val previous = ReflectionHelpers.getField<Any>(fragment, "controllerFuture")
+        playback.connected = false
+        fragment.onResume()
+        val next = ReflectionHelpers.getField<SettableFuture<MediaController>>(fragment, "controllerFuture")
+        assertTrue(previous !== next)
+        assertEquals("720p", playbackModel.previousQuality)
+        assertTrue(playbackModel.restoreQuality)
+        assertEquals(1, playback.handoffEvents.count { it == "handoff" })
+        val replacement = Shadow.newInstanceOf(MediaController::class.java)
+        val resumed = Shadow.extract<RecordingController>(replacement)
+        resumed.tracks = playback.tracks
+        callback.surfaceCreated(holder)
+        playbackModel.started = true
+        ReflectionHelpers.setField(fragment, "videoType", "stream")
+        assertTrue(next.set(replacement))
+        assertEquals(ReflectionHelpers.getField<Any>(fragment, "playerListener"), requireNotNull(resumed.listener))
+        assertEquals("720p", playbackModel.quality)
+        assertFalse(playbackModel.restoreQuality)
+        assertFalse(androidx.media3.common.C.TRACK_TYPE_VIDEO in resumed.tracks.disabledTrackTypes)
+        assertEquals(holder.surface, resumed.attachedSurface)
+        assertEquals(-1L, resumed.commands.single { it.customAction == PlaybackService.SET_SLEEP_TIMER }
+            .customExtras.getLong(PlaybackService.DURATION))
     }
 
     @Test
@@ -481,6 +665,12 @@ class Media3FragmentTest {
         assertEquals(0, playback.prepares)
     }
 
+    @Implements(MediaController.Builder::class, isInAndroidSdk = false)
+    class ControllerBuilder {
+        @Implementation
+        fun buildAsync(): ListenableFuture<MediaController> = SettableFuture.create()
+    }
+
     @Implements(MediaController::class, isInAndroidSdk = false)
     class RecordingController {
         var playRequested = true
@@ -495,12 +685,16 @@ class Media3FragmentTest {
         var stops = 0
         var tracks = androidx.media3.common.TrackSelectionParameters.DEFAULT
         val commands = mutableListOf<SessionCommand>()
+        val handoffEvents = mutableListOf<String>()
 
         @Implementation
         fun getTrackSelectionParameters() = tracks
 
         @Implementation
-        fun setTrackSelectionParameters(value: androidx.media3.common.TrackSelectionParameters) { tracks = value }
+        fun setTrackSelectionParameters(value: androidx.media3.common.TrackSelectionParameters) {
+            tracks = value
+            if (androidx.media3.common.C.TRACK_TYPE_VIDEO in value.disabledTrackTypes) handoffEvents += "disable"
+        }
 
         @Implementation
         fun getCurrentMediaItem(): androidx.media3.common.MediaItem? = null
@@ -526,8 +720,20 @@ class Media3FragmentTest {
         @Implementation
         fun setPlaybackSpeed(speed: Float) = Unit
 
+        var connected = true
+        var handoffReply: ListenableFuture<SessionResult>? = null
+        var onHandoff: ((Long) -> Unit)? = null
+
+        var listener: androidx.media3.common.Player.Listener? = null
+            private set
+
         @Implementation
-        fun isConnected() = true
+        fun addListener(listener: androidx.media3.common.Player.Listener) {
+            this.listener = listener
+        }
+
+        @Implementation
+        fun isConnected() = connected
 
         @Implementation
         fun getPlayWhenReady() = playRequested
@@ -552,12 +758,29 @@ class Media3FragmentTest {
             playRequested = false
         }
 
+        var attachedSurface: android.view.Surface? = null
+            private set
+
         @Implementation
-        fun clearVideoSurface() = Unit
+        fun setVideoSurface(surface: android.view.Surface?) {
+            attachedSurface = surface
+            handoffEvents += "attach"
+        }
+
+        @Implementation
+        fun clearVideoSurface() {
+            attachedSurface = null
+            handoffEvents += "detach"
+        }
 
         @Implementation
         fun sendCustomCommand(command: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
             commands += command
+            if (command.customAction == PlaybackService.SET_SLEEP_TIMER) {
+                handoffEvents += "handoff"
+                onHandoff?.invoke(command.customExtras.getLong(PlaybackService.DURATION))
+                handoffReply?.let { return it }
+            }
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
         }
 

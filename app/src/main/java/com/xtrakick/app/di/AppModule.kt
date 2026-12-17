@@ -16,16 +16,46 @@ import dagger.hilt.components.SingletonComponent
 import kotlinx.serialization.json.Json
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import org.chromium.net.CronetEngine
 import org.chromium.net.CronetProvider
 import org.chromium.net.QuicOptions
+import java.io.IOException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 import javax.net.ssl.X509TrustManager
+
+private const val ENGINE_SOCKET = "com.android.org.conscrypt.ConscryptEngineSocket"
+
+internal fun isConscryptCloseNpe(failure: NullPointerException): Boolean {
+    // Android's Conscrypt can dereference a missing output stream while closing a failed TLS socket.
+    // Match the 3-frame sequence within the top 8 frames so ART inlining/helper frames don't break detection.
+    val frames = failure.stackTrace
+    val limit = minOf(frames.size, 8)
+    var stage = 0
+    for (index in 0 until limit) {
+        val frame = frames[index]
+        when (stage) {
+            0 -> if (frame.className == "$ENGINE_SOCKET\$SSLOutputStream") stage = 1
+            1 -> if (frame.className == ENGINE_SOCKET && frame.methodName == "drainOutgoingQueue") stage = 2
+            2 -> if (frame.className == ENGINE_SOCKET && frame.methodName == "close") return true
+        }
+    }
+    return false
+}
+
+internal val conscryptCloseInterceptor = Interceptor { chain ->
+    try {
+        chain.proceed(chain.request())
+    } catch (failure: NullPointerException) {
+        if (!isConscryptCloseNpe(failure)) throw failure
+        throw IOException("TLS socket failed to close", failure)
+    }
+}
 
 @RequiresApi(Build.VERSION_CODES.S)
 @RequiresExtension(extension = Build.VERSION_CODES.S, version = 7)
@@ -111,6 +141,7 @@ class AppModule {
             })
             connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
             applyDebugLogging(application)
+            addInterceptor(conscryptCloseInterceptor)
         }
         return builder.build()
     }

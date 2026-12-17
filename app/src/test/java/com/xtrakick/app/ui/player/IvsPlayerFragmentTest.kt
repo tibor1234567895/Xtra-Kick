@@ -3,6 +3,7 @@ package com.xtrakick.app.ui.player
 import android.app.Application
 import android.content.ContextWrapper
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -17,6 +18,8 @@ import androidx.room.Room
 import com.amazonaws.ivs.player.Player
 import com.amazonaws.ivs.player.Quality
 import com.xtrakick.app.db.AppDatabase
+import com.xtrakick.app.model.kick.KickChannelLivestream
+import com.xtrakick.app.model.kick.KickChannelResponse
 import com.xtrakick.app.repository.AuthRepository
 import com.xtrakick.app.repository.KickOfficialApiClient
 import com.xtrakick.app.repository.KickPublicApiRepository
@@ -29,6 +32,7 @@ import com.xtrakick.app.repository.ShownNotificationsRepository
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -279,20 +283,59 @@ class IvsPlayerFragmentTest {
         }
     }
 
-    @Test
-    fun qualityRecoverySwitchPreservesTheBufferedVideo() {
-        val quality = Quality::class.java.declaredConstructors.single().apply {
+    private fun testQuality(name: String, bitrate: Int, height: Int) =
+        Quality::class.java.declaredConstructors.single().apply {
             isAccessible = true
         }.newInstance(
-            "1080p60", "avc1", "source", "source", "source", emptyArray<String>(),
-            9_000_000, 1920, 1080, 60f, false
+            name, "avc1", "source", "source", "source", emptyArray<String>(),
+            bitrate, height * 16 / 9, height, 60f, false
         ) as Quality
+
+    @Test
+    fun audioSaverSwitchesAtBufferBoundariesAndRestoresAutomaticSelection() {
+        val source = testQuality("1080p60", 9_000_000, 1080)
+        val saver = testQuality("480p", 1_000_000, 480)
+        val calls = mutableListOf<List<Any?>>()
+        val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, args ->
+            when (method.name) {
+                "getQuality" -> source
+                "isAutoQualityMode" -> false
+                "setQuality", "setAutoMaxQuality", "setAutoQualityMode" -> {
+                    calls.add(args.orEmpty().toList())
+                    null
+                }
+                else -> null
+            }
+        } as Player
+        val service = org.robolectric.Robolectric.buildService(IvsPlayerService::class.java).get()
+        ReflectionHelpers.setField(service, "player", player)
+        ReflectionHelpers.setField(service, "backgroundPlaybackEnabled", true)
+        ReflectionHelpers.setField(service, "applicationHandler", Handler(Looper.getMainLooper()))
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            service, "registerPlayerListener", ReflectionHelpers.ClassParameter.from(Player::class.java, player),
+        )
+        val main = org.robolectric.Shadows.shadowOf(Looper.getMainLooper())
+        service.scheduleBackgroundAudioSaver(saver)
+        service.restoreForegroundQuality(source, true)
+        main.idleFor(3, TimeUnit.SECONDS)
+        assertTrue(calls.isEmpty())
+        service.scheduleBackgroundAudioSaver(saver)
+        main.idleFor(3, TimeUnit.SECONDS)
+        ReflectionHelpers.getField<Player.Listener>(service, "servicePlayerListener").onQualityChanged(saver)
+        service.restoreForegroundQuality(source, true)
+        main.idle()
+        assertEquals(listOf(listOf(saver, true), listOf(saver), listOf(true), listOf(source, true)), calls)
+    }
+
+    @Test
+    fun qualityRecoverySwitchPreservesTheBufferedVideo() {
+        val quality = testQuality("1080p60", 9_000_000, 1080)
         val qualityArguments = CompletableFuture<List<Any?>>()
         val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, args ->
             if (method.name == "setQuality") qualityArguments.complete(args.orEmpty().toList())
             null
         } as Player
-        val service = IvsPlayerService()
+        val service = org.robolectric.Robolectric.buildService(IvsPlayerService::class.java).get()
         IvsPlayerService::class.java.getDeclaredField("player").apply {
             isAccessible = true
             set(service, player)
@@ -463,6 +506,478 @@ class IvsPlayerFragmentTest {
     @Test
     fun goLiveSkipThresholdMatchesCatchupDriftThreshold() {
         assertEquals(LiveLatencySettings.CATCHUP_DRIFT_THRESHOLD_MS, IvsPlayerFragment.GO_LIVE_SKIP_THRESHOLD_MS)
+    }
+
+    private fun endedBackgroundService(
+        events: MutableList<String>,
+        loadedUrls: MutableList<String> = mutableListOf(),
+        state: () -> Player.State = { Player.State.ENDED },
+    ): Pair<IvsPlayerService, AppDatabase> {
+        val (service, database) = createTestIvsPlayerService()
+        val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, args ->
+            when (method.name) {
+                "getState" -> state()
+                "getLiveLatency", "getPosition" -> 0L
+                "getAudioSessionId" -> 0
+                "getPlaybackRate" -> 1f
+                "load" -> {
+                    events.add(method.name)
+                    args?.firstOrNull()?.toString()?.let(loadedUrls::add)
+                    null
+                }
+                "play" -> {
+                    events.add(method.name)
+                    null
+                }
+                else -> null
+            }
+        } as Player
+        ReflectionHelpers.setField(service, "player", player)
+        ReflectionHelpers.setField(service, "backgroundPlaybackEnabled", true)
+        ReflectionHelpers.setField(service, "playbackRequested", true)
+        ReflectionHelpers.setField(service, "hasStablePlayback", true)
+        ReflectionHelpers.setField(service, "currentChannelLogin", "alpha")
+        ReflectionHelpers.setField(service, "currentLivestreamId", "123")
+        ReflectionHelpers.setField(service, "currentUrl", "https://example.test/stream.m3u8")
+        return service to database
+    }
+
+    @Test
+    fun backgroundEndCompletesAfterForegroundRebind() {
+        val events = mutableListOf<String>()
+        val (service, database) = endedBackgroundService(events)
+        try {
+            val result = CompletableDeferred<IvsPlayerService.BackgroundEndProbe>()
+            assertTrue(service.checkBackgroundEnd { result.await() })
+            service.onBind(null)
+            service.setBackgroundPlaybackEnabled(false)
+            assertFalse(service.shouldRecoverLiveEndInFragment())
+            result.complete(IvsPlayerService.BackgroundEndProbe.Live("123", "https://example.test/fresh.m3u8"))
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("load", "play"), events)
+            assertEquals("https://example.test/fresh.m3u8", service.currentUrl)
+            assertFalse(service.isBackgroundEndCheckActive())
+            assertTrue(service.shouldRecoverLiveEndInFragment())
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun backgroundEndInterruptedByFocusLossRechecksOnGainAfterRebind() {
+        val fresh = "https://example.test/fresh.m3u8"
+        val replacement = "https://example.test/new.m3u8"
+        fun checkResume(expected: List<String>, interrupt: (IvsPlayerService) -> Unit = {}) {
+            val events = mutableListOf<String>()
+            val urls = mutableListOf<String>()
+            val (service, database) = endedBackgroundService(events, urls)
+            try {
+                val main = org.robolectric.Shadows.shadowOf(Looper.getMainLooper())
+                val focus = ReflectionHelpers.getField<AudioManager.OnAudioFocusChangeListener>(service, "audioFocusChangeListener")
+                val pending = CompletableDeferred<KickChannelResponse>()
+                ReflectionHelpers.setField(service.kickRepository, "inFlightChannelRequests", mutableMapOf("alpha" to pending))
+                assertTrue(service.checkBackgroundEnd())
+                main.idle()
+                assertTrue(service.isBackgroundEndCheckActive())
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                service.onBind(null)
+                service.setBackgroundPlaybackEnabled(false)
+                main.idle()
+                assertTrue(events.isEmpty())
+                interrupt(service)
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+                main.idle()
+                pending.complete(KickChannelResponse(livestream = KickChannelLivestream(id = 123, playbackUrl = fresh)))
+                main.idleFor(2, TimeUnit.SECONDS)
+                assertEquals(expected, urls)
+                assertEquals(expected.flatMap { listOf("load", "play") }, events)
+            } finally {
+                database.close()
+            }
+        }
+        checkResume(listOf(fresh))
+        checkResume(emptyList()) { it.pause(clearPlaybackRequest = true) }
+        checkResume(listOf(replacement)) { it.playStream(replacement, null, null, null, channelLogin = "beta") }
+    }
+
+    @Test
+    fun missingBroadcastIdRequiresMatchingStartBeforeAdoptingAnotherUrl() {
+        val fresh = "https://example.test/fresh.m3u8"
+        fun checkProbe(start: Long?, expected: List<String>) {
+            val urls = mutableListOf<String>()
+            val (service, database) = endedBackgroundService(mutableListOf(), urls)
+            try {
+                ReflectionHelpers.setField(service, "currentLivestreamId", null)
+                ReflectionHelpers.setField(service, "startedAtMs", 120_000L)
+                assertTrue(service.checkBackgroundEnd { IvsPlayerService.BackgroundEndProbe.Live("456", fresh, start) })
+                org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+                assertEquals(expected, urls)
+            } finally {
+                database.close()
+            }
+        }
+        checkProbe(null, listOf("https://example.test/stream.m3u8"))
+        checkProbe(120_000L, listOf(fresh))
+        checkProbe(150_000L, emptyList())
+    }
+
+    @Test
+    fun backgroundEndDoesNotPlayTheNextBroadcast() {
+        val events = mutableListOf<String>()
+        val (service, database) = endedBackgroundService(events)
+        try {
+            assertTrue(
+                service.checkBackgroundEnd {
+                    IvsPlayerService.BackgroundEndProbe.Live("456", "https://example.test/next.m3u8")
+                }
+            )
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(events.isEmpty())
+            assertFalse(service.isPlaybackRequested())
+            assertNull(service.currentUrl)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun backgroundEndRetriesSameBroadcastWithBackoffAndRespectsPause() {
+        val events = mutableListOf<String>()
+        val loadedUrls = mutableListOf<String>()
+        val (service, database) = endedBackgroundService(events, loadedUrls)
+        try {
+            val main = org.robolectric.Shadows.shadowOf(Looper.getMainLooper())
+            val result = CompletableDeferred<IvsPlayerService.BackgroundEndProbe>()
+            assertTrue(service.checkBackgroundEnd { result.await() })
+            assertTrue(service.checkBackgroundEnd { error("duplicate check") })
+            ReflectionHelpers.setField(service, "isPaused", true)
+            result.complete(IvsPlayerService.BackgroundEndProbe.Live("123", "https://example.test/fresh.m3u8"))
+            main.idle()
+            assertTrue(events.isEmpty())
+            ReflectionHelpers.setField(service, "isPaused", false)
+            assertTrue(
+                service.checkBackgroundEnd {
+                    IvsPlayerService.BackgroundEndProbe.Live("123", "https://example.test/fresh.m3u8")
+                }
+            )
+            main.idle()
+            assertEquals(listOf("load", "play"), events)
+            assertEquals(listOf("https://example.test/fresh.m3u8"), loadedUrls)
+            assertEquals("https://example.test/fresh.m3u8", service.currentUrl)
+            assertTrue(service.checkBackgroundEnd { IvsPlayerService.BackgroundEndProbe.TransientError })
+            main.idle()
+            assertEquals(1, loadedUrls.size)
+            main.idleFor(1, TimeUnit.SECONDS)
+            assertEquals(listOf("load", "play", "load", "play"), events)
+            assertFalse(service.checkBackgroundEnd { error("retry loop") })
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun backgroundEndHandlesTransientErrorWithoutStoppingPlayback() {
+        val events = mutableListOf<String>()
+        val loadedUrls = mutableListOf<String>()
+        val (service, database) = endedBackgroundService(events, loadedUrls)
+        try {
+            assertTrue(service.checkBackgroundEnd { IvsPlayerService.BackgroundEndProbe.TransientError })
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("load", "play"), events)
+            assertEquals(listOf("https://example.test/stream.m3u8"), loadedUrls)
+            assertTrue(service.isPlaybackRequested())
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun backgroundEndKeepsSessionActiveAndBufferingWhileProbeInFlight() {
+        val events = mutableListOf<String>()
+        val (service, database) = endedBackgroundService(events)
+        try {
+            val player = ReflectionHelpers.getField<Player>(service, "player")
+            val result = CompletableDeferred<IvsPlayerService.BackgroundEndProbe>()
+            assertTrue(service.checkBackgroundEnd { result.await() })
+            assertTrue(service.isBackgroundEndCheckActive())
+            assertEquals(
+                android.media.session.PlaybackState.STATE_BUFFERING,
+                service.resolveMediaPlaybackState(player, error = false),
+            )
+            result.complete(IvsPlayerService.BackgroundEndProbe.Offline)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(service.isPlaybackRequested())
+            assertEquals(
+                android.media.session.PlaybackState.STATE_STOPPED,
+                service.resolveMediaPlaybackState(player, error = false),
+            )
+        } finally {
+            database.close()
+        }
+    }
+
+    private fun playerError() = com.amazonaws.ivs.player.PlayerException::class.java
+        .getDeclaredConstructor(com.amazonaws.ivs.player.ErrorType::class.java, String::class.java)
+        .apply { isAccessible = true }
+        .newInstance(com.amazonaws.ivs.player.ErrorType.ERROR, "failed")
+
+    @Test
+    fun backgroundErrorDuringTemporaryFocusLossWaitsForGainAndHonorsManualPause() {
+        val events = mutableListOf<String>()
+        val (service, database) = endedBackgroundService(events) { Player.State.READY }
+        try {
+            val focus = ReflectionHelpers.getField<AudioManager.OnAudioFocusChangeListener>(service, "audioFocusChangeListener")
+            val main = org.robolectric.Shadows.shadowOf(Looper.getMainLooper())
+            focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            service.handlePlayerError(playerError())
+            main.idleFor(3, TimeUnit.SECONDS)
+            assertTrue(events.isEmpty())
+            assertTrue(service.isPlaybackRequested())
+            focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+            main.idle()
+            assertEquals(listOf("load", "play"), events)
+
+            events.clear()
+            focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+            service.handlePlayerError(playerError())
+            service.pause(clearPlaybackRequest = true)
+            focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+            main.idle()
+            assertFalse(service.isPlaybackRequested())
+            assertTrue(events.isEmpty())
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun pendingErrorSurvivesFocusLossBeforeAndAfterRetryDeadline() {
+        fun checkFocus(waitSeconds: Long, manualPause: Boolean) {
+            val events = mutableListOf<String>()
+            val (service, database) = endedBackgroundService(events) { Player.State.IDLE }
+            try {
+                val focus = ReflectionHelpers.getField<AudioManager.OnAudioFocusChangeListener>(service, "audioFocusChangeListener")
+                val main = org.robolectric.Shadows.shadowOf(Looper.getMainLooper())
+                service.handlePlayerError(playerError())
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)
+                assertFalse(service.canResumeAfterBackground())
+                assertFalse(service.needsEmptyPlayerRecovery())
+                main.idleFor(waitSeconds, TimeUnit.SECONDS)
+                assertTrue(events.isEmpty())
+                if (manualPause) service.pause(clearPlaybackRequest = true)
+                focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN)
+                main.idleFor(2, TimeUnit.SECONDS)
+                assertEquals(if (manualPause) emptyList() else listOf("load", "play"), events)
+            } finally {
+                database.close()
+            }
+        }
+        for (wait in listOf(0L, 2L)) {
+            checkFocus(wait, manualPause = false)
+            checkFocus(wait, manualPause = true)
+        }
+    }
+
+    @Test
+    fun delayedRetrySurvivesRebindUntilRecoveryPauseOrReplacement() {
+        fun checkRetry(nextState: Player.State, rebind: Boolean, expected: List<String>, interrupt: (IvsPlayerService) -> Unit = {}) {
+            val events = mutableListOf<String>()
+            val urls = mutableListOf<String>()
+            var state = Player.State.IDLE
+            val (service, database) = endedBackgroundService(events, urls) { state }
+            try {
+                val player = requireNotNull(service.player)
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    service, "registerPlayerListener", ReflectionHelpers.ClassParameter.from(Player::class.java, player),
+                )
+                val listener = ReflectionHelpers.getField<Player.Listener>(service, "servicePlayerListener")
+                listener.onError(playerError())
+                listener.onStateChanged(Player.State.IDLE)
+                assertEquals(android.media.session.PlaybackState.STATE_BUFFERING, service.resolveMediaPlaybackState(player))
+                if (rebind) {
+                    service.onBind(null)
+                    service.setBackgroundPlaybackEnabled(false)
+                    assertFalse(service.needsEmptyPlayerRecovery())
+                }
+                state = nextState
+                listener.onStateChanged(state)
+                interrupt(service)
+                org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+                assertEquals(expected, urls)
+                assertEquals(expected.flatMap { listOf("load", "play") }, events)
+                if (urls.isNotEmpty()) {
+                    state = Player.State.PLAYING
+                    listener.onStateChanged(state)
+                    assertEquals(android.media.session.PlaybackState.STATE_PLAYING, service.resolveMediaPlaybackState(player))
+                }
+            } finally {
+                database.close()
+            }
+        }
+        val original = "https://example.test/stream.m3u8"
+        val replacement = "https://example.test/new.m3u8"
+        checkRetry(Player.State.IDLE, false, listOf(original))
+        checkRetry(Player.State.PLAYING, false, emptyList())
+        for (state in listOf(Player.State.IDLE, Player.State.READY)) {
+            checkRetry(state, true, listOf(original))
+            checkRetry(state, true, emptyList()) { it.pause(clearPlaybackRequest = true) }
+            checkRetry(state, true, listOf(replacement)) { it.playStream(replacement, null, null, null, channelLogin = "beta") }
+        }
+    }
+
+    @Test
+    fun backgroundErrorExhaustedRetriesStopsPlaybackCleanly() {
+        val events = mutableListOf<String>()
+        val (service, database) = endedBackgroundService(events)
+        try {
+            ReflectionHelpers.setField(service, "retryCount", 2)
+            service.handlePlayerError(playerError())
+            assertFalse(service.isPlaybackRequested())
+            assertNull(service.currentUrl)
+        } finally {
+            database.close()
+        }
+    }
+
+    private fun stubIvsListener(): Player.Listener = object : Player.Listener() {
+        override fun onCue(cue: com.amazonaws.ivs.player.Cue) = Unit
+        override fun onDurationChanged(duration: Long) = Unit
+        override fun onStateChanged(state: Player.State) = Unit
+        override fun onError(exception: com.amazonaws.ivs.player.PlayerException) = Unit
+        override fun onRebuffering() = Unit
+        override fun onSeekCompleted(position: Long) = Unit
+        override fun onVideoSizeChanged(width: Int, height: Int) = Unit
+        override fun onQualityChanged(quality: com.amazonaws.ivs.player.Quality) = Unit
+    }
+
+    private fun createTestPlayerViewModel(
+        service: IvsPlayerService,
+        database: AppDatabase,
+        positionScope: CoroutineScope,
+        executor: java.util.concurrent.ExecutorService,
+    ): PlayerViewModel {
+        val app = RuntimeEnvironment.getApplication()
+        val follows = LocalFollowChannelRepository(database.localFollowsChannel(), database)
+        val notifications = NotificationUsersRepository(
+            app, database.notificationsDao(), service.kickRepository, dagger.Lazy { error("Unused FCM") },
+        )
+        return PlayerViewModel(
+            KickPublicApiRepository(null, null, executor, OkHttpClient(), Json { ignoreUnknownKeys = true }),
+            service.kickRepository,
+            follows,
+            service.shownNotificationsRepository,
+            notifications,
+            service.playerRepository,
+            com.xtrakick.app.repository.BookmarksRepository(database.bookmarks(), database.videos()),
+            com.xtrakick.app.repository.OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()),
+            service.positionWriter,
+            com.xtrakick.app.repository.KickFollowActions(app, follows, service.kickRepository, positionScope, notifications),
+        )
+    }
+
+    @Test
+    fun onStopDetachesFragmentListenerBeforeSurfaceDetach() {
+        val callOrder = mutableListOf<String>()
+        val (service, database) = createTestIvsPlayerService()
+        val positionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val context = android.view.ContextThemeWrapper(RuntimeEnvironment.getApplication(), com.xtrakick.app.R.style.BaseDarkTheme)
+            val binding = com.xtrakick.app.databinding.FragmentPlayerBinding.inflate(android.view.LayoutInflater.from(context))
+            val fragment = IvsPlayerFragment()
+            ReflectionHelpers.setField(fragment, "_binding", binding)
+            ReflectionHelpers.setField(fragment, "playbackService", service)
+            ReflectionHelpers.setField(fragment, "currentUrl", "https://example.test/stream.m3u8")
+            ReflectionHelpers.setField(fragment, "backgroundAudioTransitionRequested", true)
+            ReflectionHelpers.setField(fragment, "playerListener", stubIvsListener())
+            val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, args ->
+                when (method.name) {
+                    "getState" -> Player.State.PLAYING
+                    "removeListener" -> {
+                        callOrder.add("removeListener")
+                        null
+                    }
+                    "setSurface" -> {
+                        if (args?.firstOrNull() == null) callOrder.add("detachSurface")
+                        null
+                    }
+                    else -> null
+                }
+            } as Player
+            ReflectionHelpers.setField(service, "player", player)
+            ReflectionHelpers.setField(service, "playbackRequested", true)
+            ReflectionHelpers.setField(service, "surfaceAttached", true)
+            ReflectionHelpers.setField(service, "currentUrl", "https://example.test/stream.m3u8")
+            ReflectionHelpers.setField(fragment, "prefs", RuntimeEnvironment.getApplication().prefs())
+            ReflectionHelpers.setField(fragment, "viewModel\$delegate", lazyOf(createTestPlayerViewModel(service, database, positionScope, executor)))
+
+            fragment.onStop()
+
+            val removeIdx = callOrder.indexOf("removeListener")
+            val detachIdx = callOrder.indexOf("detachSurface")
+            assertTrue("Expected removeListener before detachSurface, got $callOrder", removeIdx in 0 until detachIdx)
+            assertNull(ReflectionHelpers.getField(fragment, "playerListener"))
+            assertTrue(ReflectionHelpers.getField(service, "backgroundPlaybackEnabled"))
+            assertTrue(service.isPlaybackRequested())
+        } finally {
+            positionScope.cancel()
+            executor.shutdownNow()
+            database.close()
+        }
+    }
+
+    @Test
+    fun surfaceDestroyedWhileStartedThenResumeReattachesListenerAndClearsBackgroundFlag() {
+        val events = mutableListOf<String>()
+        val (service, database) = createTestIvsPlayerService()
+        val positionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val context = android.view.ContextThemeWrapper(RuntimeEnvironment.getApplication(), com.xtrakick.app.R.style.BaseDarkTheme)
+            val binding = com.xtrakick.app.databinding.FragmentPlayerBinding.inflate(android.view.LayoutInflater.from(context))
+            val fragment = IvsPlayerFragment()
+            val listener = stubIvsListener()
+            ReflectionHelpers.setField(fragment, "_binding", binding)
+            ReflectionHelpers.setField(fragment, "playbackService", service)
+            ReflectionHelpers.setField(fragment, "playerListener", listener)
+            val player = Proxy.newProxyInstance(Player::class.java.classLoader, arrayOf(Player::class.java)) { _, method, _ ->
+                when (method.name) {
+                    "getState" -> Player.State.PLAYING
+                    "removeListener" -> {
+                        events.add("removeListener")
+                        null
+                    }
+                    "addListener" -> {
+                        events.add("addListener")
+                        null
+                    }
+                    else -> null
+                }
+            } as Player
+            ReflectionHelpers.setField(service, "player", player)
+            ReflectionHelpers.setField(service, "playbackRequested", true)
+            ReflectionHelpers.setField(service, "currentUrl", "https://example.test/stream.m3u8")
+            ReflectionHelpers.setField(fragment, "prefs", RuntimeEnvironment.getApplication().prefs())
+            ReflectionHelpers.setField(fragment, "viewModel\$delegate", lazyOf(createTestPlayerViewModel(service, database, positionScope, executor)))
+
+            // Simulate surfaceDestroyed() firing while STARTED (user started minimize gesture), then cancelling back to onResume().
+            val lifecycle = fragment.lifecycle as androidx.lifecycle.LifecycleRegistry
+            lifecycle.currentState = androidx.lifecycle.Lifecycle.State.STARTED
+            ReflectionHelpers.setField(fragment, "detachedEarlyListener", listener)
+            ReflectionHelpers.setField(fragment, "playerListener", null)
+            service.setBackgroundPlaybackEnabled(true)
+
+            fragment.onResume()
+
+            assertEquals(listOf("addListener"), events)
+            assertEquals(listener, ReflectionHelpers.getField(fragment, "playerListener"))
+            assertNull(ReflectionHelpers.getField(fragment, "detachedEarlyListener"))
+            assertFalse(ReflectionHelpers.getField(service, "backgroundPlaybackEnabled"))
+        } finally {
+            positionScope.cancel()
+            executor.shutdownNow()
+            database.close()
+        }
     }
 
     private fun createTestIvsPlayerService(): Pair<IvsPlayerService, AppDatabase> {

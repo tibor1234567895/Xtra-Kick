@@ -121,6 +121,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
+import com.xtrakick.app.util.NetworkUtils.boundedString
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -314,9 +315,9 @@ class KickRepository @Inject constructor(
     private val channelPointRewardsCache = boundedCache<Pair<Long, ChannelPointRewardsResult>>()
     private val playbackUrlCache = boundedCache<Pair<Long, LivePlaybackSource>>()
     private val kickBadgeSourceStats = ConcurrentHashMap<KickBadgeSource, Int>()
-    private val kickChunkBodyCache = ConcurrentHashMap<String, String>()
+    private val chunkBadgeUrls = boundedCache<Map<String, String>>(maxEntries = 64)
     private val clipDownloadUrlCache = ConcurrentHashMap<String, String>()
-    private val kickCanonicalBadgeTypes = listOf(
+    private val kickCanonicalBadgeTypes = setOf(
         "moderator",
         "vip",
         "verified",
@@ -499,9 +500,9 @@ class KickRepository @Inject constructor(
 
     private val kickRefreshMutex = Mutex()
 
-    private fun <V> boundedCache(): MutableMap<String, V> = java.util.Collections.synchronizedMap(
+    private fun <V> boundedCache(maxEntries: Int = 256): MutableMap<String, V> = java.util.Collections.synchronizedMap(
         object : LinkedHashMap<String, V>(64, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean = size > 256
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean = size > maxEntries
         }
     )
 
@@ -1032,7 +1033,7 @@ class KickRepository @Inject constructor(
             if (!response.isSuccessful) {
                 throw IOException("Typesense search failed (${response.code})")
             }
-            val raw = response.body.string()
+            val raw = response.body.boundedString()
             json.decodeFromString(KickMultiSearchResponse.serializer(), raw)
         }
     }
@@ -1270,7 +1271,7 @@ class KickRepository @Inject constructor(
             .header("x-kick-platform", "web")
             .header(AppConstants.HEADER_TOKEN, authHeader)
         return okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
-            val body = response.body.string()
+            val body = response.body.boundedString()
             if (!response.isSuccessful) {
                 throw IOException("Kick followed auth request failed (${response.code}) for $url: ${body.take(200)}")
             }
@@ -1714,7 +1715,7 @@ class KickRepository @Inject constructor(
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 401) throw KickAuthRequestException.HttpFailure(401)
                 if (!response.isSuccessful && response.code != 404) {
-                    throw IOException(parseKickMobileError(response.code, response.body.string()))
+                    throw IOException(parseKickMobileError(response.code, response.body.boundedString()))
                 }
             }
         } else {
@@ -1756,7 +1757,7 @@ class KickRepository @Inject constructor(
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 401) throw KickAuthRequestException.HttpFailure(401)
                 if (!response.isSuccessful) {
-                    throw IOException(parseKickMobileError(response.code, response.body.string()))
+                    throw IOException(parseKickMobileError(response.code, response.body.boundedString()))
                 }
             }
         } else {
@@ -1797,7 +1798,7 @@ class KickRepository @Inject constructor(
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 401) throw KickAuthRequestException.HttpFailure(401)
                 if (!response.isSuccessful) {
-                    val errorBody = response.body.string()
+                    val errorBody = response.body.boundedString()
                     if (BuildConfig.DEBUG) {
                         Log.i(tag, "chat-commands HTTP ${response.code} payload=$payload body=${errorBody.take(600)}")
                     }
@@ -1900,7 +1901,7 @@ class KickRepository @Inject constructor(
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 401) throw KickAuthRequestException.HttpFailure(401)
                 if (!response.isSuccessful) {
-                    throw IOException(kickChatCommandHttpError(response.code, response.body.string()))
+                    throw IOException(kickChatCommandHttpError(response.code, response.body.boundedString()))
                 }
             }
         } else {
@@ -1941,7 +1942,7 @@ class KickRepository @Inject constructor(
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 401) throw KickAuthRequestException.HttpFailure(401)
                 if (!response.isSuccessful) {
-                    throw IOException(kickChatCommandHttpError(response.code, response.body.string()))
+                    throw IOException(kickChatCommandHttpError(response.code, response.body.boundedString()))
                 }
             }
         } else {
@@ -1970,7 +1971,7 @@ class KickRepository @Inject constructor(
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 401) throw KickAuthRequestException.HttpFailure(401)
                 if (!response.isSuccessful && response.code != 404) {
-                    throw IOException(kickChatCommandHttpError(response.code, response.body.string()))
+                    throw IOException(kickChatCommandHttpError(response.code, response.body.boundedString()))
                 }
             }
         } else {
@@ -1997,7 +1998,7 @@ class KickRepository @Inject constructor(
             okHttpClient.newCall(request).execute().use { response ->
                 if (response.code == 401) throw KickAuthRequestException.HttpFailure(401)
                 if (!response.isSuccessful && response.code != 404) {
-                    throw IOException(parseKickMobileError(response.code, response.body.string()))
+                    throw IOException(parseKickMobileError(response.code, response.body.boundedString()))
                 }
             }
         } else {
@@ -2588,7 +2589,7 @@ class KickRepository @Inject constructor(
             .post(body.toRequestBody("application/json".toMediaTypeOrNull()))
             .build()
         val result = okHttpClient.newCall(request).useCancellable { response ->
-            val responseBody = response.body.string()
+            val responseBody = response.body.boundedString()
             if (response.isSuccessful) {
                 return@useCancellable responseBody
             }
@@ -2790,7 +2791,7 @@ class KickRepository @Inject constructor(
             if (!response.isSuccessful) {
                 throw IOException("Kick user fetch failed (${response.code})")
             }
-            val body = response.body.string()
+            val body = response.body.boundedString()
             runCatching { JSONObject(body) }.getOrElse {
                 throw IOException("Malformed JSON response from Kick user endpoint")
             }
@@ -5015,7 +5016,7 @@ class KickRepository @Inject constructor(
                             .build()
                     ).execute().use { response ->
                         if (response.isSuccessful) {
-                            val body = response.body.string()
+                            val body = response.body.boundedString()
                             if (body.startsWith("#EXTM3U", ignoreCase = true)) {
                                 val variant = body.lineSequence()
                                     .map { it.trim() }
@@ -5029,7 +5030,7 @@ class KickRepository @Inject constructor(
                                             .get()
                                             .build()
                                     ).execute().use { variantResp ->
-                                        if (variantResp.isSuccessful && variantResp.body.string().startsWith("#EXTM3U", ignoreCase = true)) {
+                                        if (variantResp.isSuccessful && variantResp.body.boundedString().startsWith("#EXTM3U", ignoreCase = true)) {
                                             url
                                         } else {
                                             logVodFallback("probe", "variant rejected code=${variantResp.code} url=$variantUrl")
@@ -5120,7 +5121,7 @@ class KickRepository @Inject constructor(
             if (!response.isSuccessful) {
                 return null
             }
-            return response.body.string()
+            return response.body.boundedString()
         }
     }
 
@@ -5187,7 +5188,7 @@ class KickRepository @Inject constructor(
             .post(payload.toRequestBody("application/json".toMediaTypeOrNull()))
             .build()
         okHttpClient.newCall(request).execute().use { response ->
-            val responseBody = response.body.string()
+            val responseBody = response.body.boundedString()
             if (!response.isSuccessful) {
                 if (response.code == 401 || (response.code == 403 && responseBody.contains("not authenticated", ignoreCase = true))) {
                     throw KickAuthRequestException.HttpFailure(401)
@@ -6942,6 +6943,22 @@ class KickRepository @Inject constructor(
         }
     }
 
+    internal suspend fun loadChunkBadgeUrls(chunkUrl: String): Map<String, String> {
+        chunkBadgeUrls[chunkUrl]?.let { return it }
+        val body = getRawWithBackoff(chunkUrl, isKickWeb = true) ?: return emptyMap()
+        val badges = runCatching {
+            KickFeatureParsingUtils.extractKickGlobalBadgeUrlsFromChunk(body)
+                .filterKeys { it in kickCanonicalBadgeTypes }
+        }.getOrElse { error ->
+            if (isKickBadgeDebugEnabled()) {
+                Log.w(badgeDebugTag, "web badge chunk parse failed for $chunkUrl: ${error.message}")
+            }
+            return emptyMap()
+        }
+        chunkBadgeUrls[chunkUrl] = badges
+        return badges
+    }
+
     private suspend fun prefetchKickBadgeCatalogFromWeb(
         channel: KickChannelResponse,
         unresolvedTargetTypes: Set<String>,
@@ -6975,24 +6992,10 @@ class KickRepository @Inject constructor(
                 .distinct()
                 .take(18)
                 .forEach { chunkUrl ->
-                    val body = kickChunkBodyCache[chunkUrl]
-                        ?: getRawWithBackoff(chunkUrl, isKickWeb = true)?.also { fetched ->
-                            if (kickChunkBodyCache.size < 64) {
-                                kickChunkBodyCache[chunkUrl] = fetched
-                            }
+                    loadChunkBadgeUrls(chunkUrl).forEach { (type, imageUrl) ->
+                        if (type in unresolvedTargetTypes) {
+                            contributed += cacheKickExtractedBadgeUrl(type, "1", imageUrl)
                         }
-                        ?: return@forEach
-                    val extracted = runCatching {
-                        KickFeatureParsingUtils.extractKickGlobalBadgeUrlsFromChunk(body)
-                    }.getOrElse { error ->
-                        if (isKickBadgeDebugEnabled()) {
-                            Log.w(badgeDebugTag, "web badge chunk parse failed for $chunkUrl: ${error.message}")
-                        }
-                        emptyMap()
-                    }
-                    extracted.forEach { (type, imageUrl) ->
-                        if (type !in unresolvedTargetTypes) return@forEach
-                        contributed += cacheKickExtractedBadgeUrl(type, "1", imageUrl)
                     }
                 }
             if (unresolvedKickCanonicalBadgeTypes().none { it in unresolvedTargetTypes }) {
@@ -7534,7 +7537,7 @@ class KickRepository @Inject constructor(
             if (!response.isSuccessful) {
                 throw IOException("Kick request failed (${response.code}) for $url")
             }
-            val body = response.body.string()
+            val body = response.body.boundedString()
             json.decodeFromString<T>(body)
         }
     }
@@ -7554,7 +7557,7 @@ class KickRepository @Inject constructor(
             if (isKickWeb) {
                 persistWebResponseCookies(response.headers("Set-Cookie"))
             }
-            response.body.string()
+            response.body.boundedString()
         }
     }
 
@@ -7665,7 +7668,7 @@ class KickRepository @Inject constructor(
             }
             okHttpClient.newCall(builder.build()).useCancellable { response ->
                 DiagnosticLogger.i(tag, "executeKickWebSessionRequestWithOkHttp $method $url status=${response.code}")
-                val bodyString = response.body.string()
+                val bodyString = response.body.boundedString()
                 if (!response.isSuccessful) {
                     throw KickWebResponseException(response.code, bodyString, "Kick request failed (${response.code}) for $url")
                 }

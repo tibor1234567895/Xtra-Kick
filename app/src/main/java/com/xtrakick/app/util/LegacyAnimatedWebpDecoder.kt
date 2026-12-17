@@ -11,6 +11,8 @@ import coil3.size.Dimension
 import com.bumptech.glide.integration.webp.WebpHeaderParser
 import com.bumptech.glide.integration.webp.decoder.ByteBufferWebpDecoder
 import com.bumptech.glide.load.Options as GlideOptions
+import com.xtrakick.app.KickApp
+import java.io.IOException
 import java.nio.ByteBuffer
 import kotlinx.coroutines.runInterruptible
 
@@ -27,6 +29,10 @@ internal class LegacyAnimatedWebpDecoder : Decoder.Factory {
             runInterruptible {
                 val width = decodeSize(options.size.width, options.maxBitmapSize.width)
                 val height = decodeSize(options.size.height, options.maxBitmapSize.height)
+                val maxBytes = KickApp.IMAGE_MAX_IN_MEMORY_BYTES.toLong()
+                if (source.request(maxBytes + 1L)) {
+                    throw IOException("Animated WebP exceeds max in-memory size ($maxBytes bytes)")
+                }
                 val bytes = ByteBuffer.wrap(source.readByteArray())
                 val resource = checkNotNull(ByteBufferWebpDecoder(options.context).decode(bytes, width, height, GlideOptions()))
                 DecodeResult(resource.get().asImage(), isSampled = true)

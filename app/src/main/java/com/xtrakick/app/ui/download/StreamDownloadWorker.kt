@@ -63,6 +63,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.Credentials
+import com.xtrakick.app.KickApp
+import com.xtrakick.app.util.NetworkUtils.boundedBytes
+import com.xtrakick.app.util.NetworkUtils.boundedString
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -218,7 +221,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                 else -> {
                     okHttpClient.newCall(Request.Builder().url(playlistUrl).build()).execute().use { response ->
                         if (response.isSuccessful) {
-                            response.body.string()
+                            response.body.boundedString()
                         } else null
                     }
                 }
@@ -241,7 +244,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                                 }
                             }
                         }.build().newCall(Request.Builder().url(url).build()).execute().use { response ->
-                            response.body.string()
+                            response.body.boundedString()
                         }
 
                         val newMap = PlaylistUtils.parseVariantUrls(newPlaylist, url)
@@ -532,7 +535,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                         }
                         else -> okHttpClient.newCall(Request.Builder().url(sourceUrl).build()).useCancellable { response ->
                             check(response.isSuccessful) { "Live playlist HTTP ${response.code}" }
-                            response.body.bytes()
+                            response.body.boundedBytes()
                         }
                     }
                     val refreshed = bytes.inputStream().use(PlaylistUtils::parseMediaPlaylist)
@@ -884,7 +887,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                             }
                             else -> {
                                 okHttpClient.newCall(Request.Builder().url(url).build()).execute().use { response ->
-                                    response.body.source().readByteArray()
+                                    response.body.boundedBytes(KickApp.IMAGE_MAX_IN_MEMORY_BYTES)
                                 }
                             }
                         }
@@ -924,7 +927,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                             }
                             else -> {
                                 okHttpClient.newCall(Request.Builder().url(url).build()).execute().use { response ->
-                                    response.body.source().readByteArray()
+                                    response.body.boundedBytes(KickApp.IMAGE_MAX_IN_MEMORY_BYTES)
                                 }
                             }
                         }
@@ -965,7 +968,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                             }
                             else -> {
                                 okHttpClient.newCall(Request.Builder().url(url).build()).execute().use { response ->
-                                    response.body.source().readByteArray()
+                                    response.body.boundedBytes(KickApp.IMAGE_MAX_IN_MEMORY_BYTES)
                                 }
                             }
                         }

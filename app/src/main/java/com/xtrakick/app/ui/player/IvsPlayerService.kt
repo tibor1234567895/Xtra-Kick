@@ -65,10 +65,15 @@ import com.xtrakick.app.util.UsagePing
 import com.xtrakick.app.util.playerDefaultQuality
 import com.xtrakick.app.util.prefs
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import javax.inject.Inject
 import javax.net.ssl.X509TrustManager
@@ -97,6 +102,9 @@ class IvsPlayerService : Service() {
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var endedCheck: Job? = null
+    private var lastEndedRetryMs = -20_000L
+    private var endedRetryCount = 0
     private val liveRewindRecovery by lazy {
         LiveRewindRecovery(recoveryScope) { login, id, start ->
             kickRepository.getLiveVodInfo(login, id, start, includeDuration = true)
@@ -150,6 +158,10 @@ class IvsPlayerService : Service() {
     private var playbackRequested = false
     private var isPaused = false
     private var retryCount = 0
+    // The service owns errors received without a fragment until recovery or source replacement.
+    // A rebind cannot replay the missed callback, and a pause only defers the reload.
+    private class PendingReload(val url: String)
+    private var pendingReload: PendingReload? = null
     private var startedAtMs = 0L
     private var isLiveRewound = false
     private var currentLivestreamId: String? = null
@@ -298,6 +310,7 @@ class IvsPlayerService : Service() {
     }
 
     fun attachMultiPovSession(delegate: MultiPovDelegate) {
+        cancelLiveRecovery()
         multiPovDelegate = delegate
         runPlayerOp("multipov-attach-pause-solo") { it.pause() }
         stopKickViewerWatch()
@@ -421,6 +434,9 @@ class IvsPlayerService : Service() {
     }
 
     private fun clearLivePositionTracking() {
+        cancelLiveRecovery()
+        lastEndedRetryMs = -20_000L
+        endedRetryCount = 0
         liveRewindRecovery.cancel()
         recoverySeekPositionMs = null
         currentLivestreamId = null
@@ -471,7 +487,7 @@ class IvsPlayerService : Service() {
     internal fun recoverLiveRewind(): Boolean {
         val login = currentChannelLogin ?: return false
         val ivsPlayer = player ?: return false
-        if (!isLiveRewound || !canResumeRewind() || ivsPlayer.state != Player.State.ENDED) {
+        if (!isLiveRewound || !canResumePlayback() || ivsPlayer.state != Player.State.ENDED) {
             liveRewindRecovery.cancel()
             return false
         }
@@ -482,7 +498,7 @@ class IvsPlayerService : Service() {
         }, position,
             shouldRecover = {
                 isLiveRewound && currentUrl == url && currentChannelLogin == login &&
-                    canResumeRewind() &&
+                    canResumePlayback() &&
                     ivsPlayer.state == Player.State.ENDED && kotlin.math.abs(ivsPlayer.position - position) < 1_000L
             },
             reload = { newUrl, resumePosition ->
@@ -499,7 +515,120 @@ class IvsPlayerService : Service() {
         return position > 0L
     }
 
-    private fun canResumeRewind(): Boolean = playbackRequested && !isPaused && !suspendedByFocusLoss
+    private fun canResumePlayback(): Boolean = playbackRequested && !isPaused && !suspendedByFocusLoss
+
+    // onUnbind can arrive after the fragment has removed its listener.
+    private val fragmentHandlesRecovery: Boolean
+        get() = boundClients > 0 && !backgroundPlaybackEnabled
+
+    private fun cancelLiveRecovery() {
+        endedCheck?.cancel()
+        pendingReload = null
+    }
+
+    internal fun needsEmptyPlayerRecovery(): Boolean =
+        player?.state == Player.State.IDLE && canResumeAfterBackground() && pendingReload == null
+
+    internal fun canResumeAfterBackground(): Boolean =
+        !suspendedByFocusLoss && (!isPaused || playbackRequested)
+
+    private fun canRecoverLive(): Boolean =
+        !isLiveRewound && multiPovDelegate == null && canResumePlayback()
+
+    internal fun shouldRecoverLiveEndInFragment(): Boolean =
+        canRecoverLive() && !isBackgroundEndCheckActive()
+
+    internal sealed interface BackgroundEndProbe {
+        data class Live(val livestreamId: String?, val playbackUrl: String?, val startedAtMs: Long? = null) : BackgroundEndProbe
+        data object Offline : BackgroundEndProbe
+        data object TransientError : BackgroundEndProbe
+    }
+
+    internal fun isBackgroundEndCheckActive(): Boolean = endedCheck?.isActive == true
+
+    fun ensureForegroundPromotion() {
+        val hasContent = currentUrl != null || multiPovDelegate != null
+        if (lastNotifiedPlaying == null && playbackRequested && hasContent) {
+            updateNotification()
+        }
+    }
+
+    // As in the foreground, an ENDED event alone does not establish that the broadcast went offline.
+    internal fun checkBackgroundEnd(
+        probeLive: suspend (String) -> BackgroundEndProbe = { login ->
+            val channel = kickRepository.getChannel(login, prefetchBadgeCatalog = false, forceRefresh = true)
+            val stream = channel.livestream
+            if (stream != null) {
+                BackgroundEndProbe.Live(
+                    stream.id?.toString(),
+                    stream.playbackUrl ?: channel.playbackUrl,
+                    stream.createdAt?.let(KickApiHelper::parseIso8601DateUTC),
+                )
+            } else {
+                BackgroundEndProbe.Offline
+            }
+        },
+    ): Boolean {
+        // Focus may return after a rebind. The new listener never saw the original ENDED event.
+        if (!canRecoverLive() || !hasStablePlayback) return false
+        val login = currentChannelLogin ?: return false
+        val url = currentUrl ?: return false
+        if (endedCheck?.isActive == true) return true
+        if (SystemClock.elapsedRealtime() - lastEndedRetryMs >= 20_000L) endedRetryCount = 0
+        if (endedRetryCount >= 2) return false
+        endedCheck = recoveryScope.launch(Dispatchers.Main) {
+            if (endedRetryCount > 0) delay(1_000L)
+            val probe = try {
+                withTimeoutOrNull(5_000L) { probeLive(login) } ?: BackgroundEndProbe.TransientError
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                BackgroundEndProbe.TransientError
+            }
+            val current = player ?: return@launch
+            if (destroying || !canRecoverLive() || current.state != Player.State.ENDED) return@launch
+            if (currentUrl != url || currentChannelLogin != login) return@launch
+            val reloadUrl = when (probe) {
+                is BackgroundEndProbe.Offline -> {
+                    DiagnosticLogger.i(TAG, "IVS background ended probe=offline")
+                    stopPlaybackForGood()
+                    return@launch
+                }
+                is BackgroundEndProbe.Live -> {
+                    val start = startedAtMs.takeIf { it > 0L }
+                    when {
+                        hasMatchingLivestreamIdentity(currentLivestreamId, start, probe.livestreamId, probe.startedAtMs) ->
+                            probe.playbackUrl?.takeIf { it.isNotBlank() } ?: url
+                        isDifferentLivestream(currentLivestreamId, start, probe.livestreamId, probe.startedAtMs) -> {
+                            stopPlaybackForGood()
+                            return@launch
+                        }
+                        // Missing identity permits a retry only on the original source.
+                        else -> url
+                    }
+                }
+                is BackgroundEndProbe.TransientError -> {
+                    DiagnosticLogger.i(TAG, "IVS background ended probe=transient_error retryingCurrentUrl=true")
+                    url
+                }
+            }
+            lastEndedRetryMs = SystemClock.elapsedRealtime()
+            endedRetryCount++
+            pendingReload = null
+            try {
+                current.load(Uri.parse(reloadUrl))
+                if (reloadUrl != url) {
+                    currentUrl = reloadUrl
+                    val _ = runCatching { prefs().edit { putString(AppConstants.LAST_PLAYBACK_URL, reloadUrl) } }
+                }
+                current.play()
+            } catch (e: Exception) {
+                playerDebugWarn("background-live-ended failed: ${e.message}")
+                stopPlaybackForGood()
+            }
+        }
+        return true
+    }
 
     private fun applyRecoverySeek() {
         val position = recoverySeekPositionMs ?: return
@@ -595,13 +724,10 @@ class IvsPlayerService : Service() {
                 }
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
+                val resume = suspendedByFocusLoss && playbackRequested
                 suspendedByFocusLoss = false
                 restoreDuckedVolume()
-                if (playbackRequested) {
-                    play()
-                    updatePlaybackState()
-                    updateNotification()
-                }
+                if (resume) play()
             }
         }
     }
@@ -678,8 +804,9 @@ class IvsPlayerService : Service() {
 
     private fun syncLocksWithState(state: Player.State) {
         // Battery optimization: tie locks strictly to playback state.
-        // Hold only while PLAYING or BUFFERING; release on PAUSE/READY/ENDED.
-        if (state == Player.State.PLAYING || state == Player.State.BUFFERING) {
+        // Hold while PLAYING, BUFFERING, or probing a background ENDED transition; release on PAUSE/READY/ENDED.
+        val probingEnded = state == Player.State.ENDED && isBackgroundEndCheckActive()
+        if (state == Player.State.PLAYING || state == Player.State.BUFFERING || probingEnded) {
             acquirePlaybackLocks()
         } else {
             // When playbackRequested is still true but player is READY (paused),
@@ -718,6 +845,11 @@ class IvsPlayerService : Service() {
             setVolume(prefs().getInt(AppConstants.PLAYER_VOLUME, 100) / 100f)
         }
         player = ivsPlayer
+        registerPlayerListener(ivsPlayer)
+        initializeMediaSession()
+    }
+
+    private fun registerPlayerListener(ivsPlayer: Player) {
         var lastPlaybackState = Player.State.IDLE
         ivsPlayer.addListener(
             object : Player.Listener() {
@@ -750,12 +882,15 @@ class IvsPlayerService : Service() {
                     handleLivePositionStateChange(state)
                     if (state == Player.State.READY || state == Player.State.PLAYING) applyRecoverySeek()
                     val recoveringRewind = state == Player.State.ENDED && recoverLiveRewind()
-                    if (state != Player.State.ENDED) liveRewindRecovery.cancel()
-                    if (state == Player.State.PLAYING) {
+                    if (state != Player.State.ENDED) {
+                        endedCheck?.cancel()
+                        liveRewindRecovery.cancel()
+                    }
+                    if (state == Player.State.PLAYING && canResumePlayback()) {
+                        pendingReload = null
                         UsagePing.noteWatchStarted()
                         UsagePing.notePlaybackStarted(this@IvsPlayerService, KickLivePlayback.ENGINE_IVS, playbackUsageId)
                         retryCount = 0
-                        suspendedByFocusLoss = false
                         if (multiPovDelegate == null) startKickViewerWatchIfNeeded()
                         requestAudioFocus()
                     } else {
@@ -765,16 +900,12 @@ class IvsPlayerService : Service() {
                             stopKickViewerWatch()
                         }
                     }
-                    if ((state == Player.State.READY || (state == Player.State.IDLE && backgroundPlaybackEnabled)) &&
-                        playbackRequested && !isPaused && !suspendedByFocusLoss
-                    ) {
+                    val readyToPlay = state == Player.State.READY || (state == Player.State.IDLE && backgroundPlaybackEnabled)
+                    if (readyToPlay && canResumePlayback() && pendingReload == null) {
                         player?.play()
                     }
-                    if (state == Player.State.ENDED && boundClients == 0 && !recoveringRewind) {
-                        // Unbound session (background/headset-restored) ended — tear down
-                        // instead of leaving a stale "playing" notification behind. A still
-                        // bound fragment (in-app, incl. audio-only) keeps its ended-state UI.
-                        playerDebugWarn("stream ended in background — stopping playback")
+                    val serviceHandlesEnd = !recoveringRewind && !fragmentHandlesRecovery && canResumePlayback()
+                    if (state == Player.State.ENDED && serviceHandlesEnd && !checkBackgroundEnd()) {
                         stopPlaybackForGood()
                         return
                     }
@@ -824,74 +955,7 @@ class IvsPlayerService : Service() {
                 }
 
                 override fun onError(exception: PlayerException) {
-                    if (multiPovDelegate == null) stopKickViewerWatch()
-                    val isStreamOffline = KickLivePlayback.isIvsStreamOfflineError(
-                        exception.code,
-                        exception.errorType.name,
-                        exception.errorMessage,
-                    )
-                    if (isStreamOffline || !UsagePing.isNetworkAvailable(this@IvsPlayerService)) {
-                        UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
-                    } else {
-                        val willRetry = boundClients > 0 || (playbackRequested && !currentUrl.isNullOrBlank() && retryCount < 2)
-                        if (willRetry) {
-                            UsagePing.notePendingPlaybackError(this@IvsPlayerService, KickLivePlayback.ENGINE_IVS, playbackUsageId)
-                        } else {
-                            UsagePing.notePlaybackError(this@IvsPlayerService, KickLivePlayback.ENGINE_IVS)
-                        }
-                    }
-                    DiagnosticLogger.logPause(
-                        callingContext = this@IvsPlayerService,
-                        source = "IvsPlayerService.onError",
-                        reason = "PlayerException code=${exception.code} type=${exception.errorType} source=${exception.source}: ${exception.errorMessage}",
-                        isUserInitiated = false,
-                        engine = "AmazonIVS",
-                        details = "channel=$channelName state=${player?.state} background=$backgroundPlaybackEnabled boundClients=$boundClients retryCount=$retryCount url=$currentUrl",
-                        throwable = exception,
-                    )
-                    playerDebugWarn(
-                        "error code=${exception.code} type=${exception.errorType} source=${exception.source} " +
-                            "backgroundPlaybackEnabled=$backgroundPlaybackEnabled message=${exception.errorMessage}"
-                    )
-                    updatePlaybackState(error = true)
-                    updateNotification()
-                    val retryUrl = currentUrl
-                    // Blind same-URL retries from the service while unbound in background;
-                    // when a fragment is bound it handles errors (fresh-URL reload / engine fallback).
-                    val fragmentHandlesRecovery = boundClients > 0
-                    if (!fragmentHandlesRecovery && !retryUrl.isNullOrBlank() && retryCount < 2) {
-                        retryCount += 1
-                        // Back off: instant reloads re-enter BUFFERING on a depleted
-                        // connection and burn the ABR bandwidth estimate just collected.
-                        val delayMs = 1_000L * retryCount
-                        playerDebugLog("onError in background, retrying count=$retryCount in ${delayMs}ms url=$retryUrl")
-                        // Preload now; the delayed retry below is enqueued behind it on
-                        // the same FIFO executor, so it swaps the warm source.
-                        preloadStream(retryUrl)
-                        applicationHandler?.postDelayed({
-                            if (currentUrl == retryUrl && playbackRequested) {
-                                runPlayerOp("background-retry") {
-                                    it.setLiveLowLatencyEnabled(!isLiveRewound)
-                                    it.setRebufferToLive(!isLiveRewound)
-                                    if (!usePreloadedSource(it, retryUrl)) {
-                                        it.load(Uri.parse(retryUrl))
-                                    }
-                                    it.play()
-                                }
-                            }
-                        }, delayMs)
-                    } else {
-                        releasePlaybackLocks()
-                        // A bound fragment retries on its own and stays bound while
-                        // stopped behind another activity (e.g. in-app Settings):
-                        // surface detached, audio still foreground. Stopping here
-                        // would kill its recovery.
-                        if (!surfaceAttached && boundClients == 0 && !backgroundPlaybackEnabled) {
-                            // Background playback failed for good — stop instead of
-                            // leaving a dead ERROR-state notification up.
-                            stopPlaybackForGood()
-                        }
-                    }
+                    handlePlayerError(exception)
                 }
 
                 override fun onSeekCompleted(position: Long) {
@@ -901,10 +965,18 @@ class IvsPlayerService : Service() {
                 override fun onVideoSizeChanged(width: Int, height: Int) = Unit
 
                 override fun onQualityChanged(quality: com.amazonaws.ivs.player.Quality) {
+                    if (backgroundSaverQuality == quality && deferredAudioSaverRunnable == null && !ivsPlayer.isAutoQualityMode) {
+                        ivsPlayer.setAutoMaxQuality(quality)
+                        ivsPlayer.setAutoQualityMode(true)
+                    }
                     playerDebugLog("onQualityChanged -> ${quality.name} (${quality.width}x${quality.height}, ${quality.bitrate} bps)")
                 }
             }.also { servicePlayerListener = it }
         )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun initializeMediaSession() {
         val rewindMs = (prefs().getString(AppConstants.PLAYER_REWIND, "10")?.toLongOrNull() ?: 10L).coerceIn(1L, 300L) * 1000L
         val fastForwardMs = (prefs().getString(AppConstants.PLAYER_FORWARD, "10")?.toLongOrNull() ?: 10L).coerceIn(1L, 300L) * 1000L
         session = MediaSession(this, TAG).apply {
@@ -1108,8 +1180,6 @@ class IvsPlayerService : Service() {
         isLiveRewound: Boolean = false,
         initialRewindPositionMs: Long? = null,
     ) {
-        liveRewindRecovery.cancel()
-        recoverySeekPositionMs = null
         val nextLivestreamId = livestreamId?.takeIf { it.isNotBlank() }
         val nextChannelLogin = channelLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
         val currentStart = startedAtMs.takeIf { it > 0L }
@@ -1117,9 +1187,14 @@ class IvsPlayerService : Service() {
         val sameSource = url == currentUrl && !isDifferentLivestream(currentLivestreamId, currentStart, nextLivestreamId, nextStart)
         val sameBroadcast = hasMatchingLivestreamIdentity(currentLivestreamId, currentStart, nextLivestreamId, nextStart)
         val sameStream = nextChannelLogin == currentChannelLogin && (sameSource || sameBroadcast)
+        clearBackgroundAudioSaver()
         if (!sameStream || this.isLiveRewound != isLiveRewound) {
             saveLivePosition(force = true)
             clearLivePositionTracking()
+        } else {
+            cancelLiveRecovery()
+            liveRewindRecovery.cancel()
+            recoverySeekPositionMs = null
         }
         this.currentChannelLogin = nextChannelLogin
         if (nextLivestreamId != null) {
@@ -1379,7 +1454,7 @@ class IvsPlayerService : Service() {
     }
 
     private fun isDeadStreamCandidate(): Boolean {
-        if (isLiveRewound && player?.state == Player.State.ENDED && canResumeRewind()) return false
+        if (isLiveRewound && player?.state == Player.State.ENDED && canResumePlayback()) return false
         if (surfaceAttached || boundClients > 0 || suspendedByFocusLoss || !playbackRequested || multiPovDelegate != null || isPaused) return false
         val state = player?.state ?: return false
         return state == Player.State.ENDED ||
@@ -1435,22 +1510,21 @@ class IvsPlayerService : Service() {
     private var backgroundSaverQuality: Quality? = null
     private var deferredAudioSaverRunnable: Runnable? = null
 
-    fun isBackgroundAudioSaverActive(): Boolean =
-        backgroundSaverQuality != null || deferredAudioSaverRunnable != null
-
     fun scheduleBackgroundAudioSaver(saver: Quality) {
-        cancelBackgroundAudioSaver()
+        clearBackgroundAudioSaver()
         backgroundSaverQuality = saver
         val runnable = Runnable {
             deferredAudioSaverRunnable = null
-            playerDebugLog("executing background audio saver downshift to ${saver.name} (${saver.bitrate} bps)")
             runPlayerOp("audio-saver-ceiling") {
-                playerDebugLog("applying saver downshift to ${saver.name}")
-                if (!it.isAutoQualityMode) {
-                    it.setAutoQualityMode(true)
+                if (!backgroundPlaybackEnabled || backgroundSaverQuality !== saver) return@runPlayerOp
+                // Changing the ABR ceiling mid-buffer can flush the audio track. Switch at
+                // the buffer boundary and re-enable ABR when the saver rendition arrives.
+                if (it.quality.bitrate > saver.bitrate) {
+                    it.setQuality(saver, true)
+                } else {
+                    it.setAutoMaxQuality(saver)
+                    if (!it.isAutoQualityMode) it.setAutoQualityMode(true)
                 }
-                it.setAutoMaxQuality(saver)
-                playerDebugLog("saver downshift applied successfully")
             }
         }
         deferredAudioSaverRunnable = runnable
@@ -1458,24 +1532,16 @@ class IvsPlayerService : Service() {
         playerDebugLog("scheduled background audio saver to ${saver.name} in 2000ms")
     }
 
-    fun cancelBackgroundAudioSaver() {
-        deferredAudioSaverRunnable?.let {
-            applicationHandler?.removeCallbacks(it)
-            playerDebugLog("cancelled pending background audio saver")
-        }
-        deferredAudioSaverRunnable = null
-    }
-
     fun clearBackgroundAudioSaver() {
-        cancelBackgroundAudioSaver()
+        deferredAudioSaverRunnable?.let { applicationHandler?.removeCallbacks(it) }
+        deferredAudioSaverRunnable = null
         backgroundSaverQuality = null
     }
 
     fun restoreForegroundQuality(target: Quality?, shouldLock: Boolean): Boolean {
         val hadPendingDownshift = deferredAudioSaverRunnable != null
-        cancelBackgroundAudioSaver()
         val previousSaver = backgroundSaverQuality
-        backgroundSaverQuality = null
+        clearBackgroundAudioSaver()
         if (previousSaver == null) return false
         if (hadPendingDownshift) {
             playerDebugLog("restoreForegroundQuality: downshift was still pending, cancelled without touching player")
@@ -1484,11 +1550,10 @@ class IvsPlayerService : Service() {
         playerDebugLog("restoring foreground quality: target=${target?.name}, shouldLock=$shouldLock")
         runPlayerOp("foreground-ceiling-restore") {
             if (shouldLock && target != null) {
-                it.setAutoQualityMode(false)
-                it.setQuality(target)
+                it.setQuality(target, true)
             } else {
-                it.setAutoQualityMode(true)
                 it.setAutoMaxQuality(target)
+                if (!it.isAutoQualityMode) it.setAutoQualityMode(true)
             }
         }
         return true
@@ -1510,8 +1575,19 @@ class IvsPlayerService : Service() {
         disarmIdleStop()
         requestAudioFocus()
         if (recoverLiveRewind()) return
+        if (player?.state == Player.State.ENDED && checkBackgroundEnd()) {
+            syncLocksWithState(Player.State.ENDED)
+            updatePlaybackState()
+            updateNotification()
+            return
+        }
         // Locks will be acquired on PLAYING/BUFFERING state change.
-        runPlayerOp("play") { it.play() }
+        val reload = pendingReload
+        if (reload != null) {
+            retryPlayback(reload)
+        } else {
+            runPlayerOp("play") { if (canResumePlayback() && pendingReload == null) it.play() }
+        }
         // If player is already in PLAYING/BUFFERING, acquire now; otherwise wait for callback.
         player?.state?.let { syncLocksWithState(it) }
         updatePlaybackState()
@@ -1519,6 +1595,7 @@ class IvsPlayerService : Service() {
     }
 
     fun pause(clearPlaybackRequest: Boolean) {
+        endedCheck?.cancel()
         DiagnosticLogger.logPause(
             callingContext = this,
             source = "IvsPlayerService.pause",
@@ -1555,9 +1632,9 @@ class IvsPlayerService : Service() {
     }
 
     fun resetForReload() {
+        cancelLiveRecovery()
         watchPlaybackActive = false
-        cancelBackgroundAudioSaver()
-        backgroundSaverQuality = null
+        clearBackgroundAudioSaver()
         backgroundPlaybackEnabled = false
         playbackRequested = false
         isPaused = false
@@ -1593,8 +1670,7 @@ class IvsPlayerService : Service() {
             engine = "AmazonIVS",
             details = "channel=$channelName state=${player?.state} boundClients=$boundClients background=$backgroundPlaybackEnabled",
         )
-        cancelBackgroundAudioSaver()
-        backgroundSaverQuality = null
+        clearBackgroundAudioSaver()
         watchOwner.clearMetadata()
         clearActiveLiveChannel()
         // Drop the stale URL synchronously so a fragment binding mid-switch can't
@@ -1631,6 +1707,91 @@ class IvsPlayerService : Service() {
         stopSelf()
     }
 
+    private fun retryPlayback(reload: PendingReload) {
+        runPlayerOp("retry") {
+            if (pendingReload !== reload || !canResumePlayback() || isBackgroundEndCheckActive()) return@runPlayerOp
+            pendingReload = null
+            if (currentUrl != reload.url || it.state == Player.State.PLAYING) return@runPlayerOp
+            it.setLiveLowLatencyEnabled(!isLiveRewound)
+            it.setRebufferToLive(!isLiveRewound)
+            if (!usePreloadedSource(it, reload.url)) it.load(Uri.parse(reload.url))
+            it.play()
+        }
+    }
+
+    internal fun handlePlayerError(exception: PlayerException) {
+        if (multiPovDelegate == null) stopKickViewerWatch()
+        if (isPaused || suspendedByFocusLoss) {
+            if (!isLiveRewound) pendingReload = currentUrl?.let(::PendingReload)
+            return
+        }
+        pendingReload = null
+        val isStreamOffline = KickLivePlayback.isIvsStreamOfflineError(
+            exception.code,
+            exception.errorType.name,
+            exception.errorMessage,
+        )
+        val retryUrl = currentUrl
+        val canRetry = canResumePlayback() && !retryUrl.isNullOrBlank() && retryCount < 2
+        if (isStreamOffline || !UsagePing.isNetworkAvailable(this)) {
+            UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
+        } else if (fragmentHandlesRecovery || canRetry) {
+            UsagePing.notePendingPlaybackError(this, KickLivePlayback.ENGINE_IVS, playbackUsageId)
+        } else {
+            UsagePing.notePlaybackError(this, KickLivePlayback.ENGINE_IVS)
+        }
+        DiagnosticLogger.logPause(
+            callingContext = this,
+            source = "IvsPlayerService.onError",
+            reason = "PlayerException code=${exception.code} type=${exception.errorType} source=${exception.source}: ${exception.errorMessage}",
+            isUserInitiated = false,
+            engine = "AmazonIVS",
+            details = "channel=$channelName state=${player?.state} background=$backgroundPlaybackEnabled boundClients=$boundClients retryCount=$retryCount url=$currentUrl",
+            throwable = exception,
+        )
+        playerDebugWarn(
+            "error code=${exception.code} type=${exception.errorType} source=${exception.source} " +
+                "backgroundPlaybackEnabled=$backgroundPlaybackEnabled message=${exception.errorMessage}"
+        )
+        if (!fragmentHandlesRecovery && canRetry) {
+            retryCount += 1
+            val delayMs = 1_000L * retryCount
+            playerDebugLog("onError in background, retrying count=$retryCount in ${delayMs}ms url=$retryUrl")
+            preloadStream(retryUrl)
+            val reload = PendingReload(retryUrl)
+            pendingReload = reload
+            playerHandler.postDelayed({ retryPlayback(reload) }, delayMs)
+            updatePlaybackState()
+            updateNotification()
+        } else {
+            updatePlaybackState(error = true)
+            updateNotification()
+            releasePlaybackLocks()
+            if (!fragmentHandlesRecovery) {
+                // Background playback retries are exhausted — stop cleanly instead of
+                // leaving a dead ERROR-state notification up forever.
+                stopPlaybackForGood()
+            }
+        }
+    }
+
+    internal fun resolveMediaPlaybackState(ivsPlayer: Player, error: Boolean = false): Int = when {
+        multiPovDelegate != null -> {
+            if (multiPovDelegate?.isPlaying() == true) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        }
+        error -> PlaybackState.STATE_ERROR
+        currentUrl == null && !playbackRequested -> PlaybackState.STATE_STOPPED
+        isPaused -> PlaybackState.STATE_PAUSED
+        ivsPlayer.state == Player.State.PLAYING -> PlaybackState.STATE_PLAYING
+        pendingReload != null -> PlaybackState.STATE_BUFFERING
+        ivsPlayer.state == Player.State.BUFFERING -> PlaybackState.STATE_BUFFERING
+        ivsPlayer.state == Player.State.READY && playbackRequested -> PlaybackState.STATE_PLAYING
+        ivsPlayer.state == Player.State.READY -> PlaybackState.STATE_PAUSED
+        ivsPlayer.state == Player.State.ENDED && isBackgroundEndCheckActive() -> PlaybackState.STATE_BUFFERING
+        ivsPlayer.state == Player.State.ENDED || ivsPlayer.state == Player.State.IDLE -> PlaybackState.STATE_STOPPED
+        else -> if (playbackRequested) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+    }
+
     private fun updatePlaybackState(error: Boolean = false) {
         val ivsPlayer = player ?: return
         val live = isLivePlayback()
@@ -1640,20 +1801,7 @@ class IvsPlayerService : Service() {
         } else {
             0L
         }
-        val state = when {
-            multiPovDelegate != null -> {
-                if (multiPovDelegate?.isPlaying() == true) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
-            }
-            error -> PlaybackState.STATE_ERROR
-            currentUrl == null && !playbackRequested -> PlaybackState.STATE_STOPPED
-            isPaused -> PlaybackState.STATE_PAUSED
-            ivsPlayer.state == Player.State.PLAYING -> PlaybackState.STATE_PLAYING
-            ivsPlayer.state == Player.State.BUFFERING -> PlaybackState.STATE_BUFFERING
-            ivsPlayer.state == Player.State.READY && playbackRequested -> PlaybackState.STATE_PLAYING
-            ivsPlayer.state == Player.State.READY -> PlaybackState.STATE_PAUSED
-            ivsPlayer.state == Player.State.ENDED || ivsPlayer.state == Player.State.IDLE -> PlaybackState.STATE_STOPPED
-            else -> if (playbackRequested) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
-        }
+        val state = resolveMediaPlaybackState(ivsPlayer, error)
         val isStopped = state == PlaybackState.STATE_STOPPED
         val seekActions = if (live) 0L else {
             PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or
@@ -1775,7 +1923,12 @@ class IvsPlayerService : Service() {
         val isPlaying = if (multiPovDelegate != null) {
             multiPovDelegate?.isPlaying() == true
         } else {
-            !isPaused && (ivsPlayer.state == Player.State.PLAYING || ivsPlayer.state == Player.State.BUFFERING)
+            !isPaused && (
+                ivsPlayer.state == Player.State.PLAYING ||
+                    ivsPlayer.state == Player.State.BUFFERING ||
+                    pendingReload != null ||
+                    (ivsPlayer.state == Player.State.ENDED && isBackgroundEndCheckActive())
+                )
         }
         val ongoing = isPlaying || multiPovDelegate?.hasAnyPlaying() == true
         val artworkUrl = loadedArtworkUrl
@@ -1785,11 +1938,6 @@ class IvsPlayerService : Service() {
         if (sameMeta && sameState) {
             return
         }
-        lastNotifiedTitle = title
-        lastNotifiedChannel = channelName
-        lastNotifiedPlaying = isPlaying
-        lastNotifiedOngoing = ongoing
-        lastNotifiedArtworkUrl = artworkUrl
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, getString(R.string.notification_playback_channel_id))
         } else {
@@ -1856,7 +2004,14 @@ class IvsPlayerService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            lastNotifiedTitle = title
+            lastNotifiedChannel = channelName
+            lastNotifiedPlaying = isPlaying
+            lastNotifiedOngoing = ongoing
+            lastNotifiedArtworkUrl = artworkUrl
         } catch (e: Exception) {
+            // An ordinary notification does not keep the service alive. Retry promotion on the next update.
+            lastNotifiedPlaying = null
             DiagnosticLogger.w(TAG, "startForeground not allowed from background state", e)
             notificationManager?.notify(NOTIFICATION_ID, notification)
         }
@@ -2032,11 +2187,12 @@ class IvsPlayerService : Service() {
                     if (isDeviceLockedOrScreenOff() && !currentUrl.isNullOrBlank()) {
                         multiPovDelegate?.onPlay()
                     }
-                } else if (isDeviceLockedOrScreenOff() && !currentUrl.isNullOrBlank()) {
+                } else if (playbackRequested && !suspendedByFocusLoss && !currentUrl.isNullOrBlank()) {
                     // Late SCREEN_OFF arrived after onStop paused for "unlocked PiP".
                     // Only resume audio when the device is actually locked/off now.
                     val state = player?.state
-                    if (state != null && state != Player.State.PLAYING && state != Player.State.ENDED) {
+                    val resumable = state != null && state != Player.State.PLAYING && state != Player.State.ENDED
+                    if (resumable && isDeviceLockedOrScreenOff()) {
                         playerDebugLog("late screen-off resume state=$state background=$backgroundPlaybackEnabled")
                         backgroundPlaybackEnabled = true
                         play()
@@ -2059,6 +2215,7 @@ class IvsPlayerService : Service() {
 
     override fun onUnbind(intent: Intent?): Boolean {
         boundClients = (boundClients - 1).coerceAtLeast(0)
+        DiagnosticLogger.i(TAG, "IVS unbind background=$backgroundPlaybackEnabled requested=$playbackRequested state=${player?.state} promoted=${lastNotifiedPlaying != null}")
         // No state change will fire just because the fragment left; re-evaluate the
         // dead-stream watchdog so an already-dead stream cannot ride along unwatched.
         syncDeadStreamWatchdog()

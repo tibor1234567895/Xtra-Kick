@@ -17,6 +17,7 @@ import com.xtrakick.app.util.BackendRequestSigner
 import com.xtrakick.app.util.HttpEngineAvailability
 import com.xtrakick.app.util.HttpEngineUtils
 import com.xtrakick.app.util.NetworkUtils
+import com.xtrakick.app.util.NetworkUtils.boundedString
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 import com.xtrakick.app.util.getByteArrayCronetCallback
 import dagger.Lazy
@@ -263,14 +264,14 @@ class AuthRepository @Inject constructor(
     private suspend fun executeOkHttp(request: Request): String =
         kickAuthOkHttpClient.newCall(request).useCancellable { response ->
             if (response.isSuccessful) {
-                response.body.string()
+                response.body.boundedString(256 * 1024)
             } else {
                 // Keep the body so callers can discriminate a real OAuth grant
                 // rejection ("invalid_grant") from retryable backend failures
                 // ("unauthorized" signature/clock errors).
                 throw KickAuthRequestException.HttpFailure(
                     response.code,
-                    body = runCatching { response.body.string() }.getOrNull(),
+                    body = runCatching { response.body.boundedString(64 * 1024) }.getOrNull(),
                 )
             }
         }

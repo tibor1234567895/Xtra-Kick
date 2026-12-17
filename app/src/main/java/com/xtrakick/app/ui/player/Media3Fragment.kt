@@ -69,7 +69,7 @@ class Media3Fragment : PlayerFragment() {
     private var liveTargetOffsetMs: Long? = null
     private val updateProgressAction = Runnable { if (view != null) updateProgress() }
     private var surfaceHolderCallback: SurfaceHolder.Callback? = null
-    private var surfaceCreated = false
+    private var earlyHandoff = false
     private var vodRecovering = false
     private val showVodBuffering = Runnable { bindingOrNull?.bufferingIndicator?.isVisible = true }
     private val isKickVod: Boolean
@@ -211,15 +211,45 @@ class Media3Fragment : PlayerFragment() {
         return showPlayButton
     }
 
+    override fun onResume() {
+        super.onResume()
+        // A canceled minimize can recreate the surface without another onStart.
+        if (!earlyHandoff) return
+        earlyHandoff = false
+        val controller = player ?: return
+        if (!controller.isConnected) {
+            playerListener = null
+            controllerFuture?.let { MediaController.releaseFuture(it) }
+            connectController()
+            return
+        }
+        setServiceSleepTimer(controller, -1L)
+        restoreForegroundVideo(controller)
+    }
+
+    private fun restoreForegroundVideo(controller: MediaController) {
+        if (viewModel.restoreQuality) {
+            viewModel.restoreQuality = false
+            val target = viewModel.previousQuality ?: viewModel.qualities.keys.firstOrNull { it != AUDIO_ONLY_QUALITY }
+            changeQuality(target)
+        } else if (viewModel.quality != AUDIO_ONLY_QUALITY && viewModel.quality != CHAT_ONLY_QUALITY) {
+            showVideoSurface(controller)
+        }
+    }
+
     override fun onStart() {
         super.onStart()
         screenOffResumeFuture?.let { val _ = runCatching { MediaController.releaseFuture(it) } }
         screenOffResumeFuture = null
 
+        registerSurfaceCallback()
+        connectController()
+    }
+
+    private fun registerSurfaceCallback() {
         surfaceHolderCallback?.let { binding.playerSurface.holder.removeCallback(it) }
         val callback = object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                surfaceCreated = true
                 val controller = player
                 if (controller != null && controller.isConnected && viewModel.quality != AUDIO_ONLY_QUALITY && viewModel.quality != CHAT_ONLY_QUALITY) {
                     if (prefs.getBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true) &&
@@ -241,18 +271,23 @@ class Media3Fragment : PlayerFragment() {
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
-                surfaceCreated = false
                 val controller = player
                 if (controller != null && controller.isConnected) {
-                    if (shouldContinuePlaybackInBackground() && prefs.getBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true)) {
-                        if (viewModel.quality != AUDIO_ONLY_QUALITY) {
-                            viewModel.restoreQuality = true
-                            viewModel.previousQuality = viewModel.quality
-                            viewModel.quality = AUDIO_ONLY_QUALITY
+                    val leavingForeground = !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    if (leavingForeground && viewModel.quality != CHAT_ONLY_QUALITY && shouldContinuePlaybackInBackground()) {
+                        earlyHandoff = true
+                        // The activity still owns the timer until onStop. Only hand off decoder recovery here.
+                        setServiceSleepTimer(controller, 0L)
+                        if (prefs.getBoolean(AppConstants.PLAYER_DISABLE_BACKGROUND_VIDEO, true)) {
+                            if (viewModel.quality != AUDIO_ONLY_QUALITY) {
+                                viewModel.restoreQuality = true
+                                viewModel.previousQuality = viewModel.quality
+                                viewModel.quality = AUDIO_ONLY_QUALITY
+                            }
+                            controller.trackSelectionParameters = controller.trackSelectionParameters.buildUpon().apply {
+                                setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, true)
+                            }.build()
                         }
-                        controller.trackSelectionParameters = controller.trackSelectionParameters.buildUpon().apply {
-                            setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_VIDEO, true)
-                        }.build()
                     }
                     controller.clearVideoSurface()
                 }
@@ -260,10 +295,9 @@ class Media3Fragment : PlayerFragment() {
         }
         binding.playerSurface.holder.addCallback(callback)
         surfaceHolderCallback = callback
-        if (binding.playerSurface.holder.surface?.isValid == true) {
-            surfaceCreated = true
-        }
+    }
 
+    private fun connectController() {
         val future = MediaController.Builder(
             requireContext(),
             SessionToken(
@@ -275,9 +309,6 @@ class Media3Fragment : PlayerFragment() {
         future.addListener({
             if (bindingOrNull == null || controllerFuture !== future || future.isCancelled) return@addListener
             val controller = runCatching { future.get() }.getOrNull() ?: return@addListener
-            if (viewModel.quality != AUDIO_ONLY_QUALITY) {
-                showVideoSurface(controller)
-            }
             val listener = object : Player.Listener {
 
                 override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
@@ -611,24 +642,11 @@ class Media3Fragment : PlayerFragment() {
             }
             controller.addListener(listener)
             playerListener = listener
-            if (viewModel.restoreQuality) {
-                viewModel.restoreQuality = false
-                val targetQuality = viewModel.previousQuality ?: viewModel.qualities.keys.firstOrNull { it != AUDIO_ONLY_QUALITY }
-                changeQuality(targetQuality)
-            }
-            if (viewModel.quality != AUDIO_ONLY_QUALITY && viewModel.quality != CHAT_ONLY_QUALITY) {
-                showVideoSurface(controller)
-            }
+            restoreForegroundVideo(controller)
             val expectedView = bindingOrNull?.root ?: return@addListener
             val expectedController = player ?: return@addListener
             val uiExecutor = ContextCompat.getMainExecutor(requireContext())
-            expectedController.sendCustomCommand(
-                SessionCommand(
-                    PlaybackService.SET_SLEEP_TIMER, bundleOf(
-                        PlaybackService.DURATION to -1L
-                    )
-                ), Bundle.EMPTY
-            ).let { result ->
+            setServiceSleepTimer(expectedController, -1L).let { result ->
                 result.addListener({
                     if (bindingOrNull?.root !== expectedView || player !== expectedController || !isAdded
                         || !viewLifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
@@ -1475,6 +1493,7 @@ class Media3Fragment : PlayerFragment() {
                 if (viewModel.quality != CHAT_ONLY_QUALITY) {
                     savePosition()
                 }
+                handOffToService(player)
                 if (viewModel.quality != AUDIO_ONLY_QUALITY) {
                     viewModel.restoreQuality = true
                     viewModel.previousQuality = viewModel.quality
@@ -1487,18 +1506,12 @@ class Media3Fragment : PlayerFragment() {
                         binding.playerSurface.visibility = View.GONE
                     }
                 }
-                player.sendCustomCommand(
-                    SessionCommand(
-                        PlaybackService.SET_SLEEP_TIMER, bundleOf(
-                            PlaybackService.DURATION to ((activity as? MainActivity)?.getSleepTimerTimeLeft() ?: 0)
-                        )
-                    ), Bundle.EMPTY
-                )
             }
         }
         playerListener?.let { player?.removeListener(it) }
         playerListener = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
     }
 
     override fun downloadVideo() {
@@ -1570,7 +1583,20 @@ class Media3Fragment : PlayerFragment() {
         context?.let { PlaybackService.stopService(it) }
     }
 
+    private fun handOffToService(controller: MediaController) {
+        // The service owns decoder recovery once the UI starts detaching video.
+        val duration = (activity as? MainActivity)?.getSleepTimerTimeLeft() ?: 0L
+        setServiceSleepTimer(controller, duration.coerceAtLeast(0L))
+    }
+
+    private fun setServiceSleepTimer(controller: MediaController, duration: Long) =
+        controller.sendCustomCommand(
+            SessionCommand(PlaybackService.SET_SLEEP_TIMER, bundleOf(PlaybackService.DURATION to duration)),
+            Bundle.EMPTY,
+        )
+
     override fun onStop() {
+        earlyHandoff = false
         bindingOrNull?.bufferingIndicator?.removeCallbacks(showVodBuffering)
         vodRecovering = false
         super.onStop()
@@ -1597,6 +1623,7 @@ class Media3Fragment : PlayerFragment() {
                             Bundle.EMPTY,
                         )
                     }
+                    handOffToService(player)
                     if (player.playWhenReady && viewModel.quality != AUDIO_ONLY_QUALITY) {
                         viewModel.restoreQuality = true
                         viewModel.previousQuality = viewModel.quality
@@ -1618,6 +1645,7 @@ class Media3Fragment : PlayerFragment() {
                         details = "resume=${viewModel.resume} locked=${isScreenLockedOrOff()} pip=${activity?.isInPictureInPictureMode} channel=${arguments?.getString(KEY_CHANNEL_LOGIN)}",
                     )
                     player.pause()
+                    handOffToService(player)
                     if (viewModel.resume) {
                         lastBackgroundPauseAtMs = 0L
                         noteBackgroundPause()
@@ -1631,19 +1659,13 @@ class Media3Fragment : PlayerFragment() {
                 // Detach the video surface before the UI view's native window/Surface is destroyed by the system
                 player.clearVideoSurface()
                 binding.playerSurface.visibility = View.GONE
-                player.sendCustomCommand(
-                    SessionCommand(
-                        PlaybackService.SET_SLEEP_TIMER, bundleOf(
-                            PlaybackService.DURATION to ((activity as? MainActivity)?.getSleepTimerTimeLeft() ?: 0)
-                        )
-                    ), Bundle.EMPTY
-                )
             }
         }
         binding.playerControls.root.removeCallbacks(updateProgressAction)
         playerListener?.let { player?.removeListener(it) }
         playerListener = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
         surfaceHolderCallback?.let { binding.playerSurface.holder.removeCallback(it) }
         surfaceHolderCallback = null
         clearPipDismissState()

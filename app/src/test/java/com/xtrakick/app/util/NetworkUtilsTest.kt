@@ -5,6 +5,8 @@ import android.net.http.HeaderBlock
 import android.net.http.UrlResponseInfo as HttpEngineUrlResponseInfo
 import android.os.Build
 import com.xtrakick.app.di.AppModule
+import com.xtrakick.app.util.NetworkUtils.boundedBytes
+import com.xtrakick.app.util.NetworkUtils.boundedString
 import com.xtrakick.app.util.NetworkUtils.useCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +17,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody.Companion.asResponseBody
+import okio.Buffer
+import okio.buffer
 import org.chromium.net.UrlRequest as CronetUrlRequest
 import org.chromium.net.UrlResponseInfo as CronetUrlResponseInfo
 import org.junit.Assert.assertArrayEquals
@@ -42,6 +47,106 @@ import kotlin.coroutines.resumeWithException
 @Config(application = Application::class)
 @RunWith(RobolectricTestRunner::class)
 class NetworkUtilsTest {
+    @Test
+    fun okHttpBoundsDecodedResponsesEvenWithoutContentLength() {
+        val exact = Buffer().writeUtf8("abcd").asResponseBody()
+        assertArrayEquals("abcd".toByteArray(), exact.boundedBytes(4))
+        val chunked = Buffer().writeUtf8("abcde").asResponseBody()
+        org.junit.Assert.assertThrows(IOException::class.java) { chunked.boundedString(4) }
+        val oversized = Buffer().asResponseBody(contentLength = 100L)
+        org.junit.Assert.assertThrows(IOException::class.java) { oversized.boundedBytes(4) }
+        assertEquals("abcd", Buffer().writeUtf8("\uFEFFabcd").asResponseBody().boundedString(7))
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            Buffer().writeUtf8("a").asResponseBody().boundedBytes(-1)
+        }
+    }
+
+    @Test
+    fun boundedResponseInterceptorRejectsOversizedHeaderAndStream() {
+        val client = OkHttpClient.Builder()
+            .addInterceptor(NetworkUtils.boundedResponseInterceptor(4))
+            .addInterceptor { chain ->
+                val body = when (chain.request().url.encodedPath) {
+                    "/header" -> Buffer().writeUtf8("ab").asResponseBody(contentLength = 10L)
+                    "/stream" -> Buffer().writeUtf8("abcde").asResponseBody(contentLength = -1L)
+                    else -> Buffer().writeUtf8("abcd").asResponseBody(contentLength = -1L)
+                }
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body)
+                    .build()
+            }
+            .build()
+
+        client.newCall(Request.Builder().url("https://example.invalid/ok").build()).execute().use {
+            assertEquals("abcd", it.body.string())
+        }
+        org.junit.Assert.assertThrows(IOException::class.java) {
+            client.newCall(Request.Builder().url("https://example.invalid/header").build()).execute().close()
+        }
+        client.newCall(Request.Builder().url("https://example.invalid/stream").build()).execute().use { resp ->
+            org.junit.Assert.assertThrows(IOException::class.java) { resp.body.string() }
+        }
+    }
+
+    @Test
+    fun gzipExpandedResponsesAreRejectedAndClosedByBoundedReadsAndInterceptor() {
+        val expanded = "a".repeat(256)
+        val compressed = java.io.ByteArrayOutputStream().apply {
+            java.util.zip.GZIPOutputStream(this).use { it.write(expanded.toByteArray()) }
+        }.toByteArray()
+        assertTrue(compressed.size < 64)
+
+        var closed = false
+        val trackedGzipBody = object : okhttp3.ResponseBody() {
+            private val gzipSource = okio.GzipSource(Buffer().write(compressed)).buffer()
+            override fun contentType() = null
+            override fun contentLength(): Long = -1L
+            override fun source(): okio.BufferedSource = gzipSource
+            override fun close() {
+                closed = true
+                super.close()
+            }
+        }
+        org.junit.Assert.assertThrows(IOException::class.java) { trackedGzipBody.boundedString(64) }
+        assertTrue(closed)
+
+        ServerSocket(0).use { server ->
+            val peer = thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    val reader = socket.getInputStream().bufferedReader()
+                    while (!reader.readLine().isNullOrEmpty()) { }
+                    val out = socket.getOutputStream()
+                    out.write(
+                        (
+                            "HTTP/1.1 200 OK\r\n" +
+                                "Content-Encoding: gzip\r\n" +
+                                "Content-Length: ${compressed.size}\r\n" +
+                                "Connection: close\r\n\r\n"
+                            ).toByteArray()
+                    )
+                    out.write(compressed)
+                    out.flush()
+                }
+            }
+            val client = OkHttpClient.Builder()
+                .addInterceptor(NetworkUtils.boundedResponseInterceptor(64))
+                .build()
+            try {
+                client.newCall(Request.Builder().url("http://127.0.0.1:${server.localPort}/gzip").build()).execute().use { resp ->
+                    org.junit.Assert.assertThrows(IOException::class.java) { resp.body.string() }
+                }
+            } finally {
+                client.dispatcher.executorService.shutdownNow()
+                client.connectionPool.evictAll()
+                peer.join(2_000)
+            }
+        }
+    }
+
     @Test
     fun downloadDeadlineCancelsTheConcreteRequest() = runBlocking {
         var cancellations = 0

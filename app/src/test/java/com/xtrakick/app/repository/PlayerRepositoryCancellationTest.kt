@@ -149,6 +149,36 @@ class PlayerRepositoryCancellationTest {
         }
     }
 
+    @Test
+    fun stvMemoryCacheEvictsLeastRecentlyUsedAndTracksReplacedChars() = runBlocking {
+        val client = OkHttpClient.Builder().build()
+        withRepository(client) { repository ->
+            repository.stvCacheMaxChars = 20
+            repository.putStvMemoryCache("a", "{\"v\":12345}", nowMs = 100L) // 11 chars
+            repository.putStvMemoryCache("b", "{\"v\":67890}", nowMs = 100L) // 11 chars -> evicts "a"
+            assertEquals(null, repository.getStvMemoryCache("a", ttlMs = 1_000L, nowMs = 101L))
+            assertEquals("{\"v\":67890}", repository.getStvMemoryCache("b", ttlMs = 1_000L, nowMs = 101L))
+            assertEquals(11, repository.stvResponseMemoryCacheChars)
+
+            repository.putStvMemoryCache("b", "{\"v\":1}", nowMs = 102L) // replaces 11 -> 7 chars
+            assertEquals(7, repository.stvResponseMemoryCacheChars)
+
+            repository.clearStvMemoryCache()
+            assertEquals(0, repository.stvResponseMemoryCacheChars)
+        }
+    }
+
+    @Test
+    fun readCachedEmoteResponseRejectsCorruptDeflateData() = runBlocking {
+        val client = OkHttpClient.Builder().build()
+        withRepository(client) { repository ->
+            val dir = java.io.File(RuntimeEnvironment.getApplication().cacheDir, "emote_responses")
+            dir.mkdirs()
+            java.io.File(dir, "corrupt.stv").writeBytes(byteArrayOf(0x01, 0x02, 0x03, 0x04))
+            assertEquals(null, repository.readCachedEmoteResponse("corrupt.stv"))
+        }
+    }
+
     private suspend fun <T> withRepository(
         client: OkHttpClient,
         httpEngine: dagger.Lazy<android.net.http.HttpEngine>? = null,

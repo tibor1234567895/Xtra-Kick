@@ -560,6 +560,54 @@ class PlaybackServiceSafetyTest {
         assertNull(resolveLiveVodPositionMs(startedAtMs = startedAt, isLiveRewound = true, rewoundPositionMs = null))
     }
 
+    @Test
+    fun pausedBackgroundBehindLiveWindowErrorDoesNotAutoResume() {
+        val service = Robolectric.buildService(PlaybackService::class.java).get()
+        val context = RuntimeEnvironment.getApplication()
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+            val client = okhttp3.OkHttpClient.Builder().addInterceptor { error("Unexpected network") }.build()
+            val auth = com.xtrakick.app.repository.AuthRepository(null, null, executor, client, json)
+            val kick = com.xtrakick.app.repository.KickRepository(
+                context, client, null, executor, json, auth,
+                com.xtrakick.app.repository.KickOfficialApiClient(context, client, json),
+            )
+            service.kickRepository = kick
+            service.rewardsRepository = com.xtrakick.app.repository.KickRewardsRepository(kick, json)
+            ReflectionHelpers.setField(service, "background", true)
+            var prepared = 0
+            var playWhenReadyState = false
+            val player = object : SimpleBasePlayer(Looper.getMainLooper()) {
+                override fun handlePrepare(): ListenableFuture<*> {
+                    prepared += 1
+                    return Futures.immediateVoidFuture()
+                }
+
+                override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+                    playWhenReadyState = playWhenReady
+                    return Futures.immediateVoidFuture()
+                }
+
+                override fun getState(): State = State.Builder()
+                    .setAvailableCommands(Player.Commands.Builder().addAllCommands().build())
+                    .setPlayWhenReady(playWhenReadyState, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+                    .build()
+            }
+            val error = androidx.media3.common.PlaybackException(
+                "behind live window",
+                androidx.media3.exoplayer.source.BehindLiveWindowException(),
+                androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
+            )
+            service.handlePlayerError(player, error)
+            org.robolectric.Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(playWhenReadyState)
+            assertEquals(0, prepared)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     private class MockButtonPlayer(val live: Boolean) : SimpleBasePlayer(Looper.getMainLooper()) {
         val seeks = mutableListOf<Long>()
 

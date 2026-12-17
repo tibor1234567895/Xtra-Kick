@@ -28,8 +28,15 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.ensureActive
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.internal.closeQuietly
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.buffer
 import org.chromium.net.CronetEngine
 import org.chromium.net.CronetException
 import org.chromium.net.UrlRequest as CronetUrlRequest
@@ -154,6 +161,57 @@ object NetworkUtils {
     internal const val DEFAULT_MAX_IN_MEMORY_BYTES = 16 * 1024 * 1024
     internal const val INITIAL_BUFFER_CAP_BYTES = 256 * 1024
     private val CANCELED_OOM_FALLBACK = IOException("The request was canceled!")
+
+    internal fun ResponseBody.boundedBytes(maxBytes: Int = DEFAULT_MAX_IN_MEMORY_BYTES): ByteArray =
+        readBounded(maxBytes) { bytes() }
+
+    internal fun ResponseBody.boundedString(maxBytes: Int = DEFAULT_MAX_IN_MEMORY_BYTES): String =
+        readBounded(maxBytes) { string() }
+
+    private inline fun <T> ResponseBody.readBounded(maxBytes: Int, read: ResponseBody.() -> T): T = use {
+        require(maxBytes >= 0) { "maxBytes must be non-negative: $maxBytes" }
+        try {
+            // request() buffers without consuming, including decoded gzip and chunked responses.
+            if (contentLength() > maxBytes || source().request(maxBytes.toLong() + 1)) {
+                throw IOException("Response body exceeds max in-memory size ($maxBytes bytes)")
+            }
+            read()
+        } catch (oom: OutOfMemoryError) {
+            throw IOException("Response body exceeded available memory ($maxBytes bytes)", oom)
+        }
+    }
+
+    internal fun boundedResponseInterceptor(maxBytes: Int): Interceptor {
+        require(maxBytes >= 0) { "maxBytes must be non-negative: $maxBytes" }
+        return Interceptor { chain ->
+            val response = chain.proceed(chain.request())
+            val body = response.body
+            if (body.contentLength() > maxBytes) {
+                response.close()
+                throw IOException("Response body exceeds max in-memory size ($maxBytes bytes)")
+            }
+            val limitedSource = object : ForwardingSource(body.source()) {
+                private var totalRead = 0L
+
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    val read = super.read(sink, byteCount)
+                    if (read > 0L) {
+                        totalRead += read
+                        if (totalRead > maxBytes) {
+                            throw IOException("Response body exceeds max in-memory size ($maxBytes bytes)")
+                        }
+                    }
+                    return read
+                }
+            }.buffer()
+            val boundedBody = object : ResponseBody() {
+                override fun contentType(): MediaType? = body.contentType()
+                override fun contentLength(): Long = body.contentLength()
+                override fun source(): BufferedSource = limitedSource
+            }
+            response.newBuilder().body(boundedBody).build()
+        }
+    }
 
     private class ExposedByteArrayOutputStream(initialCapacity: Int) : ByteArrayOutputStream(initialCapacity) {
         fun toByteArrayNoCopyIfExact(): ByteArray = when {
@@ -451,7 +509,7 @@ object NetworkUtils {
         }
         return withTimeout(DEFAULT_TIMEOUT_MS) {
             okHttp.newCall(Request.Builder().url(url).build()).useCancellable { response ->
-                response.code to response.body.bytes()
+                response.code to response.body.boundedBytes()
             }
         }
     }

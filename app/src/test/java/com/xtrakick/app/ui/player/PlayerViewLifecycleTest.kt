@@ -42,6 +42,17 @@ import java.util.concurrent.TimeUnit
 @Config(application = Application::class)
 class PlayerViewLifecycleTest {
     @Test
+    @Config(sdk = [28])
+    fun playerControlsInflateWithFocusableBackgroundsOnPie() {
+        val context = playerBinding().root.context
+        val background = requireNotNull(context.getDrawable(R.drawable.tv_control_focus))
+        assertTrue(background.isStateful)
+        assertTrue(background.setState(intArrayOf(android.R.attr.state_focused)))
+        assertTrue(background.setState(intArrayOf(android.R.attr.state_focused, android.R.attr.state_pressed)))
+        assertTrue(background.setState(intArrayOf()))
+    }
+
+    @Test
     @Config(shadows = [DeferredPixelCopy::class, ValidSurface::class, CaptureSurfaceView::class])
     fun oldFreezeFrameCannotReplaceANewerCaptureOrClearItsPendingState() {
         for (recreate in listOf(false, true)) {
