@@ -38,10 +38,18 @@ jobs:
   android:
     needs: scope
     if: needs.scope.outputs.level != 'docs'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - check: tests
+            tasks: :app:testDebugUnitTest
+          - check: analysis
+            tasks: :app:lintDebug :qa:lintDebug :app:detekt
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     concurrency:
-      group: android-checks-${{ github.event_name }}-${{ github.ref }}
+      group: android-checks-${{ matrix.check }}-${{ github.event_name }}-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
     steps:
       - name: Checkout sources
@@ -61,10 +69,11 @@ jobs:
       - name: Ensure Android SDK platform is installed
         run: test -f "$ANDROID_HOME/platforms/android-37.1/android.jar" || sdkmanager 'platforms;android-37.1'
       - name: Run Gradle script tests
+        if: matrix.check == 'tests'
         run: python3 -B -m unittest discover -s gradle
-      - name: Run Android unit tests, lint, and detekt
+      - name: Run Android ${{ matrix.check }}
         timeout-minutes: 20
-        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :qa:lintDebug :app:detekt --build-cache
+        run: ./gradlew ${{ matrix.tasks }} --build-cache
 
   compatibility:
     needs: scope

@@ -106,7 +106,11 @@ class ChannelPanelAdapter(
                     }
                     if (item.description != null) {
                         description.visibility = View.VISIBLE
-                        markwon.setMarkdown(description, item.description)
+                        try {
+                            markwon.setMarkdown(description, item.description)
+                        } catch (_: ClassCastException) {
+                            description.text = item.description
+                        }
                     } else {
                         description.visibility = View.GONE
                     }

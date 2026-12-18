@@ -12,6 +12,7 @@ from emulator_test import (
     NATIVE_LIBRARIES,
     TEST_PACKAGE,
     TestFailure,
+    TransientFailure,
     apk_version,
     app_crash_log,
     app_events,
@@ -250,6 +251,24 @@ class InstrumentationResultTest(unittest.TestCase):
             operations = [args[3] for args in commands if args[0] == command]
             self.assertEqual(operations, ["-N", "-A", "-A", "-I", "-D", "-F", "-X"])
 
+    def test_airplane_mode_restored_after_failure(self):
+        from contextlib import ExitStack
+        for sdk, initial, expected in (("35", "0", ["enable", "disable"]), ("36", "0", ["enable", "disable"]),
+                                       ("37", "0", ["enable", "disable"]), ("37", "1", []), ("34", "0", [])):
+            emulator = Emulator("adb", "emulator-5554")
+            emulator.configuration["ro.build.version.sdk"] = sdk
+            commands = []
+
+            def shell(*args, timeout=30):
+                if args[:3] == ("cmd", "connectivity", "airplane-mode"):
+                    commands.append(args[3])
+                return result("0" if args == ("id", "-u") else initial)
+
+            with patch.object(emulator, "shell", side_effect=shell), self.assertRaises(RuntimeError), ExitStack() as cleanup:
+                emulator.go_offline(cleanup)
+                raise RuntimeError("interrupted test")
+            self.assertEqual(commands, expected)
+
     def test_pidof_can_include_a_zombie_after_force_stop(self):
         emulator = Emulator("adb", "emulator-5554")
         with patch.object(emulator, "shell", side_effect=[
@@ -394,6 +413,49 @@ class InstrumentationResultTest(unittest.TestCase):
             instrumentation_count(result("INSTRUMENTATION_RESULT: shortMsg=Process crashed."))
         with self.assertRaises(InfrastructureFailure):
             instrumentation_count(result("INSTRUMENTATION_FAILED: runner missing"))
+
+
+class RetryPolicyTest(unittest.TestCase):
+    def test_disconnect_never_overrides_an_assertion_crash_or_skip(self):
+        for prefix in ("INSTRUMENTATION_STATUS_CODE: -3", "FAILURES!!!", "Process crashed.",
+                       "INSTRUMENTATION_STATUS: stack=java.lang.AssertionError: missing view",
+                       "INSTRUMENTATION_STATUS: stack=\njava.lang.AssertionError"):
+            with self.subTest(prefix=prefix), self.assertRaises(TestFailure):
+                instrumentation_count(result(prefix + "\nadb: device offline", 1))
+        with self.assertRaises(TransientFailure):
+            instrumentation_count(result("adb: device offline", 1))
+
+    def test_incomplete_output_alone_does_not_authorize_a_retry(self):
+        for output in ("", "java.net.SocketException: Connection reset", "INSTRUMENTATION_FAILED: runner"):
+            with self.subTest(output=output), self.assertRaises(InfrastructureFailure) as error:
+                instrumentation_count(result(output, 255))
+            self.assertNotIsInstance(error.exception, TransientFailure)
+
+    def test_connected_timeout_is_a_test_failure(self):
+        emulator = Emulator("adb", "emulator-5554")
+        with patch.object(emulator, "shell", side_effect=subprocess.TimeoutExpired("instrument", 30)), \
+                patch.object(emulator, "adb", return_value=result("device")), self.assertRaises(TestFailure):
+            emulator.instrument("Test", 30)
+
+    def test_retry_marker_requires_positive_evidence(self):
+        for error, events, stack, retry in (
+            (TransientFailure("device offline"), "", "", True),
+            (TransientFailure("device offline"), "am_anr", "", False),
+            (TransientFailure("device offline"), "", "fatal", False),
+            (TransientFailure("device offline"), InfrastructureFailure("no logcat"), "", False),
+            (InfrastructureFailure("missing runner"), "", "", False),
+            (TestFailure("assertion failed"), "", "", False),
+        ):
+            with self.subTest(error=error, events=events, stack=stack), tempfile.TemporaryDirectory() as tmp:
+                emulator = Emulator("adb", "emulator-5554")
+                emulator.started_tests = True
+                emulator.configuration["ro.build.version.sdk"] = "28"
+                with patch.object(emulator, "failure_events", side_effect=[events]), \
+                        patch.object(emulator, "crash_log", return_value=stack), \
+                        patch.object(emulator, "adb", return_value=result("unavailable", 1)):
+                    emulator.record_failure(Path(tmp), error, "repro", include_device=True)
+                self.assertEqual((Path(tmp) / "retryable").exists(), retry)
+                self.assertTrue((Path(tmp) / "reproduce.txt").is_file())
 
 
 class DiagnosticsTest(unittest.TestCase):

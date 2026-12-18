@@ -220,6 +220,12 @@ android {
     if (qaReleaseBuild) {
         sourceSets.getByName("qaRelease").kotlin.directories.add("src/release/java")
     }
+    if (qaEmulatorBuild) {
+        sourceSets.getByName(if (qaReleaseBuild) "qaRelease" else "debug").apply {
+            kotlin.directories.add("src/emulator/java")
+            manifest.srcFile("src/emulator/AndroidManifest.xml")
+        }
+    }
     buildFeatures {
         buildConfig = true
         viewBinding = true

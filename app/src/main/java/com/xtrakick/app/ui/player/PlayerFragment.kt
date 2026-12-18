@@ -23,14 +23,11 @@ import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.text.format.DateFormat
@@ -40,7 +37,6 @@ import android.util.Rational
 import android.util.TypedValue
 import android.view.Display
 import android.view.FocusFinder
-import android.view.PixelCopy
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -748,6 +744,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
     open fun downloadVideo() {}
     open fun close() {
+        clearReturnFrame()
         isVolumeReduced = false
         preMuteVolume = null
     }
@@ -3640,9 +3637,11 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     fun changePlayerMode() {
+        val videoEnabled = canEnterPictureInPicture()
+        if (!videoEnabled && !viewModel.restoreQuality) clearReturnFrame()
         updateChatOnlyLayout()
         with(binding) {
-            if (canEnterPictureInPicture()) {
+            if (videoEnabled) {
                 audioOnlyBadge.isVisible = false
                 if (!controllerHideOnTouch && !controllerIsAnimating && controllerAutoHide && !binding.playerControls.progressBar.isPressed) {
                     playerControls.root.postDelayed(controllerHideAction, 3000)
@@ -4262,6 +4261,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     override fun onResume() {
         super.onResume()
+        if (returnFrame?.showing != true) clearReturnFrame()
         isScreenOff = false
         hasLockedScreenSinceLastPip = false
         (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
@@ -4580,6 +4580,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
+        if (isInPictureInPictureMode) clearReturnFrame()
         hasLockedScreenSinceLastPip = false
         (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
         if (isInPictureInPictureMode) {
@@ -4651,7 +4652,24 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         }
     }
 
+    private var returnFrame: VideoReturnFrame? = null
+
+    protected fun clearReturnFrame() {
+        returnFrame?.clear()
+        returnFrame = null
+    }
+
+    override fun onPause() {
+        super.onPause()
+        clearReturnFrame()
+        val views = bindingOrNull ?: return
+        if (videoType != STREAM || !views.playerSurface.isShown || !canEnterPictureInPicture()) return
+        if (!isPlaybackPlaying() || isGenuinePip() || !shouldContinuePlaybackInBackground()) return
+        returnFrame = VideoReturnFrame(views.playerSurface, views.playerReturnFrame).also { it.capture() }
+    }
+
     override fun onStop() {
+        returnFrame?.onStop()
         super.onStop()
         if (isScreenLockedOrOff()) {
             hasLockedScreenSinceLastPip = true
@@ -4676,55 +4694,32 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     protected var lastPausedTimestampMs: Long = 0L
-    private var freezeFrameBitmap: Bitmap? = null
-    private var isFreezeFrameActive = false
     private var isFreezeFrameCaptureInProgress = false
     private var freezeFrameCaptureGeneration = 0L
 
     protected fun captureFreezeFrame() {
         val binding = _binding ?: return
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val surfaceView = binding.playerSurface
-        val surface = surfaceView.holder.surface
-        if (surface == null || !surface.isValid || surfaceView.width <= 0 || surfaceView.height <= 0) {
-            return
-        }
         if (isFreezeFrameCaptureInProgress) return
         val generation = ++freezeFrameCaptureGeneration
-        isFreezeFrameActive = true
         isFreezeFrameCaptureInProgress = true
-        try {
-            val bitmap = Bitmap.createBitmap(surfaceView.width, surfaceView.height, Bitmap.Config.ARGB_8888)
-            PixelCopy.request(
-                surfaceView,
-                bitmap,
-                { copyResult ->
-                    if (_binding !== binding || generation != freezeFrameCaptureGeneration) return@request
-                    isFreezeFrameCaptureInProgress = false
-                    if (copyResult == PixelCopy.SUCCESS && isFreezeFrameActive) {
-                        freezeFrameBitmap = bitmap
-                        binding.playerFreezeFrame.setImageBitmap(bitmap)
-                        binding.playerFreezeFrame.isVisible = true
-                    }
-                },
-                Handler(Looper.getMainLooper())
-            )
-        } catch (_: Exception) {
+        binding.playerSurface.copyVideoFrame { _, bitmap ->
+            if (_binding !== binding || generation != freezeFrameCaptureGeneration) return@copyVideoFrame
             isFreezeFrameCaptureInProgress = false
-            // Ignore capture failures (e.g. OOM or invalid surface during transition)
+            if (bitmap != null) {
+                binding.playerFreezeFrame.setImageBitmap(bitmap)
+                binding.playerFreezeFrame.isVisible = true
+            }
         }
     }
 
     protected fun clearFreezeFrame() {
         freezeFrameCaptureGeneration++
-        isFreezeFrameActive = false
         isFreezeFrameCaptureInProgress = false
         lastPausedTimestampMs = 0L
         _binding?.let { b ->
             b.playerFreezeFrame.isVisible = false
             b.playerFreezeFrame.setImageDrawable(null)
         }
-        freezeFrameBitmap = null
     }
 
     protected fun noteStreamPaused() {
@@ -4742,13 +4737,14 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         listOf(
             binding.aspectRatioFrameLayout,
             binding.playerSurface,
+            binding.playerReturnFrame,
             binding.playerTexture,
             binding.playerFreezeFrame
         ).forEach { view ->
             if (view == zoomView) return@forEach
             view.pivotX = 0f
             view.pivotY = 0f
-            if (zoomView == binding.playerSurface && view == binding.playerFreezeFrame) {
+            if (zoomView == binding.playerSurface && (view == binding.playerFreezeFrame || view == binding.playerReturnFrame)) {
                 view.scaleX = scale
                 view.scaleY = scale
                 view.translationX = translationX
@@ -5458,7 +5454,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     override fun onStart() {
         super.onStart()
-        if (activity?.isInPictureInPictureMode != true) {
+        val inPip = activity?.isInPictureInPictureMode == true
+        if (inPip) clearReturnFrame() else returnFrame?.showUntilVideoReturns()
+        if (!inPip) {
             hasLockedScreenSinceLastPip = false
             (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
             clearPipDismissState()
@@ -5511,6 +5509,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onDestroyView() {
+        clearReturnFrame()
         val now = SystemClock.uptimeMillis()
         val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
         controllerTapDetector?.onTouchEvent(cancel)

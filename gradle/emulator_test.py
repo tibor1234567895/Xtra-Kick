@@ -42,6 +42,10 @@ class InfrastructureFailure(Exception):
     pass
 
 
+class TransientFailure(InfrastructureFailure):
+    """A fresh emulator may recover from a boot or ADB transport failure."""
+
+
 class TestFailure(Exception):
     pass
 
@@ -63,9 +67,10 @@ def redacted(output):
                   r"\1<redacted>", output)
 
 
-def checked(result, operation):
+def checked(result, operation, *, adb=True):
     if result.returncode != 0:
-        raise InfrastructureFailure(f"{operation} failed: {redacted(decoded(result.stdout))[:500]}")
+        failure = TransientFailure if adb and is_transient_adb_failure(result) else InfrastructureFailure
+        raise failure(f"{operation} failed: {redacted(decoded(result.stdout))[:500]}")
     return decoded(result.stdout).strip()
 
 
@@ -86,7 +91,7 @@ def version_tool(executable):
 def apk_version(aapt2, path, package, require_native=False):
     if not path.is_file():
         raise InfrastructureFailure(f"Missing APK: {path.name}")
-    output = checked(run([aapt2, "dump", "badging", str(path)]), f"Inspecting {path.name}")
+    output = checked(run([aapt2, "dump", "badging", str(path)]), f"Inspecting {path.name}", adb=False)
     info = re.search(r"^package: name='([^']+)' versionCode='(\d*)'", output, re.MULTILINE)
     if not info or info[1] != package:
         raise InfrastructureFailure(f"{path.name} must have package {package}.")
@@ -169,18 +174,30 @@ def instrumentation_failure_summary(output):
     return redacted("; ".join(failures))[:240]
 
 
-def instrumentation_count(result):
-    output = decoded(result.stdout)
+def check_test_failures(output):
     codes = list(map(int, re.findall(r"^INSTRUMENTATION_STATUS_CODE: (-?\d+)\s*$", output, re.MULTILINE)))
-    finished = re.findall(r"^INSTRUMENTATION_CODE: (-?\d+)\s*$", output, re.MULTILINE)
     if re.search(r"Process (?:crashed|died)", output, re.IGNORECASE):
         raise TestFailure("The app process crashed or died during instrumentation.")
-    if any(code < 0 for code in codes) or "FAILURES!!!" in output:
+    if (any(code < 0 for code in codes) or "FAILURES!!!" in output
+            or re.search(r"^INSTRUMENTATION_STATUS: stack=[ \t]*(?:\r?\n)?(?!INSTRUMENTATION_)\S",
+                         output, re.MULTILINE)):
         summary = instrumentation_failure_summary(output)
         if summary:
             raise TestFailure(f"Instrumentation reported failed or skipped tests: {summary}")
         raise TestFailure("Instrumentation reported failed or skipped tests.")
+    return codes
+
+
+def instrumentation_count(result):
+    output = decoded(result.stdout)
+    codes = check_test_failures(output)
+    finished = re.findall(r"^INSTRUMENTATION_CODE: (-?\d+)\s*$", output, re.MULTILINE)
     runner_error = re.search(r"^INSTRUMENTATION_(?:FAILED|RESULT: shortMsg)", output, re.MULTILINE)
+    # A bare nonzero exit or a network exception in the test log is not proof of ADB loss.
+    last_line = output.strip().split("\n")[-1]
+    if (result.returncode and not runner_error and last_line.startswith(("adb:", "error:"))
+            and TRANSIENT_ADB_ERROR.search(last_line)):
+        raise TransientFailure("ADB disconnected during instrumentation.")
     if result.returncode or finished != ["-1"] or runner_error:
         raise InfrastructureFailure("Instrumentation did not report normal runner completion.")
     expected_count = re.search(r"\bOK \((\d+) tests?\)", output)
@@ -218,6 +235,7 @@ class Emulator:
         self.configuration = {}
         self.results = []
         self.start = None
+        self.started_tests = False
 
     def adb(self, *args, timeout=30):
         return run([*self.command, *map(str, args)], timeout)
@@ -281,7 +299,7 @@ class Emulator:
         if page_size and self.configuration["device_page_size"] != str(page_size):
             raise InfrastructureFailure(f"Expected page size {page_size}, found {self.configuration['device_page_size']}.")
         if self.read("getprop", "sys.boot_completed") != "1":
-            raise InfrastructureFailure("Emulator has not completed boot.")
+            raise TransientFailure("Emulator has not completed boot.")
         self.start = self.read("date", "+%m-%d %H:%M:%S.000")
 
     def cleanup(self, command, *args):
@@ -294,13 +312,12 @@ class Emulator:
 
     def go_offline(self, cleanup):
         if self.read("id", "-u") != "0":
-            last_error = None
-            not_rootable = False
             for attempt in range(3):
+                failure = InfrastructureFailure
                 try:
                     root = self.adb("root")
                 except subprocess.TimeoutExpired:
-                    not_rootable = False
+                    failure = TransientFailure
                     last_error = "ADB timed out switching adbd to root."
                 else:
                     if root.returncode == 0:
@@ -309,26 +326,28 @@ class Emulator:
                             try:
                                 uid = self.read("id", "-u")
                             except (InfrastructureFailure, subprocess.TimeoutExpired) as error:
-                                not_rootable = False
+                                if isinstance(error, (TransientFailure, subprocess.TimeoutExpired)):
+                                    failure = TransientFailure
                                 last_error = str(error)
                             else:
                                 if uid == "0":
                                     break
-                                not_rootable = True
                                 last_error = None
                         else:
-                            not_rootable = False
+                            if wait.returncode == 124 or is_transient_adb_failure(wait):
+                                failure = TransientFailure
                             last_error = decoded(wait.stdout).strip()
                     else:
-                        not_rootable = False
+                        if is_transient_adb_failure(root):
+                            failure = TransientFailure
                         last_error = decoded(root.stdout).strip()
                 if attempt < 2:
                     time.sleep(2)
                     self.wait_for_device(timeout=30)
             else:
-                if not_rootable:
+                if last_error is None:
                     raise InfrastructureFailure("A rootable AOSP or Google APIs image is required for network isolation.")
-                raise InfrastructureFailure(f"Rooting disposable emulator failed: {redacted(last_error or '')[:500]}")
+                raise failure(f"Rooting disposable emulator failed: {redacted(last_error)[:500]}")
             cleanup.callback(self.cleanup, self.adb, "unroot")
         # Suppress Android's first-time fullscreen "Viewing full screen / GOT IT" overlay.
         self.shell("settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
@@ -346,13 +365,18 @@ class Emulator:
             restore = "enable" if old_value in ("1", "2") else "disable"
             cleanup.callback(self.cleanup, self.shell, "svc", radio, restore)
             self.read("svc", radio, "disable")
+        # A freshly wiped guest can regain an active network during radio startup.
+        if (int(self.configuration.get("ro.build.version.sdk", 0)) >= 35
+                and self.read("settings", "get", "global", "airplane_mode_on") != "1"):
+            cleanup.callback(self.cleanup, self.shell, "cmd", "connectivity", "airplane-mode", "disable")
+            self.read("cmd", "connectivity", "airplane-mode", "enable")
         self.configuration["network"] = "Wi-Fi and cellular disabled, non-loopback egress rejected"
 
     def ensure_clean(self, package):
         path = self.shell_with_retry("pm", "path", package)
         output = decoded(path.stdout)
         if path.returncode != 0 and is_transient_adb_failure(path):
-            raise InfrastructureFailure(f"pm path {package} failed: {redacted(output)[:500]}")
+            raise TransientFailure(f"pm path {package} failed: {redacted(output)[:500]}")
         if "package:" in output:
             raise InfrastructureFailure(f"{package} is already installed. Use a clean disposable emulator.")
 
@@ -370,7 +394,7 @@ class Emulator:
                     self.wait_for_device(timeout=30)
                     continue
                 self.results.append(("install " + path.name, "ADB install timed out."))
-                raise InfrastructureFailure(f"ADB timed out installing {path.name}.")
+                raise TransientFailure(f"ADB timed out installing {path.name}.")
             output = decoded(result.stdout)
             if not result.returncode and "Success" in output.splitlines():
                 break
@@ -386,13 +410,15 @@ class Emulator:
                 self.wait_for_device(timeout=30)
                 continue
             self.results.append(("install " + path.name, output))
-            raise InfrastructureFailure(f"ADB could not install {path.name}.")
+            failure = TransientFailure if is_transient_adb_failure(result) else InfrastructureFailure
+            raise failure(f"ADB could not install {path.name}.")
         info = self.read("dumpsys", "package", package)
         if not re.search(rf"\bversionCode={version}\b", info):
             raise InfrastructureFailure(f"Installed {package} does not show expected version code {version}.")
         print(f"Installed {package} version code {version}.", flush=True)
 
     def instrument(self, test, timeout, **extras):
+        self.started_tests = True
         args = ["am", "instrument", "-w", "-r", "-e", "class", test]
         for key, value in extras.items():
             args.extend(("-e", key, str(value)))
@@ -400,9 +426,10 @@ class Emulator:
             result = self.shell(*args, TEST_RUNNER, timeout=timeout)
         except subprocess.TimeoutExpired as error:
             self.results.append((test, decoded(error.stdout or b"")))
-            if self.adb("get-state").stdout.strip() == b"device":
-                raise TestFailure(f"{test} timed out after {timeout}s on a connected device.") from error
-            raise InfrastructureFailure(f"ADB disconnected while running {test}.") from error
+            check_test_failures(self.results[-1][1])
+            if is_transient_adb_failure(self.adb("get-state")):
+                raise TransientFailure(f"ADB disconnected while running {test}.") from error
+            raise TestFailure(f"{test} timed out after {timeout}s.") from error
         self.results.append((test, decoded(result.stdout)))
         count = instrumentation_count(result)
         print(f"{test}: {count} passed", flush=True)
@@ -414,9 +441,9 @@ class Emulator:
             result = self.shell("am", "start", "-W", "-n", ACTIVITY, timeout=45)
         except subprocess.TimeoutExpired as error:
             self.results.append((stage, decoded(error.stdout or b"")))
-            if self.adb("get-state").stdout.strip() == b"device":
-                raise TestFailure(f"Launcher Activity did not respond within 45 seconds at {stage}.") from error
-            raise InfrastructureFailure(f"ADB disconnected at {stage}.") from error
+            if is_transient_adb_failure(self.adb("get-state")):
+                raise TransientFailure(f"ADB disconnected at {stage}.") from error
+            raise TestFailure(f"Launcher Activity did not respond within 45 seconds at {stage}.") from error
         output = decoded(result.stdout)
         self.results.append((stage, output))
         if result.returncode or not re.search(r"^Status: ok\s*$", output, re.MULTILINE):
@@ -486,6 +513,20 @@ class Emulator:
             return ""
         return app_crash_log(self.read("logcat", "-b", "crash", "-d", "-v", "brief", "-T", self.start))
 
+    def record_failure(self, directory, error, repro, include_device):
+        kind = "test failure" if isinstance(error, TestFailure) else "infrastructure failure"
+        # Filesystem/transport exceptions may contain local account or installation paths.
+        reason = (f"{type(error).__name__} while running the emulator harness."
+                  if isinstance(error, (OSError, subprocess.TimeoutExpired)) else redacted(str(error)))
+        print(f"{kind}: {reason}", file=sys.stderr, flush=True)
+        try:
+            clean = self.diagnostics(directory, f"{kind}: {reason}",
+                                     "Use a fresh emulator and substitute the APK paths.\n" + repro, include_device)
+            if isinstance(error, TransientFailure) and clean:
+                (directory / "retryable").write_text("Transient emulator failure\n", encoding="utf-8")
+        except OSError:
+            print("Could not write failure diagnostics.", file=sys.stderr)
+
     def diagnostics(self, directory, reason, repro, include_device):
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -499,18 +540,21 @@ class Emulator:
         save("instrumentation.txt", "\n\n".join(f"### {name}\n{out}" for name, out in self.results))
         save("device.txt", "\n".join(f"{key}={val}" for key, val in self.configuration.items()))
         if not include_device:
-            return
-        commands = {
-            "crash-anr-events.txt": self.failure_events,
-            "crash-stack.txt": self.crash_log,
-        }
-        if int(self.configuration["ro.build.version.sdk"]) >= 30:
-            commands["app-exit-info.txt"] = lambda: self.read("dumpsys", "activity", "exit-info", APP_PACKAGE)
-        for filename, reader in commands.items():
+            return True
+        def capture(filename, reader):
             try:
-                save(filename, reader() or "No entries for the QA package.\n")
+                evidence = reader()
+                save(filename, evidence or "No entries for the QA package.\n")
+                return not evidence
             except (InfrastructureFailure, OSError, subprocess.TimeoutExpired) as error:
                 save(filename, f"Capture unavailable: {error}\n")
+                return not self.started_tests
+
+        # After instrumentation starts, missing crash evidence cannot clear a retry.
+        events_clean = capture("crash-anr-events.txt", self.failure_events)
+        stack_clean = capture("crash-stack.txt", self.crash_log)
+        if int(self.configuration["ro.build.version.sdk"]) >= 30:
+            capture("app-exit-info.txt", lambda: self.read("dumpsys", "activity", "exit-info", APP_PACKAGE))
         try:
             result = self.adb("exec-out", "cat", f"/data/data/{TEST_PACKAGE}/cache/qa-failure.png", timeout=10)
             if result.returncode or not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -521,6 +565,7 @@ class Emulator:
                 save("screen.txt", "Screenshot unavailable or larger than the 2 MiB capture limit.\n")
         except (OSError, subprocess.TimeoutExpired):
             save("screen.txt", "Screenshot capture was unavailable.\n")
+        return events_clean and stack_clean
 
 
 def check_kvm():
@@ -576,24 +621,14 @@ def execute(args):
             emulator.instrument(SMOKE_TEST, args.timeout, expectedOffline="true")
             emulator.relaunch()
             emulator.instrument(PROCESS_TEST, args.timeout, expectedOffline="true")
+            emulator.instrument("com.xtrakick.app.qa.RenderingTest", args.timeout, expectedOffline="true")
             if args.suite == "functional":
                 emulator.stage_playback_fixture(cleanup)
                 emulator.instrument(FUNCTIONAL_TEST, args.timeout, expectedOffline="true")
             if emulator.failure_events() or emulator.crash_log():
                 raise TestFailure("Android recorded a crash or ANR for the QA package.")
         except (InfrastructureFailure, TestFailure, OSError, subprocess.TimeoutExpired) as error:
-            kind = "test failure" if isinstance(error, TestFailure) else "infrastructure failure"
-            reason = redacted(str(error))
-            # Filesystem/transport exceptions may contain local account or installation paths.
-            if isinstance(error, (OSError, subprocess.TimeoutExpired)):
-                reason = f"{type(error).__name__} while running the emulator harness."
-            print(f"{kind}: {reason}", file=sys.stderr, flush=True)
-            try:
-                emulator.diagnostics(args.diagnostics, f"{kind}: {reason}",
-                                     "Use a fresh emulator and substitute the APK paths.\n" + repro,
-                                     include_device=disposable)
-            except OSError:
-                print("Could not write failure diagnostics.", file=sys.stderr)
+            emulator.record_failure(args.diagnostics, error, repro, include_device=disposable)
             return 1 if isinstance(error, TestFailure) else 2
     print(f"Passed {args.suite} checks on API {args.api} x86_64.", flush=True)
     return 0

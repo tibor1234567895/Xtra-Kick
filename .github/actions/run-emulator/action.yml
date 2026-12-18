@@ -1,0 +1,41 @@
+name: Run Android emulator checks
+description: Boot one disposable device and run the selected offline suite
+inputs:
+  image:
+    description: System image API level
+    required: true
+  target:
+    description: System image target
+    required: true
+  attempt:
+    description: Diagnostic directory and AVD suffix
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+      env:
+        ATTEMPT: ${{ inputs.attempt }}
+      with:
+        avd-name: qa-${{ inputs.attempt }}
+        emulator-port: ${{ inputs.attempt == 'first' && '5554' || '5556' }}
+        force-avd-creation: true
+        api-level: ${{ inputs.image }}
+        system-image-api-level: ${{ inputs.image }}
+        target: ${{ inputs.target }}
+        arch: x86_64
+        profile: pixel_2
+        cores: 2
+        ram-size: 4096M
+        disk-size: 4096M
+        emulator-boot-timeout: 420
+        disable-animations: true
+        emulator-options: -wipe-data -no-window -accel on -no-snapshot -gpu swiftshader -no-audio -no-boot-anim -camera-back none -camera-front none -no-metrics
+        pre-emulator-launch-script: mkdir "qa-diagnostics/$ATTEMPT" && echo booting > "qa-diagnostics/$ATTEMPT/state"
+        script: >-
+          echo testing > "qa-diagnostics/$ATTEMPT/state" || exit 1;
+          set --;
+          if test "$MINIFIED" = true; then set -- "$@" --previous qa-apks/previous.apk; fi;
+          if test "$PAGE_SIZE" != 0; then set -- "$@" --native-page-size "$PAGE_SIZE"; fi;
+          python3 -B gradle/emulator_test.py --serial "$ANDROID_SERIAL" --api "$API"
+          --app qa-apks/app.apk --test qa-apks/test.apk --suite "$SUITE" --diagnostics "qa-diagnostics/$ATTEMPT" "$@"

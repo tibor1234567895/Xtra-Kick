@@ -590,6 +590,7 @@ class IvsPlayerFragment : PlayerFragment() {
         cancelQualityNudge()
         lastQualityNudgeTimeMs = 0L
         if (currentUrl != resolvedUrl) {
+            clearReturnFrame()
             sameUrlRetryAttempted = false
         }
         currentUrl = resolvedUrl

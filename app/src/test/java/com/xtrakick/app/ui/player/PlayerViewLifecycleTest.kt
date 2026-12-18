@@ -2,6 +2,7 @@ package com.xtrakick.app.ui.player
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -36,6 +37,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowSurfaceView
 import org.robolectric.util.ReflectionHelpers
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
@@ -65,7 +67,7 @@ class PlayerViewLifecycleTest {
             assertEquals(100, original.playerSurface.height)
             ReflectionHelpers.setField(fragment, "_binding", original)
             ReflectionHelpers.callInstanceMethod<Unit>(fragment, "captureFreezeFrame")
-            assertEquals(1, DeferredPixelCopy.copies.size)
+            val first = DeferredPixelCopy.awaitCopy()
             ReflectionHelpers.callInstanceMethod<Unit>(fragment, "clearFreezeFrame")
             if (recreate) {
                 val replacement = playerBinding()
@@ -73,16 +75,18 @@ class PlayerViewLifecycleTest {
                 ReflectionHelpers.setField(fragment, "_binding", replacement)
             }
             ReflectionHelpers.callInstanceMethod<Unit>(fragment, "captureFreezeFrame")
-            assertEquals(2, DeferredPixelCopy.copies.size)
+            val second = DeferredPixelCopy.awaitCopy()
+            val cover = ReflectionHelpers.getField<FragmentPlayerBinding>(fragment, "_binding").playerFreezeFrame
 
-            DeferredPixelCopy.copies.first().second.onPixelCopyFinished(PixelCopy.SUCCESS)
+            first.second.onPixelCopyFinished(PixelCopy.SUCCESS)
 
             assertTrue(ReflectionHelpers.getField(fragment, "isFreezeFrameCaptureInProgress"))
-            assertNull(ReflectionHelpers.getField<Bitmap?>(fragment, "freezeFrameBitmap"))
-            DeferredPixelCopy.copies.last().second.onPixelCopyFinished(PixelCopy.SUCCESS)
+            assertNull(cover.drawable)
+            second.second.onPixelCopyFinished(PixelCopy.SUCCESS)
             assertFalse(ReflectionHelpers.getField(fragment, "isFreezeFrameCaptureInProgress"))
-            assertSame(DeferredPixelCopy.copies.last().first, ReflectionHelpers.getField(fragment, "freezeFrameBitmap"))
+            assertSame(second.first, (cover.drawable as BitmapDrawable).bitmap)
             ReflectionHelpers.callInstanceMethod<Unit>(fragment, "clearFreezeFrame")
+            assertNull(cover.drawable)
         }
     }
 
@@ -107,12 +111,15 @@ class PlayerViewLifecycleTest {
     @Suppress("UtilityClassWithPublicConstructor")
     class DeferredPixelCopy {
         companion object {
-            val copies = mutableListOf<Pair<Bitmap, PixelCopy.OnPixelCopyFinishedListener>>()
+            val copies = LinkedBlockingQueue<Pair<Bitmap, PixelCopy.OnPixelCopyFinishedListener>>()
+
+            fun awaitCopy() = checkNotNull(copies.poll(5, TimeUnit.SECONDS))
 
             @JvmStatic
             @Implementation
             @Suppress("UNUSED_PARAMETER")
-            fun request(source: SurfaceView, dest: Bitmap, listener: PixelCopy.OnPixelCopyFinishedListener, handler: Handler) {
+            fun request(source: Surface, dest: Bitmap, listener: PixelCopy.OnPixelCopyFinishedListener, handler: Handler) {
+                check(Thread.currentThread() !== handler.looper.thread)
                 copies += dest to listener
             }
         }

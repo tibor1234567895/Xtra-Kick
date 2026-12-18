@@ -1,12 +1,14 @@
 package com.xtrakick.app.qa
 
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
 import androidx.test.uiautomator.Condition
+import androidx.test.uiautomator.Configurator
 import androidx.test.uiautomator.StaleObjectException
 import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.UiObject2
@@ -26,6 +28,7 @@ class AppFunctionalTest {
 
     @Test
     fun importedVideoPlaysOfflineAndSurvivesFullscreenAndPictureInPicture() {
+        stage("Import")
         app.requireOffline()
         app.launchHome()
         app.openDownloads()
@@ -39,7 +42,14 @@ class AppFunctionalTest {
         val fixture = By.text("xtrakick-qa-playback.mp4").pkg(documentsUi)
         val document = app.device.findObject(fixture) ?: run {
             clickRetryingStale(By.desc("Show roots").pkg(documentsUi))
-            clickRetryingStale(By.text("Downloads").pkg(documentsUi))
+            val downloads = By.text("Downloads").pkg(documentsUi)
+            clickRetryingStale(downloads)
+            // DocumentsUI can expose the row before the drawer finishes opening.
+            val drawer = By.text("Open from").pkg(documentsUi)
+            if (!app.device.wait(Until.gone(drawer), 2_000L) && !app.device.hasObject(fixture)) {
+                clickRetryingStale(downloads)
+            }
+            check(app.device.wait(Until.gone(drawer), TestApp.UI_TIMEOUT_MS)) { "Downloads drawer did not close" }
             app.requireObject(fixture)
         }
         try {
@@ -49,13 +59,17 @@ class AppFunctionalTest {
         }
 
         val importedVideo = app.requireObject(app.id("title").hasAncestor(app.id("recyclerView")))
+        // Moving video keeps accessibility busy. Keep the normal idle wait for the document picker.
+        Configurator.getInstance().waitForIdleTimeout = 300L
         importedVideo.click()
+        stage("Playback")
         requireControl(app.id("duration").text("00:30").hasAncestor(app.id("playerControls")))
         requireControl(app.id("position").text(Pattern.compile("00:(?:0[1-9]|[12][0-9])")))
         clickControlUntil(app.id("playPause").desc(app.string("pause"))) {
             app.device.hasObject(app.id("playPause").desc(app.string("resume")))
         }
 
+        stage("Fullscreen")
         val fullscreen = app.id("fullscreen").desc(app.string("fullscreen"))
         val exitFullscreen = app.id("fullscreen").desc(app.string("exit_fullscreen"))
         clickControlUntil(fullscreen) { app.device.displayWidth > app.device.displayHeight }
@@ -159,6 +173,10 @@ class AppFunctionalTest {
         throw AssertionError("Control click did not satisfy expected state for: $selector")
     }
 
+    private fun stage(name: String) {
+        app.instrumentation.sendStatus(2, Bundle().apply { putString("stream", "Playback stage: $name\n") })
+    }
+
     private fun checkPictureInPicture() {
         if (!app.context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             app.instrumentation.sendStatus(2, Bundle().apply {
@@ -167,27 +185,39 @@ class AppFunctionalTest {
             return
         }
 
-        app.device.pressHome()
+        stage("Enter PiP")
+        app.device.executeShellCommand("input keyevent KEYCODE_HOME")
         app.await("The offline player did not enter picture-in-picture") { hasPinnedActivity() }
-        app.launchHome(resetTask = false)
-        app.requireObject(app.id("playerLayout"))
-        app.await("The offline player did not leave picture-in-picture") { !hasPinnedActivity() }
+        stage("Exit PiP")
+        // am start -W can block indefinitely during PiP exit. Wait for the actual
+        // expanded player and reissue once if the system consumed the intent mid-transition.
+        val expand = "am start -n ${TestApp.APP_PACKAGE}/com.xtrakick.app.ui.main.MainActivity"
+        val expanded = Condition<UiDevice, Boolean> {
+            !hasPinnedActivity() && app.device.hasObject(app.id("playerLayout"))
+        }
+        app.device.executeShellCommand(expand)
+        if (app.device.wait(expanded, 3_000L) != true) {
+            app.device.executeShellCommand(expand)
+            check(app.device.wait(expanded, TestApp.UI_TIMEOUT_MS) == true) {
+                "The offline player did not leave picture-in-picture"
+            }
+        }
     }
 
     private fun hasPinnedActivity(): Boolean {
         // Android 8 calls the pinned root "Stack #4:"; later releases report mode=pinned / PinnedStack.
-        val pinnedHeader = Regex("(?:\\bStack #4:|(?:windowing)?mode=pinned\\b|\\bPinnedStack\\b)", RegexOption.IGNORE_CASE)
-        val sectionBoundary = Regex("^\\s*(?:Display #|Stack #|RootTask #|TaskDisplayArea\\b)")
         val component = "${TestApp.APP_PACKAGE}/"
         val tasks = app.device.executeShellCommand("dumpsys activity activities")
         var inPinnedSection = false
         var pinnedIndent = Int.MAX_VALUE
         for (line in tasks.lineSequence()) {
             val indent = line.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) Int.MAX_VALUE else it }
-            if (pinnedHeader.containsMatchIn(line)) {
+            val legacyPinned = Build.VERSION.SDK_INT <= 27 && line.trimStart().startsWith("Stack #4:") &&
+                !line.contains("mode=", ignoreCase = true)
+            if (legacyPinned || PINNED_HEADER.containsMatchIn(line)) {
                 inPinnedSection = true
                 pinnedIndent = indent
-            } else if (inPinnedSection && indent <= pinnedIndent && sectionBoundary.containsMatchIn(line)) {
+            } else if (inPinnedSection && indent <= pinnedIndent && SECTION_BOUNDARY.containsMatchIn(line)) {
                 inPinnedSection = false
             }
             if (inPinnedSection && component in line) return true
@@ -196,6 +226,9 @@ class AppFunctionalTest {
     }
 
     private companion object {
+        val PINNED_HEADER = Regex("""(?:windowing)?mode=pinned\b|\bPinnedStack\b""", RegexOption.IGNORE_CASE)
+        // Android 8–10 print mBounds and isSleeping at the same indent as the stack.
+        val SECTION_BOUNDARY = Regex("""^\s*(?:Display #|Stack #|RootTask #|TaskDisplayArea\b|\* Task\{)""")
         private val GOT_IT_PATTERN: Pattern = Pattern.compile("got it", Pattern.CASE_INSENSITIVE)
     }
 }

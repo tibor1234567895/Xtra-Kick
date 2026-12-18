@@ -243,6 +243,7 @@ class Media3Fragment : PlayerFragment() {
         screenOffResumeFuture = null
 
         registerSurfaceCallback()
+        if (viewModel.restoreQuality) binding.playerSurface.visibility = View.VISIBLE
         connectController()
     }
 
@@ -376,6 +377,7 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onRenderedFirstFrame() {
+                    clearReturnFrame()
                     clearFreezeFrame()
                 }
 
@@ -748,6 +750,7 @@ class Media3Fragment : PlayerFragment() {
         player?.currentLiveOffset?.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: 0L
 
     override fun startStream(url: String?) {
+        if (activePlaybackUrl != url) clearReturnFrame()
         hideOfflineOverlay()
         activePlaybackUrl = url
         if (viewModel.quality == CHAT_ONLY_QUALITY) {

@@ -1,6 +1,10 @@
 # Preserve source file names and line numbers for R8 stack trace retracing.
 -keepattributes SourceFile,LineNumberTable
 
+# Markwon dispatches visitors by exact node class. Merging Document with
+# BlockQuote sends the root node to the block quote visitor.
+-keep,allowobfuscation class org.commonmark.node.** extends org.commonmark.node.Node
+
 # Preserve WebView @JavascriptInterface entry points.
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

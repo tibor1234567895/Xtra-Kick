@@ -31,7 +31,7 @@ jobs:
       actions: read
 
   compatibility:
-    needs: [checks, build]
+    # Builds isolated QA APKs from this revision. Only publication needs all three jobs.
     if: inputs.publish && toJSON(github.event.repository.private) == 'false'
     uses: ./.github/workflows/compatibility.yml
     permissions:

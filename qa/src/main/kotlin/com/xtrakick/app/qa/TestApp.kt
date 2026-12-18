@@ -64,13 +64,15 @@ internal class TestApp {
                 val network = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
                 network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) != true
             },
-            5_000L,
+            UI_TIMEOUT_MS,
         ) == true
         assertTrue("The emulator still has an active internet network", offline)
     }
 
     fun launchHome(resetTask: Boolean = true) {
-        val activity = checkNotNull(context.packageManager.getLaunchIntentForPackage(APP_PACKAGE)?.component) {
+        val activity = checkNotNull(device.wait(Condition<UiDevice, android.content.ComponentName?> {
+            instrumentation.context.packageManager.getLaunchIntentForPackage(APP_PACKAGE)?.component
+        }, UI_TIMEOUT_MS)) {
             "No launcher activity for $APP_PACKAGE"
         }
         val flags = if (resetTask) "0x10008000" else "0x10000000"

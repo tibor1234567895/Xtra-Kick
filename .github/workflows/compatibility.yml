@@ -110,10 +110,15 @@ jobs:
     needs: [plan, apks]
     name: Android API ${{ matrix.name }} (${{ needs.plan.outputs.suite }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 28
+    timeout-minutes: 45
+    env:
+      API: ${{ matrix.sdk }}
+      PAGE_SIZE: ${{ matrix.page_size }}
+      SUITE: ${{ needs.plan.outputs.suite }}
+      MINIFIED: ${{ needs.plan.outputs.minified }}
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 13
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -136,32 +141,30 @@ jobs:
           sudo chown "$(id -u)" /dev/kvm
           python3 -B gradle/emulator_test.py --check-kvm
       - name: Run isolated Android tests
-        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
-        env:
-          API: ${{ matrix.sdk }}
-          PAGE_SIZE: ${{ matrix.page_size }}
-          SUITE: ${{ needs.plan.outputs.suite }}
-          MINIFIED: ${{ needs.plan.outputs.minified }}
+        id: first
+        continue-on-error: true
+        uses: ./.github/actions/run-emulator
         with:
-          api-level: ${{ matrix.image }}
-          system-image-api-level: ${{ matrix.image }}
+          image: ${{ matrix.image }}
           target: ${{ matrix.target }}
-          arch: x86_64
-          profile: pixel_2
-          cores: 2
-          ram-size: 3072M
-          disk-size: 4096M
-          emulator-boot-timeout: 420
-          disable-animations: true
-          emulator-options: -no-window -accel on -no-snapshot -gpu swiftshader -no-audio -no-boot-anim -camera-back none -camera-front none -no-metrics
-          script: >-
-            set --;
-            if test "$MINIFIED" = true; then set -- "$@" --previous qa-apks/previous.apk; fi;
-            if test "$PAGE_SIZE" != 0; then set -- "$@" --native-page-size "$PAGE_SIZE"; fi;
-            python3 -B gradle/emulator_test.py --serial "$ANDROID_SERIAL" --api "$API"
-            --app qa-apks/app.apk --test qa-apks/test.apk --suite "$SUITE" --diagnostics qa-diagnostics "$@"
+          attempt: first
+      - name: Stop on test failures and unclassified errors
+        if: steps.first.outcome == 'failure'
+        run: |
+          if ! grep -qx booting qa-diagnostics/first/state && ! test -f qa-diagnostics/first/retryable; then
+            echo "::error::Android checks failed without a recoverable emulator error"
+            exit 1
+          fi
+          echo "::warning::Emulator boot or ADB failed. Retrying once on a clean device."
+      - name: Retry on a fresh emulator
+        if: success() && steps.first.outcome == 'failure'
+        uses: ./.github/actions/run-emulator
+        with:
+          image: ${{ matrix.image }}
+          target: ${{ matrix.target }}
+          attempt: retry
       - name: Upload bounded failure diagnostics
-        if: failure()
+        if: failure() || steps.first.outcome == 'failure'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-failure-${{ github.run_id }}-${{ github.run_attempt }}-api-${{ matrix.name }}
