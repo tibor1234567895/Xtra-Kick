@@ -9,7 +9,8 @@ PROFILES = {
     "smoke": (26,),
     "routine": (26, 30, 33, 36),
     "extended": (*APIS, "37-16k"),
-    "release": (*APIS, "37-16k"),
+    # API 37 emulator image currently aborts in mapper.ranchu.so (hasReadColorBufferDma); keep release gated on API 26-36.
+    "release": tuple(range(26, 37)),
 }
 
 

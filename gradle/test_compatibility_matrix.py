@@ -9,7 +9,7 @@ class TestCompatibilityMatrix(unittest.TestCase):
             ("smoke", [26], "smoke"),
             ("routine", [26, 30, 33, 36], "smoke"),
             ("extended", [*range(26, 38), 37], "functional"),
-            ("release", [*range(26, 38), 37], "smoke"),
+            ("release", list(range(26, 37)), "smoke"),
         ):
             with self.subTest(profile=profile):
                 matrix, selected_suite, minified = select(profile, "", "auto")
