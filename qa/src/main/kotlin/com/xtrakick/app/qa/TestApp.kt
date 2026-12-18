@@ -4,6 +4,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.By
 import androidx.test.uiautomator.BySelector
@@ -41,15 +42,25 @@ internal class TestApp {
 
     fun label(name: String): BySelector = By.text(string(name)).pkg(context.packageName)
 
-    fun dismissSystemDialogs() {
-        // Dismiss transient emulator System UI / launcher ANR dialogs ("Wait") if they cover the app.
-        device.findObject(By.res("android", "aerr_wait"))?.click()
+    fun dismissSystemDialogs(): Boolean {
+        // Dismiss transient emulator System UI / launcher ANR dialogs ("Close app" / "Wait") if they cover the app.
+        val button = device.findObject(By.res("android", "aerr_close"))
+            ?: device.findObject(By.res("android", "aerr_wait"))
+            ?: return false
+        button.click()
+        device.waitForIdle(2_000L)
+        return true
     }
 
     fun requireObject(selector: BySelector): UiObject2 {
-        device.wait(Until.findObject(selector), 3_000L)?.let { return it }
-        dismissSystemDialogs()
-        return checkNotNull(device.wait(Until.findObject(selector), UI_TIMEOUT_MS)) { "Missing UI element: $selector" }
+        val deadline = SystemClock.uptimeMillis() + UI_TIMEOUT_MS
+        while (true) {
+            val remaining = deadline - SystemClock.uptimeMillis()
+            if (remaining <= 0L) break
+            device.wait(Until.findObject(selector), remaining.coerceAtMost(3_000L))?.let { return it }
+            dismissSystemDialogs()
+        }
+        return checkNotNull(device.findObject(selector)) { "Missing UI element: $selector" }
     }
 
     fun await(message: String, condition: () -> Boolean) {
@@ -140,10 +151,15 @@ internal class TestApp {
     fun requirePreference(name: String): UiObject2 {
         val selector = By.res("android", "title").text(string(name)).hasAncestor(id("recycler_view"))
         device.wait(Until.findObject(selector), 2_000L)?.let { return it }
-        val list = requireObject(id("recycler_view").scrollable(true))
-        return checkNotNull(list.scrollUntil(Direction.DOWN, Until.findObject(selector))) {
-            "Missing preference: $name"
+        if (dismissSystemDialogs()) {
+            device.wait(Until.findObject(selector), 2_000L)?.let { return it }
         }
+        val list = requireObject(id("recycler_view"))
+        device.findObject(selector)?.let { return it }
+        if (list.isScrollable) {
+            list.scrollUntil(Direction.DOWN, Until.findObject(selector))?.let { return it }
+        }
+        return requireObject(selector)
     }
 
     fun permissionGranted(permission: String): Boolean =

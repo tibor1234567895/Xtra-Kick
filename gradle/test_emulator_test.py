@@ -17,7 +17,9 @@ from emulator_test import (
     app_crash_log,
     app_events,
     instrumentation_count,
+    is_dead_system_only,
     redacted,
+    system_crash_log,
 )
 
 
@@ -424,6 +426,10 @@ class RetryPolicyTest(unittest.TestCase):
                 instrumentation_count(result(prefix + "\nadb: device offline", 1))
         with self.assertRaises(TransientFailure):
             instrumentation_count(result("adb: device offline", 1))
+        with self.assertRaises(TransientFailure):
+            instrumentation_count(result("onError: commandError=false message=INSTRUMENTATION_ABORTED: System has crashed.\n", 0))
+        with self.assertRaises(TestFailure):
+            instrumentation_count(result("FAILURES!!!\nINSTRUMENTATION_ABORTED: System has crashed.\n", 0))
 
     def test_incomplete_output_alone_does_not_authorize_a_retry(self):
         for output in ("", "java.net.SocketException: Connection reset", "INSTRUMENTATION_FAILED: runner"):
@@ -452,10 +458,44 @@ class RetryPolicyTest(unittest.TestCase):
                 emulator.configuration["ro.build.version.sdk"] = "28"
                 with patch.object(emulator, "failure_events", side_effect=[events]), \
                         patch.object(emulator, "crash_log", return_value=stack), \
+                        patch.object(emulator, "system_crash_log", return_value=""), \
                         patch.object(emulator, "adb", return_value=result("unavailable", 1)):
                     emulator.record_failure(Path(tmp), error, "repro", include_device=True)
                 self.assertEqual((Path(tmp) / "retryable").exists(), retry)
                 self.assertTrue((Path(tmp) / "reproduce.txt").is_file())
+
+    def test_system_server_crash_allows_retry_with_collateral_dead_system_exception(self):
+        dead_system = "\n".join([
+            f"E/AndroidRuntime( 2426): FATAL EXCEPTION: pool-12-thread-1",
+            f"E/AndroidRuntime( 2426): Process: {APP_PACKAGE}, PID: 2426",
+            "E/AndroidRuntime( 2426): DeadSystemException: The system died; earlier logs will point to the root cause",
+        ])
+        real_crash = "\n".join([
+            f"E/AndroidRuntime( 2426): FATAL EXCEPTION: main",
+            f"E/AndroidRuntime( 2426): Process: {APP_PACKAGE}, PID: 2426",
+            "E/AndroidRuntime( 2426): java.lang.NullPointerException: boom",
+        ])
+        self.assertTrue(is_dead_system_only(dead_system))
+        self.assertFalse(is_dead_system_only(real_crash))
+        self.assertFalse(is_dead_system_only(dead_system + "\n" + real_crash.replace("2426", "2500")))
+
+        for stack, expected_retry in ((dead_system, True), (real_crash, False)):
+            with self.subTest(expected_retry=expected_retry), tempfile.TemporaryDirectory() as tmp:
+                emulator = Emulator("adb", "emulator-5554")
+                emulator.started_tests = True
+                emulator.configuration["ro.build.version.sdk"] = "37"
+                with patch.object(emulator, "failure_events", return_value=""), \
+                        patch.object(emulator, "crash_log", return_value=stack), \
+                        patch.object(emulator, "system_crash_log", return_value="E/AndroidRuntime(500): Process: system_server"), \
+                        patch.object(emulator, "adb", return_value=result("unavailable", 1)):
+                    emulator.record_failure(
+                        Path(tmp),
+                        TransientFailure("Android system_server crashed during instrumentation.", system_crashed=True),
+                        "repro",
+                        include_device=True,
+                    )
+                self.assertEqual((Path(tmp) / "retryable").exists(), expected_retry)
+                self.assertIn("system_server", (Path(tmp) / "system-crash.txt").read_text(encoding="utf-8"))
 
 
 class DiagnosticsTest(unittest.TestCase):
@@ -474,6 +514,17 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(
             app_crash_log("\n".join([java_header, unrelated, java_stack, native_header, native_stack])),
             "\n".join([java_header, java_stack, native_header, native_stack]),
+        )
+
+    def test_system_crash_log_keeps_system_server_and_graphics_crashes(self):
+        sys_header = "E/AndroidRuntime(500): Process: system_server, PID: 500"
+        sys_stack = "E/AndroidRuntime(500): java.lang.IllegalStateException: crash"
+        sf_header = "F/DEBUG(600): pid: 600, tid: 601, name: surfaceflinger >>> /system/bin/surfaceflinger <<<"
+        sf_stack = "F/DEBUG(600): #00 pc 00000000 libsurfaceflinger.so"
+        unrelated = f"E/AndroidRuntime(300): Process: {APP_PACKAGE}, PID: 300"
+        self.assertEqual(
+            system_crash_log("\n".join([sys_header, unrelated, sys_stack, sf_header, sf_stack])),
+            "\n".join([sys_header, sys_stack, sf_header, sf_stack]),
         )
 
     def test_sensitive_values_and_url_queries_are_redacted(self):

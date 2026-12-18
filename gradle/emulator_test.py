@@ -25,6 +25,12 @@ PLAYBACK_FIXTURE = Path(__file__).with_name("fixtures") / "qa-playback.mp4"
 PLAYBACK_DEVICE_PATH = "/sdcard/Download/xtrakick-qa-playback.mp4"
 NATIVE_LIBRARIES = {"lib/x86_64/libplayercore.so", "lib/x86_64/libglide-webp.so"}
 APP_PATTERN = re.compile(r"(?<![\w.])" + re.escape(APP_PACKAGE) + r"(?=[\s:/,\]]|$)")
+SYSTEM_CRASH_PATTERN = re.compile(
+    r"(?:system_server|surfaceflinger|android\.hardware\.graphics|hwcomposer)",
+    re.IGNORECASE,
+)
+SYSTEM_CRASH_ABORT = re.compile(r"INSTRUMENTATION_ABORTED:\s*System has crashed\.", re.IGNORECASE)
+LOGCAT_LINE = re.compile(r"[A-Z]/[^()]+\(\s*(\d+)\):\s?(.*)")
 LOG_LIMIT = 64 * 1024
 PNG_LIMIT = 2 * 1024 * 1024
 TRANSIENT_ADB_ERROR = re.compile(
@@ -44,6 +50,10 @@ class InfrastructureFailure(Exception):
 
 class TransientFailure(InfrastructureFailure):
     """A fresh emulator may recover from a boot or ADB transport failure."""
+
+    def __init__(self, message, *, system_crashed=False):
+        super().__init__(message)
+        self.system_crashed = system_crashed
 
 
 class TestFailure(Exception):
@@ -195,6 +205,8 @@ def instrumentation_count(result):
     runner_error = re.search(r"^INSTRUMENTATION_(?:FAILED|RESULT: shortMsg)", output, re.MULTILINE)
     # A bare nonzero exit or a network exception in the test log is not proof of ADB loss.
     last_line = output.strip().split("\n")[-1]
+    if SYSTEM_CRASH_ABORT.search(output):
+        raise TransientFailure("Android system_server crashed during instrumentation.", system_crashed=True)
     if (result.returncode and not runner_error and last_line.startswith(("adb:", "error:"))
             and TRANSIENT_ADB_ERROR.search(last_line)):
         raise TransientFailure("ADB disconnected during instrumentation.")
@@ -215,18 +227,40 @@ def app_events(log):
     )
 
 
-def app_crash_log(log):
-    # Identify app PIDs only from Java and native process headers. Keep their stack lines.
+def _filtered_crash_log(log, pattern):
+    # Identify target PIDs only from Java and native process headers. Keep their stack lines.
     entries = []
     pids = set()
     for line in log.splitlines():
-        entry = re.match(r"[A-Z]/[^()]+\(\s*(\d+)\):\s?(.*)", line)
+        entry = LOGCAT_LINE.match(line)
         if entry:
             pid, message = entry.groups()
             entries.append((pid, line))
-            if message.startswith(("Process:", "Cmdline:", "pid:")) and APP_PATTERN.search(message):
+            if message.startswith(("Process:", "Cmdline:", "pid:")) and pattern.search(message):
                 pids.add(pid)
     return "\n".join(line for pid, line in entries if pid in pids)
+
+
+def app_crash_log(log):
+    return _filtered_crash_log(log, APP_PATTERN)
+
+
+def system_crash_log(log):
+    return _filtered_crash_log(log, SYSTEM_CRASH_PATTERN)
+
+
+def is_dead_system_only(stack):
+    by_pid = {}
+    for line in stack.splitlines():
+        entry = LOGCAT_LINE.match(line)
+        if not entry:
+            return False
+        by_pid.setdefault(entry[1], []).append(entry[2])
+    return bool(by_pid) and all(
+        any("DeadSystemException" in msg for msg in lines)
+        and not any("Fatal signal" in msg for msg in lines)
+        for lines in by_pid.values()
+    )
 
 
 class Emulator:
@@ -513,6 +547,11 @@ class Emulator:
             return ""
         return app_crash_log(self.read("logcat", "-b", "crash", "-d", "-v", "brief", "-T", self.start))
 
+    def system_crash_log(self):
+        if not self.start:
+            return ""
+        return system_crash_log(self.read("logcat", "-b", "crash", "-d", "-v", "brief", "-T", self.start))
+
     def record_failure(self, directory, error, repro, include_device):
         kind = "test failure" if isinstance(error, TestFailure) else "infrastructure failure"
         # Filesystem/transport exceptions may contain local account or installation paths.
@@ -520,14 +559,16 @@ class Emulator:
                   if isinstance(error, (OSError, subprocess.TimeoutExpired)) else redacted(str(error)))
         print(f"{kind}: {reason}", file=sys.stderr, flush=True)
         try:
+            allow_dead_system = isinstance(error, TransientFailure) and error.system_crashed
             clean = self.diagnostics(directory, f"{kind}: {reason}",
-                                     "Use a fresh emulator and substitute the APK paths.\n" + repro, include_device)
+                                     "Use a fresh emulator and substitute the APK paths.\n" + repro, include_device,
+                                     allow_dead_system=allow_dead_system)
             if isinstance(error, TransientFailure) and clean:
                 (directory / "retryable").write_text("Transient emulator failure\n", encoding="utf-8")
         except OSError:
             print("Could not write failure diagnostics.", file=sys.stderr)
 
-    def diagnostics(self, directory, reason, repro, include_device):
+    def diagnostics(self, directory, reason, repro, include_device, *, allow_dead_system=False):
         directory.mkdir(parents=True, exist_ok=True)
 
         def save(name, contents):
@@ -541,18 +582,23 @@ class Emulator:
         save("device.txt", "\n".join(f"{key}={val}" for key, val in self.configuration.items()))
         if not include_device:
             return True
-        def capture(filename, reader):
+        def capture(filename, reader, *, is_clean=None, empty="No entries for the QA package.\n"):
             try:
                 evidence = reader()
-                save(filename, evidence or "No entries for the QA package.\n")
-                return not evidence
+                save(filename, evidence or empty)
+                return is_clean(evidence) if is_clean else (not evidence)
             except (InfrastructureFailure, OSError, subprocess.TimeoutExpired) as error:
                 save(filename, f"Capture unavailable: {error}\n")
                 return not self.started_tests
 
         # After instrumentation starts, missing crash evidence cannot clear a retry.
         events_clean = capture("crash-anr-events.txt", self.failure_events)
-        stack_clean = capture("crash-stack.txt", self.crash_log)
+        stack_clean = capture(
+            "crash-stack.txt",
+            self.crash_log,
+            is_clean=lambda evidence: (not evidence) or (allow_dead_system and is_dead_system_only(evidence)),
+        )
+        capture("system-crash.txt", self.system_crash_log, empty="No system crash entries.\n")
         if int(self.configuration["ro.build.version.sdk"]) >= 30:
             capture("app-exit-info.txt", lambda: self.read("dumpsys", "activity", "exit-info", APP_PACKAGE))
         try:
