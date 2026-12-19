@@ -71,7 +71,7 @@ class Media3Fragment : PlayerFragment() {
     private var surfaceHolderCallback: SurfaceHolder.Callback? = null
     private var earlyHandoff = false
     private var vodRecovering = false
-    private val showVodBuffering = Runnable { bindingOrNull?.bufferingIndicator?.isVisible = true }
+    private val showVodBuffering = Runnable { playerLoading.buffering = true }
     private val isKickVod: Boolean
         get() = videoType == VIDEO && (arguments?.getString(KEY_VIDEO_SOURCE) ?: AppConstants.KICK).equals(AppConstants.KICK, true)
 
@@ -143,7 +143,7 @@ class Media3Fragment : PlayerFragment() {
         if (isKickVod && loading && !indicator.isVisible) {
             indicator.postDelayed(showVodBuffering, 350L)
         } else {
-            indicator.isVisible = loading
+            playerLoading.buffering = loading
         }
     }
 
@@ -377,7 +377,7 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onRenderedFirstFrame() {
-                    clearReturnFrame()
+                    playerLoading.stopWaiting()
                     clearFreezeFrame()
                 }
 
@@ -750,7 +750,7 @@ class Media3Fragment : PlayerFragment() {
         player?.currentLiveOffset?.takeIf { it != androidx.media3.common.C.TIME_UNSET && it > 0L } ?: 0L
 
     override fun startStream(url: String?) {
-        if (activePlaybackUrl != url) clearReturnFrame()
+        if (activePlaybackUrl != url) clearVideoReturn()
         hideOfflineOverlay()
         activePlaybackUrl = url
         if (viewModel.quality == CHAT_ONLY_QUALITY) {

@@ -4,26 +4,36 @@ import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import com.xtrakick.app.model.ui.ChannelPanel
 import com.xtrakick.app.ui.channel.about.ChannelPanelAdapter
-import com.xtrakick.app.ui.player.VideoReturnFrame
+import com.xtrakick.app.ui.player.PlayerLoadingIndicator
 
 /** Offline inputs for the production Markdown renderer and live video return path. */
 class RenderingActivity : FragmentActivity(), SurfaceHolder.Callback {
     private lateinit var video: SurfaceView
-    private lateinit var cover: ImageView
+    private lateinit var spinner: ProgressBar
     private lateinit var status: TextView
-    private var preview: VideoReturnFrame? = null
+    private var returning = false
+    private var postedVideo = false
     private var restoreDeadline = 0L
+    private val loading = PlayerLoadingIndicator { visible ->
+        spinner.isVisible = visible
+        if (visible) {
+            drawIfReady()
+        } else if (postedVideo && SystemClock.uptimeMillis() < restoreDeadline) {
+            status.text = "Video restored"
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -37,58 +47,44 @@ class RenderingActivity : FragmentActivity(), SurfaceHolder.Callback {
         status = TextView(this)
         layout.addView(status)
         video = SurfaceView(this)
-        cover = ImageView(this).apply { isVisible = false }
+        spinner = ProgressBar(this).apply { isVisible = false }
         layout.addView(FrameLayout(this).apply {
             addView(video)
-            addView(cover)
+            addView(spinner, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
         }, -1, 320)
         video.holder.addCallback(this)
         setContentView(layout)
     }
 
-    override fun onPause() {
-        preview?.clear()
-        preview = VideoReturnFrame(video, cover).also { it.capture() }
-        super.onPause()
-    }
-
     override fun onStop() {
-        preview?.onStop()
+        postedVideo = false
+        loading.stopWaiting()
+        returning = true
         super.onStop()
         sendBroadcast(Intent("$packageName.RENDERING_STOPPED").setPackage("$packageName.instrumentation"))
     }
 
     override fun onStart() {
         super.onStart()
-        preview?.let {
-            // Require a real return before the production 2.5s fallback.
+        if (returning) {
+            status.text = "Waiting for video"
             restoreDeadline = SystemClock.uptimeMillis() + 2_000L
-            it.showUntilVideoReturns()
-            check(cover.isVisible && cover.drawable != null) { "No captured video frame on return" }
+            loading.waitForVideo(video)
         }
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
+    override fun surfaceCreated(holder: SurfaceHolder) = drawIfReady()
+
+    private fun drawIfReady() {
+        // Wait for the spinner before supplying the first frame after a return.
+        val holder = video.holder
+        if (!holder.surface.isValid || (returning && !spinner.isVisible)) return
         val canvas = holder.lockCanvas() ?: return
-        canvas.drawColor(if (preview == null) Color.BLUE else Color.GREEN)
+        canvas.drawColor(if (returning) Color.GREEN else Color.BLUE)
         holder.unlockCanvasAndPost(canvas)
-        if (preview == null) {
-            status.text = "First buffer"
-        } else {
-            checkRestored()
-        }
-    }
-
-    private fun checkRestored() {
-        if (SystemClock.uptimeMillis() >= restoreDeadline) return
-        if (cover.isVisible) status.postOnAnimation(::checkRestored) else status.text = "Video restored"
+        if (returning) postedVideo = true else status.text = "First buffer"
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
     override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
-
-    override fun onDestroy() {
-        preview?.clear()
-        super.onDestroy()
-    }
 }

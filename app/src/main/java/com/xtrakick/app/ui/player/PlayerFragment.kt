@@ -744,7 +744,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
     open fun downloadVideo() {}
     open fun close() {
-        clearReturnFrame()
+        clearVideoReturn()
         isVolumeReduced = false
         preMuteVolume = null
     }
@@ -1819,7 +1819,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 if (videoType == STREAM) {
                     offlineRetryButton.setOnClickListener {
                         hideOfflineOverlay()
-                        bufferingIndicator.isVisible = true
+                        playerLoading.buffering = true
                         loadStream(forceRefresh = true)
                     }
                     offlineChannelButton.setOnClickListener {
@@ -3336,14 +3336,14 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         val streamId = requireArguments().getString(KEY_STREAM_ID)
         val startedAtStr = requireArguments().getString(KEY_STARTED_AT)
         val currentLiveUrl = requireArguments().getString(KEY_RESOLVED_STREAM_URL)
-        binding.bufferingIndicator.isVisible = true
+        playerLoading.buffering = true
         viewLifecycleOwner.lifecycleScope.launch {
             val vodInfo = viewModel.getLiveVodInfo(channelSlug, streamId, startedAtStr)
             if (viewModel.isLiveRewound || currentLiveUrl != requireArguments().getString(KEY_RESOLVED_STREAM_URL)) {
                 return@launch
             }
             if (vodInfo?.livestreamId.isNullOrBlank() || isDifferentFromCurrentBroadcast(streamId, startedAtStr)) {
-                binding.bufferingIndicator.isVisible = false
+                playerLoading.buffering = false
                 context?.let {
                     Toast.makeText(it, R.string.rewind_unavailable, Toast.LENGTH_SHORT).show()
                 }
@@ -3360,7 +3360,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 getDuration(),
             )
             if (targetPositionMs == null) {
-                binding.bufferingIndicator.isVisible = false
+                playerLoading.buffering = false
                 context?.let { Toast.makeText(it, R.string.rewind_unavailable, Toast.LENGTH_SHORT).show() }
                 return@launch
             }
@@ -3418,7 +3418,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         }
         val isOffline = networkMonitor.networkType.value == NetworkMonitor.NetworkType.NONE
         val effectiveResId = if (isOffline) R.string.no_connection else messageResId
-        binding.bufferingIndicator.isVisible = false
+        clearVideoReturn()
+        playerLoading.buffering = false
         binding.offlineText.setText(effectiveResId)
         binding.offlineIcon.contentDescription = getString(effectiveResId)
         binding.offlineOverlay.visibility = View.VISIBLE
@@ -3574,7 +3575,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             if (isNoConnectionError) {
                 DiagnosticLogger.i("PlayerFragment", "Network restored ($current): automatically retrying stream load")
                 hideOfflineOverlay()
-                binding.bufferingIndicator.isVisible = true
+                playerLoading.buffering = true
                 loadStream(forceRefresh = true)
             }
         }
@@ -3638,7 +3639,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     fun changePlayerMode() {
         val videoEnabled = canEnterPictureInPicture()
-        if (!videoEnabled && !viewModel.restoreQuality) clearReturnFrame()
+        if (!videoEnabled && !viewModel.restoreQuality) clearVideoReturn()
         updateChatOnlyLayout()
         with(binding) {
             if (videoEnabled) {
@@ -4261,7 +4262,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     override fun onResume() {
         super.onResume()
-        if (returnFrame?.showing != true) clearReturnFrame()
+        videoReturnPending = false
         isScreenOff = false
         hasLockedScreenSinceLastPip = false
         (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
@@ -4580,7 +4581,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
-        if (isInPictureInPictureMode) clearReturnFrame()
+        if (isInPictureInPictureMode) clearVideoReturn()
         hasLockedScreenSinceLastPip = false
         (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
         if (isInPictureInPictureMode) {
@@ -4652,24 +4653,22 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         }
     }
 
-    private var returnFrame: VideoReturnFrame? = null
+    internal val playerLoading = PlayerLoadingIndicator { _binding?.bufferingIndicator?.isVisible = it }
+    private var videoReturnPending = false
 
-    protected fun clearReturnFrame() {
-        returnFrame?.clear()
-        returnFrame = null
+    protected fun clearVideoReturn() {
+        videoReturnPending = false
+        playerLoading.stopWaiting()
     }
 
     override fun onPause() {
         super.onPause()
-        clearReturnFrame()
-        val views = bindingOrNull ?: return
-        if (videoType != STREAM || !views.playerSurface.isShown || !canEnterPictureInPicture()) return
-        if (!isPlaybackPlaying() || isGenuinePip() || !shouldContinuePlaybackInBackground()) return
-        returnFrame = VideoReturnFrame(views.playerSurface, views.playerReturnFrame).also { it.capture() }
+        videoReturnPending = videoType == STREAM && bindingOrNull?.playerSurface?.isShown == true &&
+            canEnterPictureInPicture() && isPlaybackPlaying() && !isGenuinePip() && shouldContinuePlaybackInBackground()
     }
 
     override fun onStop() {
-        returnFrame?.onStop()
+        playerLoading.stopWaiting()
         super.onStop()
         if (isScreenLockedOrOff()) {
             hasLockedScreenSinceLastPip = true
@@ -4737,14 +4736,13 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         listOf(
             binding.aspectRatioFrameLayout,
             binding.playerSurface,
-            binding.playerReturnFrame,
             binding.playerTexture,
             binding.playerFreezeFrame
         ).forEach { view ->
             if (view == zoomView) return@forEach
             view.pivotX = 0f
             view.pivotY = 0f
-            if (zoomView == binding.playerSurface && (view == binding.playerFreezeFrame || view == binding.playerReturnFrame)) {
+            if (zoomView == binding.playerSurface && view == binding.playerFreezeFrame) {
                 view.scaleX = scale
                 view.scaleY = scale
                 view.translationX = translationX
@@ -5455,7 +5453,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     override fun onStart() {
         super.onStart()
         val inPip = activity?.isInPictureInPictureMode == true
-        if (inPip) clearReturnFrame() else returnFrame?.showUntilVideoReturns()
+        if (videoReturnPending && !inPip) playerLoading.waitForVideo(binding.playerSurface)
+        videoReturnPending = false
         if (!inPip) {
             hasLockedScreenSinceLastPip = false
             (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
@@ -5509,7 +5508,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onDestroyView() {
-        clearReturnFrame()
+        clearVideoReturn()
+        playerLoading.buffering = false
         val now = SystemClock.uptimeMillis()
         val cancel = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
         controllerTapDetector?.onTouchEvent(cancel)

@@ -7,8 +7,6 @@ import android.os.Parcel
 import android.view.PixelCopy
 import android.view.Surface
 import android.view.SurfaceView
-import android.widget.ImageView
-import androidx.core.view.isVisible
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 
@@ -61,53 +59,48 @@ internal fun SurfaceView.copyVideoFrame(probe: Boolean = false, done: (Int, Bitm
     }
 }
 
-/** One background transition. A pause without a prompt stop may leave video playing in split screen. */
-internal class VideoReturnFrame(private val video: SurfaceView, private val cover: ImageView) {
-    private val handler = Handler(Looper.getMainLooper())
-    private val expire = Runnable { clear() }
-    private var discarded = false
-    private var frame: Bitmap? = null
-    var showing = false
-        private set
+internal class PlayerLoadingIndicator(private val show: (Boolean) -> Unit) {
+    private var returnHandler: Handler? = null
+    private var waitingForFrame = false
+    private var visible = false
 
-    fun capture() {
-        handler.postDelayed(expire, 1_000L)
-        video.copyVideoFrame { _, bitmap ->
-            if (!discarded) frame = bitmap
+    var buffering = false
+        set(value) {
+            if (field == value) return
+            field = value
+            updateVisibility()
         }
-    }
 
-    fun onStop() {
-        if (showing) clear() else handler.removeCallbacks(expire)
-    }
-
-    fun showUntilVideoReturns() {
-        val bitmap = frame ?: return clear()
-        showing = true
-        cover.setImageBitmap(bitmap)
-        cover.isVisible = true
-        handler.postDelayed(expire, 2_500L)
-        probe()
+    private fun updateVisibility() {
+        val needed = buffering || waitingForFrame
+        if (visible == needed) return
+        visible = needed
+        show(needed)
     }
 
     // IVS can stay PLAYING throughout a surface change. Wait for a buffer on the new surface.
-    private fun probe() {
-        handler.postDelayed({
+    fun waitForVideo(video: SurfaceView) {
+        stopWaiting()
+        val handler = Handler(Looper.getMainLooper())
+        returnHandler = handler
+        fun probe() {
             video.copyVideoFrame(probe = true) { result, _ ->
-                if (!discarded) {
-                    if (result == PixelCopy.ERROR_SOURCE_NO_DATA) probe() else clear()
-                }
+                if (returnHandler !== handler) return@copyVideoFrame
+                if (result != PixelCopy.ERROR_SOURCE_NO_DATA) return@copyVideoFrame stopWaiting()
+                waitingForFrame = true
+                updateVisibility()
+                handler.postDelayed({ probe() }, 80L)
             }
-        }, 80L)
+        }
+        handler.postDelayed({ probe() }, 200L)
+        handler.postDelayed({ stopWaiting() }, 5_000L)
     }
 
-    fun clear() {
-        if (discarded) return
-        discarded = true
-        showing = false
+    fun stopWaiting() {
+        val handler = returnHandler ?: return
         handler.removeCallbacksAndMessages(null)
-        frame = null
-        cover.isVisible = false
-        cover.setImageDrawable(null)
+        returnHandler = null
+        waitingForFrame = false
+        updateVisibility()
     }
 }

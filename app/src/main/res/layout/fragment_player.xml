@@ -37,14 +37,6 @@
                     android:visibility="gone" />
 
                 <ImageView
-                    android:id="@+id/playerReturnFrame"
-                    android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:scaleType="fitCenter"
-                    android:visibility="gone"
-                    android:contentDescription="@null" />
-
-                <ImageView
                     android:id="@+id/playerFreezeFrame"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"

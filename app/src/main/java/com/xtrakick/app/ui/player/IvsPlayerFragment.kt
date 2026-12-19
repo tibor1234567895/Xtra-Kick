@@ -288,7 +288,7 @@ class IvsPlayerFragment : PlayerFragment() {
                         if (state == Player.State.READY) toggleSubtitles(prefs.getBoolean(AppConstants.PLAYER_SUBTITLES_ENABLED, false))
                         if (state == Player.State.IDLE || state == Player.State.ENDED) clearCaptions()
                         setSubtitlesButton()
-                        binding.bufferingIndicator.isVisible = state == Player.State.BUFFERING
+                        playerLoading.buffering = state == Player.State.BUFFERING
                         if (state == Player.State.READY || state == Player.State.PLAYING) {
                             pendingSeekPosition?.let { pos ->
                                 val dur = player?.duration ?: 0L
@@ -377,7 +377,7 @@ class IvsPlayerFragment : PlayerFragment() {
                     }
 
                     override fun onRebuffering() {
-                        binding.bufferingIndicator.isVisible = true
+                        playerLoading.buffering = true
                         resetCatchupState()
                         downscaleRecoveryTicks = 0
                         cancelQualityNudge()
@@ -482,7 +482,7 @@ class IvsPlayerFragment : PlayerFragment() {
     private fun updatePlayingState() {
         val isPlaying = isPlaybackPlaying()
         val state = player?.state ?: Player.State.IDLE
-        binding.bufferingIndicator.isVisible = state == Player.State.BUFFERING
+        playerLoading.buffering = state == Player.State.BUFFERING
         with(binding.playerControls) {
             if (isPlaying) {
                 playPause.setImageResource(R.drawable.baseline_pause_black_48)
@@ -590,7 +590,7 @@ class IvsPlayerFragment : PlayerFragment() {
         cancelQualityNudge()
         lastQualityNudgeTimeMs = 0L
         if (currentUrl != resolvedUrl) {
-            clearReturnFrame()
+            clearVideoReturn()
             sameUrlRetryAttempted = false
         }
         currentUrl = resolvedUrl
@@ -826,9 +826,7 @@ class IvsPlayerFragment : PlayerFragment() {
 
             val ivsPlayer = player
             if (ivsPlayer != null && ivsPlayer.state == Player.State.PLAYING) {
-                if (binding.bufferingIndicator.isVisible) {
-                    binding.bufferingIndicator.isVisible = false
-                }
+                playerLoading.buffering = false
                 val estimatedFallbackMs = KickLivePlayback.estimateLiveForwardBufferMs(
                     latency,
                     latencyConfig.rebufferMs,
@@ -1091,7 +1089,7 @@ class IvsPlayerFragment : PlayerFragment() {
             clearCaptions()
             playbackService?.enterChatOnly()
             binding.playerSurface.visibility = View.GONE
-            binding.bufferingIndicator.isVisible = false
+            playerLoading.buffering = false
             updatePlayingState()
             changePlayerMode()
             setQualityText()
