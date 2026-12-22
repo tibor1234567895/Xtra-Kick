@@ -1,6 +1,12 @@
 <androidx.preference.PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto">
 
+    <Preference
+        android:key="scrolling_chat_settings"
+        android:summary="@string/scrolling_summary"
+        android:title="@string/scrolling_chat"
+        app:iconSpaceReserved="false" />
+
     <PreferenceCategory
         android:title="@string/text_and_sizing"
         app:iconSpaceReserved="false" />

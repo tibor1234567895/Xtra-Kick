@@ -16,6 +16,7 @@ class ChannelVideosDataSource(
     private val clipSort: String,
     private val kickRepository: KickRepository,
 ) : PagingSource<String, Video>() {
+    private val deduplicator = PageDeduplicator<String>()
 
     override suspend fun load(params: LoadParams<String>): LoadResult<String, Video> {
         return if (channelLogin.isNullOrBlank()) {
@@ -42,10 +43,13 @@ class ChannelVideosDataSource(
             "month" -> now - 30L * 24L * 60L * 60L * 1000L
             else -> null
         }
+        val requestKey = params.key
+        val snapshot = deduplicator.snapshot(params)
         val desiredCount = params.loadSize
         val aggregated = mutableListOf<Video>()
-        val seenIds = mutableSetOf<String>()
-        var nextCursor = params.key
+        val seenIds = HashSet(snapshot.priorIds)
+        val emittedIds = HashSet<String>()
+        var nextCursor = requestKey
         val visitedCursors = mutableSetOf<String?>()
         var pagesFetched = 0
         do {
@@ -59,12 +63,16 @@ class ChannelVideosDataSource(
             page.videos.forEach { video ->
                 val id = video.id ?: return@forEach
                 if (seenIds.add(id)) {
+                    emittedIds.add(id)
                     aggregated += video
                 }
             }
-            nextCursor = page.nextCursor?.takeIf { it.isNotBlank() && it !in visitedCursors }
+            nextCursor = page.nextCursor?.takeIf {
+                it.isNotBlank() && page.videos.isNotEmpty() && it !in snapshot.priorKeys && it !in visitedCursors
+            }
             pagesFetched++
         } while (aggregated.size < desiredCount && !nextCursor.isNullOrBlank() && pagesFetched < 5)
+        deduplicator.record(snapshot.generation, requestKey, emittedIds, visitedCursors)
         val filtered = aggregated
             .asSequence()
             .filter { video ->

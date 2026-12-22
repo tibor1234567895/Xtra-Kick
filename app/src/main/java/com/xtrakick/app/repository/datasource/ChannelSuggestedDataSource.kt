@@ -4,6 +4,7 @@ import androidx.paging.PagingSource
 import androidx.paging.PagingState
 import com.xtrakick.app.model.ui.Stream
 import com.xtrakick.app.repository.KickRepository
+import kotlinx.coroutines.CancellationException
 
 class ChannelSuggestedDataSource(
     private val channelLogin: String?,
@@ -16,8 +17,13 @@ class ChannelSuggestedDataSource(
     override suspend fun load(params: LoadParams<Int>): LoadResult<Int, Stream> {
         return try {
             channelLogin?.let { login ->
-                val channel = runCatching { kickRepository.getChannel(login) }.getOrNull()
-                    ?: return LoadResult.Page(data = emptyList(), prevKey = null, nextKey = null)
+                val channel = try {
+                    kickRepository.getChannel(login)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return LoadResult.Page(data = emptyList(), prevKey = null, nextKey = null)
+                }
                 val subcategory = channel.livestream?.category?.slug ?: channel.recentCategories?.firstOrNull()?.slug
                 if (subcategory.isNullOrBlank()) {
                     return LoadResult.Page(data = emptyList(), prevKey = null, nextKey = null)
@@ -45,6 +51,8 @@ class ChannelSuggestedDataSource(
                 prevKey = null,
                 nextKey = null
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             LoadResult.Error(e)
         }

@@ -382,6 +382,7 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (!isPlaying) clearScrollingChat()
                     if (isPlaying) {
                         clearFreezeFrame()
                     } else if (player?.playWhenReady == false && lastPausedTimestampMs == 0L) {
@@ -1771,8 +1772,9 @@ class Media3Fragment : PlayerFragment() {
         val group = player.currentTracks.groups.find { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
             ?: return null
         if (group.mediaTrackGroup.length <= 0) return null
-        val formats = (0 until group.mediaTrackGroup.length).map { i ->
+        val formats = (0 until group.mediaTrackGroup.length).mapNotNull { i ->
             val format = group.mediaTrackGroup.getFormat(i)
+            if (format.roleFlags and androidx.media3.common.C.ROLE_FLAG_TRICK_PLAY != 0) return@mapNotNull null
             KickLivePlayback.VideoFormatCandidate(i, format.height, format.frameRate, format.bitrate)
         }
         val index = KickLivePlayback.selectBestVideoFormatIndex(qualityKey, formats) ?: return null

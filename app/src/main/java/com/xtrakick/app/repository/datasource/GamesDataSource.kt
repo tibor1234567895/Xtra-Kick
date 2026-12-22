@@ -4,58 +4,44 @@ import androidx.paging.PagingSource
 import androidx.paging.PagingState
 import com.xtrakick.app.model.ui.Game
 import com.xtrakick.app.repository.KickRepository
-import com.xtrakick.app.util.AppConstants
+import kotlinx.coroutines.CancellationException
 import java.util.Locale
 
 class GamesDataSource(
     private val tags: List<String>?,
     private val kickRepository: KickRepository,
-    private val apiPref: List<String>,
+    @Suppress("UnusedPrivateProperty") private val apiPref: List<String>,
 ) : PagingSource<Int, Game>() {
-    private var api: String? = null
-    private var offset: String? = null
+    private val deduplicator = PageDeduplicator<Int>()
 
-    override suspend fun load(params: LoadParams<Int>): LoadResult<Int, Game> {
-        return if (!offset.isNullOrBlank()) {
-            try {
-                loadFromApi(api, params)
-            } catch (e: Exception) {
-                LoadResult.Error(e)
-            }
-        } else {
-            val apisToTry = listOf(AppConstants.KICK)
-            var lastError: Exception? = null
-            apisToTry.forEach { pref ->
-                try {
-                    return loadFromApi(pref, params)
-                } catch (e: Exception) {
-                    lastError = e
-                }
-            }
-            LoadResult.Error(lastError ?: Exception("No enabled APIs"))
-        }
-    }
-
-    private suspend fun loadFromApi(apiPref: String?, params: LoadParams<Int>): LoadResult<Int, Game> {
-        api = apiPref
-        return when (apiPref) {
-            AppConstants.KICK -> kickLoad(params)
-            else -> throw Exception()
-        }
+    override suspend fun load(params: LoadParams<Int>): LoadResult<Int, Game> = try {
+        kickLoad(params)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        LoadResult.Error(e)
     }
 
     private suspend fun kickLoad(params: LoadParams<Int>): LoadResult<Int, Game> {
-        val page = params.key ?: 1
+        val requestKey = params.key
+        val snapshot = deduplicator.snapshot(params)
+        val page = requestKey ?: 1
         val response = kickRepository.getSubcategories(page = page, limit = params.loadSize)
+        val seenInLoad = HashSet(snapshot.priorIds)
+        val emittedIds = HashSet<String>()
+        val normalizedTags = tags?.mapNotNull { it.trim().lowercase(Locale.ROOT).takeIf(String::isNotEmpty) }?.toSet()
         val list = response.data
             .map { kickRepository.toGame(it) }
             .filter { game ->
-                if (tags.isNullOrEmpty()) true
-                else {
-                    val gameTags = game.tags.orEmpty().mapNotNull { it.name?.trim()?.lowercase(Locale.ROOT) }
-                    tags.any { tag -> gameTags.contains(tag.trim().lowercase(Locale.ROOT)) }
+                normalizedTags.isNullOrEmpty() || game.tags.orEmpty().any { tag ->
+                    tag.name?.trim()?.lowercase(Locale.ROOT) in normalizedTags
                 }
             }
+            .filter { game ->
+                val id = game.dedupKey()
+                if (id == null) true else seenInLoad.add(id).also { added -> if (added) emittedIds.add(id) }
+            }
+        deduplicator.record(snapshot.generation, requestKey, emittedIds)
         return LoadResult.Page(
             data = list,
             prevKey = null,

@@ -65,10 +65,15 @@ class ReleaseVersionTest(unittest.TestCase):
         self.assertEqual(213, version.published_code())
         fetch.assert_called_once_with(version.METADATA_URL)
 
+    def http_error(self, code, message):
+        error = HTTPError(version.METADATA_URL, code, message, None, None)
+        self.addCleanup(error.close)
+        return error
+
     @patch.object(version, "fetch_text")
     def test_legacy_release_can_bootstrap_the_first_cache(self, fetch):
         fetch.side_effect = [
-            HTTPError(version.METADATA_URL, 404, "missing", None, None),
+            self.http_error(404, "missing"),
             'versionCode = 121\nversionName = "2.54.0"\n',
         ]
         self.assertEqual(121, version.published_code())
@@ -76,14 +81,15 @@ class ReleaseVersionTest(unittest.TestCase):
     @patch.object(version, "fetch_text")
     def test_new_releases_without_metadata_cannot_use_the_debug_default(self, fetch):
         fetch.side_effect = [
-            HTTPError(version.METADATA_URL, 404, "missing", None, None),
+            self.http_error(404, "missing"),
             'versionCode = 122\nversionName = "2.55.0"\n',
         ]
         with self.assertRaises(ValueError):
             version.published_code()
 
-    @patch.object(version, "fetch_text", side_effect=HTTPError(version.METADATA_URL, 503, "unavailable", None, None))
+    @patch.object(version, "fetch_text")
     def test_server_errors_do_not_trigger_legacy_bootstrap(self, fetch):
+        fetch.side_effect = self.http_error(503, "unavailable")
         with self.assertRaises(HTTPError):
             version.published_code()
         fetch.assert_called_once()

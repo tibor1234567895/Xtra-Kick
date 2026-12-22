@@ -11,7 +11,9 @@ import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.xtrakick.app.model.chat.ChatEmote
 import com.xtrakick.app.model.chat.ChatMessage
+import com.xtrakick.app.model.chat.Emote
 import com.xtrakick.app.model.chat.KicksDonation
 import com.xtrakick.app.util.chat.ChatBackgroundUtils
 import org.junit.Assert.*
@@ -249,14 +251,35 @@ class ChatAdapterSnapshotTest {
         assertEquals(expected, adapter.currentList)
     }
 
+    @Test
+    fun danmakuUsesChatEmoteOffsetsAndThirdPartyLayers() {
+        val body = android.text.SpannableStringBuilder("😀 Wave Cat Hat")
+        val message = ChatMessage(
+            userName = "Sam", message = body.toString(),
+            emotes = listOf(ChatEmote(id = "42", name = "Wave", url1x = "kick", begin = 2, end = 5)),
+        )
+        val emotes = listOf(
+            Emote(name = "Cat", url1x = "cat", url4x = "large"),
+            Emote(name = "Hat", url1x = "hat", isOverlayEmote = true),
+        )
+        val images = adapter(listOf(message), emotes = emotes, overlay = true).danmakuEmotes(message, body)
+        assertEquals(listOf("kick", "cat"), images.map { it.url1x })
+        assertEquals("hat", images.last().overlayEmote?.url1x)
+        assertEquals("large", images.last().url4x)
+        assertEquals(listOf(3, 5), images.map { it.start })
+        assertEquals(listOf(".", "."), images.map { body.substring(it.start, it.end) })
+    }
+
     private fun adapter(
         messages: List<ChatMessage>,
         dimPendingMessages: Boolean = false,
         fragment: Fragment = Fragment(),
         enableAlternatingLineShadows: Boolean = false,
+        emotes: List<Emote> = emptyList(),
+        overlay: Boolean = false,
     ) = ChatAdapter(
         initialMessages = messages,
-        localChatEmotes = emptyList(), thirdPartyEmotes = emptyList(), globalBadges = emptyList(),
+        localChatEmotes = emptyList(), thirdPartyEmotes = emotes, globalBadges = emptyList(),
         channelBadges = emptyList(), namePaints = emptyList(),
         stvBadges = emptyList(), personalEmoteSets = emptyMap(), stvUsers = emptyList(),
         enableTimestamps = false, timestampFormat = null, firstMsgVisibility = 2,
@@ -267,7 +290,7 @@ class ChatAdapterSnapshotTest {
         showSystemMessageEmotes = false, chatUrl = null, getEmoteBytes = null, fragment = fragment,
         backgroundColor = Color.BLACK, dialogBackgroundColor = Color.BLACK,
         messageTextSize = 14f, emoteSize = 28, badgeSize = 18, emoteQuality = "1", animateGifs = false,
-        animatedEmoteFps = 15, enableOverlayEmotes = false, channelId = null, loggedInUser = null,
+        animatedEmoteFps = 15, enableOverlayEmotes = overlay, channelId = null, loggedInUser = null,
         messageClickListener = null, replyClickListener = null, replyModeClickListener = null, imageClickListener = null,
         dimPendingMessages = dimPendingMessages,
     )

@@ -1,0 +1,276 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:clipToPadding="false"
+    android:paddingHorizontal="24dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/enabled"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/scrolling_enabled" />
+
+        <com.xtrakick.app.ui.player.ScrollingChatView
+            android:id="@+id/preview"
+            android:layout_width="match_parent"
+            android:layout_height="124dp"
+            android:layout_marginBottom="16dp"
+            android:background="#202633"
+            android:importantForAccessibility="no" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/panel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/scrolling_panel" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/interactive"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/scrolling_interactive" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/emotes"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/scrolling_emotes" />
+
+        <TextView
+            android:id="@+id/emoteSizeLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/emoteSize"
+            android:text="@string/chat_emote_size"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/emoteSize"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/chat_emote_size"
+            android:stepSize="10"
+            android:valueFrom="80"
+            android:valueTo="250"
+            app:labelBehavior="gone" />
+
+        <TextView
+            android:id="@+id/sizeLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/size"
+            android:text="@string/text_size"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/size"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/text_size"
+            android:stepSize="1"
+            android:valueFrom="10"
+            android:valueTo="36"
+            app:labelBehavior="gone" />
+
+        <TextView
+            android:id="@+id/speedLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/speed"
+            android:text="@string/scrolling_speed"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/speed"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/scrolling_speed"
+            android:stepSize="10"
+            android:valueFrom="50"
+            android:valueTo="250"
+            app:labelBehavior="gone" />
+
+        <TextView
+            android:id="@+id/opacityLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/opacity"
+            android:text="@string/scrolling_opacity"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/opacity"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/scrolling_opacity"
+            android:stepSize="5"
+            android:valueFrom="10"
+            android:valueTo="100"
+            app:labelBehavior="gone" />
+
+        <TextView
+            android:id="@+id/densityLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/density"
+            android:text="@string/scrolling_density"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/density"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/scrolling_density"
+            android:stepSize="1"
+            android:valueFrom="1"
+            android:valueTo="15"
+            app:labelBehavior="gone" />
+
+        <TextView
+            android:id="@+id/rowsLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/rows"
+            android:text="@string/scrolling_rows"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/rows"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/scrolling_rows"
+            android:stepSize="5"
+            android:valueFrom="10"
+            android:valueTo="100"
+            app:labelBehavior="gone" />
+
+        <TextView
+            android:id="@+id/topLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/top"
+            android:text="@string/scrolling_top"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/top"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/scrolling_top"
+            android:stepSize="5"
+            android:valueFrom="0"
+            android:valueTo="90"
+            app:labelBehavior="gone" />
+
+        <TextView
+            android:id="@+id/bottomLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/bottom"
+            android:text="@string/scrolling_bottom"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/bottom"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/scrolling_bottom"
+            android:stepSize="5"
+            android:valueFrom="0"
+            android:valueTo="90"
+            app:labelBehavior="gone" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/color"
+            android:text="@string/scrolling_color"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <Spinner
+            android:id="@+id/color"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/font"
+            android:text="@string/scrolling_font"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <Spinner
+            android:id="@+id/font"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/random"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/scrolling_random" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/names"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/scrolling_names" />
+
+        <TextView
+            android:id="@+id/weightLabel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:labelFor="@id/weight"
+            android:text="@string/scrolling_weight"
+            android:textAppearance="?attr/textAppearanceBodyMedium" />
+
+        <com.google.android.material.slider.Slider
+            android:id="@+id/weight"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:contentDescription="@string/scrolling_weight"
+            android:stepSize="100"
+            android:valueFrom="100"
+            android:valueTo="900"
+            app:labelBehavior="gone" />
+
+        <com.google.android.material.materialswitch.MaterialSwitch
+            android:id="@+id/outline"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:minHeight="48dp"
+            android:text="@string/scrolling_outline" />
+
+        <com.google.android.material.textfield.TextInputLayout
+            android:id="@+id/filterLayout"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="@string/scrolling_filters"
+            app:helperText="@string/scrolling_filter_hint">
+
+            <com.google.android.material.textfield.TextInputEditText
+                android:id="@+id/filters"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="top"
+                android:inputType="textMultiLine|textNoSuggestions"
+                android:maxLength="1200"
+                android:minLines="2" />
+        </com.google.android.material.textfield.TextInputLayout>
+    </LinearLayout>
+</ScrollView>

@@ -68,6 +68,7 @@ import com.xtrakick.app.ui.common.BaseStateActivity
 import com.xtrakick.app.ui.common.CompactDialogs.constrainSheets
 import com.xtrakick.app.ui.following.KickFollowImportDialog
 import com.xtrakick.app.ui.player.LiveLatencySettings
+import com.xtrakick.app.ui.player.ScrollingChatDialog
 import com.xtrakick.app.util.AuthStateHelper
 import com.xtrakick.app.util.AppConstants
 import kotlin.math.max
@@ -1087,6 +1088,12 @@ class SettingsActivity : BaseStateActivity() {
     class ChatSettingsFragment : MaterialPreferenceFragment() {
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             setPreferencesFromResource(R.xml.chat_preferences, rootKey)
+            findPreference<Preference>("scrolling_chat_settings")?.setOnPreferenceClickListener {
+                if (!childFragmentManager.isStateSaved && childFragmentManager.findFragmentByTag("scrollingChat") == null) {
+                    ScrollingChatDialog().showNow(childFragmentManager, "scrollingChat")
+                }
+                true
+            }
             findPreference<SeekBarPreference>("chatWidth")?.apply {
                 isPersistent = false
                 val stored = requireContext().prefs().getInt(AppConstants.LANDSCAPE_CHAT_WIDTH, 30)

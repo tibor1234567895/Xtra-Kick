@@ -302,6 +302,7 @@ class IvsPlayerFragment : PlayerFragment() {
                             }
                         }
                         if (state != Player.State.PLAYING) {
+                            clearScrollingChat()
                             resetCatchupState()
                         }
                         if (state == Player.State.BUFFERING) {

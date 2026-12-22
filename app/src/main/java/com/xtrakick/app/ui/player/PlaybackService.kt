@@ -316,6 +316,23 @@ class PlaybackPositionWriter @Inject constructor(private val scope: CoroutineSco
 }
 
 @OptIn(UnstableApi::class)
+internal fun HlsMultivariantPlaylist.playbackQualities(): List<Pair<HlsMultivariantPlaylist.Variant, String>> {
+    val playable = variants.filter { it.format.roleFlags and androidx.media3.common.C.ROLE_FLAG_TRICK_PLAY == 0 }
+    if (playable.all { !it.format.label.isNullOrBlank() }) {
+        return playable.map { it to requireNotNull(it.format.label) }
+    }
+    val groupNames = buildMap {
+        for (video in videos) putIfAbsent(video.groupId, video.name)
+    }
+    return playable.mapNotNull { variant ->
+        val name = groupNames[variant.videoGroupId] ?: variant.url.pathSegments.let { segments ->
+            segments.getOrNull(segments.lastIndex - 1)?.takeIf { it.isNotBlank() && it != "hls" }
+        }
+        name?.let { variant to it }
+    }
+}
+
+@OptIn(UnstableApi::class)
 @AndroidEntryPoint
 class PlaybackService : MediaSessionService() {
 
@@ -1270,49 +1287,13 @@ class PlaybackService : MediaSessionService() {
                             }
                             GET_QUALITIES -> {
                                 val playlist = (session.player.currentManifest as? HlsManifest)?.multivariantPlaylist
-                                if (BuildConfig.DEBUG) {
-                                    Log.d(
-                                        "KickVodQuality",
-                                        "service manifest variants=${playlist?.variants?.size ?: 0} " +
-                                            "labels=${playlist?.variants?.map { it.format.label }} " +
-                                            "videoGroups=${playlist?.videos?.map { "${it.groupId}:${it.name}" }} " +
-                                            "urls=${playlist?.variants?.map { it.url.toString() }}"
-                                    )
-                                }
-                                val names = playlist?.variants
-                                    ?.map { it.format.label }
-                                    ?.takeIf { labels -> labels.size == playlist.variants.size && labels.all { !it.isNullOrBlank() } }
-                                    ?.map { it!! }
-                                    ?.toTypedArray()
-                                if (!names.isNullOrEmpty()) {
-                                    if (BuildConfig.DEBUG) {
-                                        Log.d("KickVodQuality", "service usingLabels=${names.toList()}")
-                                    }
-                                    Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(
-                                        NAMES to names,
-                                        CODECS to playlist.variants.map { it.format.codecs }.toTypedArray(),
-                                        BITRATES to playlist.variants.map { it.format.bitrate }.toIntArray(),
-                                        URLS to playlist.variants.map { it.url.toString() }.toTypedArray(),
-                                    )))
-                                } else {
-                                    val variants = playlist?.variants?.mapNotNull { variant ->
-                                        val name = playlist.videos.find { it.groupId == variant.videoGroupId }?.name
-                                            ?: variant.url.toString()
-                                                .substringBeforeLast("/")
-                                                .substringAfterLast("/")
-                                                .takeIf { it.isNotBlank() && it != "hls" }
-                                        name?.let { variant to it }
-                                    }
-                                    if (BuildConfig.DEBUG) {
-                                        Log.d("KickVodQuality", "service usingFallback=${variants?.map { it.second }}")
-                                    }
-                                    Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(
-                                        NAMES to variants?.map { it.second }?.toTypedArray(),
-                                        CODECS to variants?.map { it.first.format.codecs }?.toTypedArray(),
-                                        BITRATES to variants?.map { it.first.format.bitrate }?.toIntArray(),
-                                        URLS to variants?.map { it.first.url.toString() }?.toTypedArray(),
-                                    )))
-                                }
+                                val qualities = playlist?.playbackQualities()
+                                Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(
+                                    NAMES to qualities?.map { it.second }?.toTypedArray(),
+                                    CODECS to qualities?.map { it.first.format.codecs }?.toTypedArray(),
+                                    BITRATES to qualities?.map { it.first.format.bitrate }?.toIntArray(),
+                                    URLS to qualities?.map { it.first.url.toString() }?.toTypedArray(),
+                                )))
                             }
                             GET_DURATION -> {
                                 Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS, bundleOf(

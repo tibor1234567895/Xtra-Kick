@@ -1,22 +1,22 @@
 [versions]
 activity = "1.12.4"
-android-gradle-plugin = "9.6.0-rc01"
+android-gradle-plugin = "9.7.0-alpha01"
 appcompat = "1.8.0"
 coil = "3.7.0"
 constraintlayout = "2.2.2"
-coordinatorlayout = "1.3.0"
-core = "1.19.1"
+coordinatorlayout = "1.4.0"
+core = "1.20.0"
 coroutines = "1.11.0"
 cronet = "500.1.0"
 desugar = "2.1.5"
 documentfile = "1.1.0"
-fragment = "1.9.1"
+fragment = "1.9.2"
 glide = "5.0.10"
 glide-webpdecoder = "2.8.5.0.10"
 hilt = "2.61"
 hilt-extensions = "1.4.0"
 kotlin = "2.5.0"
-ksp = "2.3.15"
+ksp = "2.3.16"
 lifecycle = "2.11.0"
 markwon = "4.6.2"
 material = "1.14.0"
@@ -38,6 +38,7 @@ google-services = "4.6.0"
 detekt = "1.23.8"
 
 [libraries]
+re2j = { module = "com.google.re2j:re2j", version = "1.9" }
 detekt-cli = { module = "io.gitlab.arturbosch.detekt:detekt-cli", version.ref = "detekt" }
 activity = { module = "androidx.activity:activity", version.ref = "activity" }
 appcompat = { module = "androidx.appcompat:appcompat", version.ref = "appcompat" }

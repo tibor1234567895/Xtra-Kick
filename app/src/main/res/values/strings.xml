@@ -1429,4 +1429,39 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="login_expired">This login link is no longer valid. Start login again.</string>
     <string name="update_verifying">Verifying update…</string>
     <string name="update_preparing_install">Preparing installation…</string>
+    <string name="scrolling_value" translatable="false">%1$s  ·  %2$d%3$s</string>
+    <string name="scrolling_chat" translatable="false">Danmaku</string>
+    <string name="scrolling_summary">Show messages moving from right to left over the video</string>
+    <string name="scrolling_enabled">Show over video</string>
+    <string name="scrolling_speed">Scroll speed</string>
+    <string name="scrolling_opacity">Opacity</string>
+    <string name="scrolling_density">Maximum messages per second</string>
+    <string name="scrolling_top">Top margin</string>
+    <string name="scrolling_bottom">Bottom margin</string>
+    <string name="scrolling_color">Text color</string>
+    <string name="scrolling_font">Font</string>
+    <string name="scrolling_random">Random rows instead of top to bottom</string>
+    <string name="scrolling_names">Show usernames</string>
+    <string name="scrolling_weight">Font weight</string>
+    <string name="scrolling_rows">Row density</string>
+    <string name="scrolling_emotes">Show emotes</string>
+    <string name="scrolling_interactive">Tap a message for chat actions</string>
+    <string name="scrolling_panel">Show the chat panel in landscape</string>
+    <string name="scrolling_filters">Blocked words and patterns</string>
+    <string name="scrolling_filter_hint">One per line. Use /pattern/ for a regular expression.</string>
+    <string name="scrolling_filter_error">Check the regular expression.</string>
+    <string name="scrolling_outline">Text outline</string>
+    <string name="scrolling_reset">Reset</string>
+    <string name="scrolling_white">White</string>
+    <string name="scrolling_sender">Sender’s color</string>
+    <string name="scrolling_yellow">Yellow</string>
+    <string name="scrolling_cyan">Cyan</string>
+    <string name="scrolling_green">Green</string>
+    <string name="scrolling_pink">Pink</string>
+    <string name="scrolling_sans">Sans serif</string>
+    <string name="scrolling_serif">Serif</string>
+    <string name="scrolling_mono">Monospace</string>
+    <string name="scrolling_play">What a play!</string>
+    <string name="scrolling_hello">Hello everyone!</string>
+    <string name="scrolling_go">Here we go!</string>
 </resources>

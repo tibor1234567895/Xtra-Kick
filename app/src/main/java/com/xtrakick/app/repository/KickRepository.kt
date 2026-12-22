@@ -3566,21 +3566,15 @@ class KickRepository @Inject constructor(
         }
     }
 
-    suspend fun getChannelClips(channelSlug: String, channelId: String? = null, limit: Int = 20): List<Clip> {
-        var cursor: String? = null
-        val collected = mutableListOf<Clip>()
-        do {
-            val page = getChannelClipsPage(
+    suspend fun getChannelClips(channelSlug: String, channelId: String? = null, limit: Int = 20): List<Clip> =
+        collectUniqueClips(limit) { cursor ->
+            getChannelClipsPage(
                 channelSlug = channelSlug,
                 channelId = channelId,
                 limit = limit,
                 cursor = cursor,
-            ) ?: break
-            collected += page.clips
-            cursor = page.nextCursor
-        } while (!cursor.isNullOrBlank() && collected.size < limit)
-        return collected.distinctBy { it.id }.take(limit)
-    }
+            )
+        }
 
     suspend fun getChannelClipsPage(
         channelSlug: String,
@@ -3641,22 +3635,43 @@ class KickRepository @Inject constructor(
         gameName: String? = null,
         limit: Int = 20,
         time: String? = null,
+    ): List<Clip> = collectUniqueClips(limit) { cursor ->
+        getCategoryClipsPage(
+            categorySlug = categorySlug,
+            gameId = gameId,
+            gameName = gameName,
+            limit = limit,
+            time = time,
+            cursor = cursor,
+        )
+    }
+
+    private suspend fun collectUniqueClips(
+        limit: Int,
+        fetchPage: suspend (cursor: String?) -> KickClipPage?,
     ): List<Clip> {
         var cursor: String? = null
-        val collected = mutableListOf<Clip>()
-        do {
-            val page = getCategoryClipsPage(
-                categorySlug = categorySlug,
-                gameId = gameId,
-                gameName = gameName,
-                limit = limit,
-                time = time,
-                cursor = cursor,
-            ) ?: break
-            collected += page.clips
-            cursor = page.nextCursor
-        } while (!cursor.isNullOrBlank() && collected.size < limit)
-        return collected.distinctBy { it.id }.take(limit)
+        val collected = linkedMapOf<String, Clip>()
+        val visitedCursors = mutableSetOf<String?>(null)
+        var pagesFetched = 0
+        var hasMore = true
+        while (hasMore && collected.size < limit && pagesFetched < 10) {
+            val page = fetchPage(cursor)
+            if (page == null) {
+                hasMore = false
+            } else {
+                pagesFetched++
+                page.clips.forEach { clip ->
+                    val id = clip.id ?: return@forEach
+                    collected.putIfAbsent(id, clip)
+                }
+                cursor = page.nextCursor?.takeIf {
+                    it.isNotBlank() && page.clips.isNotEmpty() && visitedCursors.add(it)
+                }
+                hasMore = cursor != null
+            }
+        }
+        return collected.values.take(limit)
     }
 
     suspend fun getCategoryClipsPage(

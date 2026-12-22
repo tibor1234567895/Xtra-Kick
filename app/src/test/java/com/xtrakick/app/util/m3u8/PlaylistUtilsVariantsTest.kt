@@ -1,8 +1,13 @@
 package com.xtrakick.app.util.m3u8
 
 import android.app.Application
+import android.net.Uri
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
+import com.xtrakick.app.player.lowlatency.HlsPlaylistParser
 import com.xtrakick.app.ui.download.parseDownloadPlaylistQualities
 import com.xtrakick.app.ui.download.selectStreamQualityUrl
+import com.xtrakick.app.ui.player.playbackQualities
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -19,6 +24,30 @@ class PlaylistUtilsVariantsTest {
     private val baseUrl = "https://example.com/live/master.m3u8?token=master"
 
     private fun parse(tags: String) = PlaylistUtils.parseVariantUrls("#EXTM3U\n${tags.trimIndent()}\n", baseUrl)
+
+    @Test
+    @androidx.annotation.OptIn(UnstableApi::class)
+    fun kickSeekPreviewsAreExcludedWithoutShiftingNamesBitratesOrUrls() {
+        val manifest = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="1080p60",NAME="1080p60",DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID="160p30",NAME="160p",DEFAULT=YES
+            #EXT-X-STREAM-INF:BANDWIDTH=9249374,RESOLUTION=1920x1080,VIDEO="1080p60"
+            0.m3u8
+            #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=427805,RESOLUTION=640x360,URI="15.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=230000,RESOLUTION=284x160,VIDEO="160p30"
+            4.m3u8
+            #EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=147058,RESOLUTION=284x160,URI="16.m3u8"
+        """.trimIndent()
+        val playlist = HlsPlaylistParser().parse(
+            Uri.parse("https://example.com/session-id/master.m3u8"), manifest.byteInputStream(),
+        ) as HlsMultivariantPlaylist
+        assertEquals(4, playlist.variants.size)
+        val qualities = playlist.playbackQualities()
+        assertEquals(listOf("1080p60", "160p"), qualities.map { it.second })
+        assertEquals(listOf(9249374, 230000), qualities.map { it.first.format.bitrate })
+        assertEquals(listOf("0.m3u8", "4.m3u8"), qualities.map { it.first.url.lastPathSegment })
+    }
 
     @Test
     fun subtitleLanguagesDoNotBecomeQualitiesOrShiftUrls() {

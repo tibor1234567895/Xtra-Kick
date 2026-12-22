@@ -29,15 +29,19 @@ import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import com.xtrakick.app.ui.player.PlaybackPositionWriter
 import com.xtrakick.app.ui.player.PlayerViewModel
+import com.xtrakick.app.ui.player.scrollingText
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -459,6 +463,49 @@ class ChatLoadingTest {
         assertSame(donation, relative.kicksDonation)
         assertSame(gift, relative.giftedSubInfo)
     }
+
+    @Test fun danmakuReceivesOwnSendOnceRegardlessOfConfirmationOrder() = runBlocking {
+        login()
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_LOGIN, "tester").commit()
+        val confirm = ChatViewModel::class.java.getDeclaredMethod(
+            "handleOptimisticHttpSuccess", String::class.java, String::class.java,
+            Long::class.javaPrimitiveType, Continuation::class.java,
+        ).apply { isAccessible = true }
+        val receive = ChatViewModel::class.java.getDeclaredMethod(
+            "emitKickMessages", List::class.java, Long::class.javaObjectType,
+            Boolean::class.javaPrimitiveType, Boolean::class.javaPrimitiveType, Continuation::class.java,
+        ).apply { isAccessible = true }
+        val confirmed = mutableListOf<ChatMessage>()
+        val collector = launch(start = CoroutineStart.UNDISPATCHED) {
+            viewModel.updateMessages.collect { it.confirmedSend?.let(confirmed::add) }
+        }
+        suspend fun checkSend(id: String, httpFirst: Boolean, httpId: String? = id) {
+            val pending = insertOptimisticMessage("hello")
+            val echo = ChatMessage(id = id, userId = "43", userLogin = "tester", message = "hello")
+            suspend fun http() = suspendCoroutineUninterceptedOrReturn<Unit> { cont ->
+                confirm.invoke(viewModel, pending.id, httpId, currentSessionGeneration(), cont)
+            }
+            if (httpFirst) http()
+            yield()
+            assertEquals(if (httpFirst && httpId != null) 1 else 0, confirmed.size)
+            val _ = suspendCoroutineUninterceptedOrReturn<Any> { cont ->
+                receive.invoke(viewModel, listOf(echo), null, false, false, cont)
+            }
+            if (!httpFirst) http()
+            yield()
+            assertEquals(listOf(id), confirmed.map { it.id })
+            assertEquals("hello", confirmed.single().scrollingText(showName = false))
+            confirmed.clear()
+        }
+        try {
+            checkSend("http-first", httpFirst = true)
+            checkSend("echo-first", httpFirst = false)
+            checkSend("http-without-id", httpFirst = true, httpId = null)
+        } finally {
+            collector.cancel()
+        }
+    }
+
     @Test fun moderatedOptimisticRowsStayDeletedAndInPlaceAfterEcho() = runBlocking {
         for (hasFollowingMessage in listOf(false, true)) {
             val pending = ChatMessage(id = "pending:test", userId = "43", message = "hello", isPending = true, isDeleted = true)
@@ -523,7 +570,9 @@ class ChatLoadingTest {
             Long::class.javaPrimitiveType,
             Continuation::class.java,
         ).apply { isAccessible = true }
+        val update = async(start = CoroutineStart.UNDISPATCHED) { withTimeout(2_000) { viewModel.updateMessages.first() } }
         suspendCoroutineUninterceptedOrReturn<Unit> { cont -> confirm.invoke(viewModel, entry, generation, cont) }
+        assertNull(update.await().confirmedSend)
 
         val visible = viewModel.chatMessages.single()
         assertEquals("srv-mod", visible.id)

@@ -83,6 +83,7 @@ import androidx.navigation.fragment.findNavController
 import androidx.recyclerview.widget.RecyclerView
 import com.xtrakick.app.R
 import com.xtrakick.app.databinding.FragmentPlayerBinding
+import com.xtrakick.app.model.chat.ChatMessage
 import com.xtrakick.app.model.ui.Clip
 import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.model.ui.Stream
@@ -90,6 +91,7 @@ import com.xtrakick.app.model.ui.Video
 import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.ui.channel.ChannelPagerFragmentDirections
 import com.xtrakick.app.ui.channel.FollowChannelBottomSheet
+import com.xtrakick.app.ui.chat.ChatAdapter
 import com.xtrakick.app.ui.chat.ChatFragment
 import com.xtrakick.app.ui.common.BaseNetworkFragment
 import com.xtrakick.app.ui.common.RadioButtonDialogFragment
@@ -387,9 +389,34 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         return current.coerceAtMost(duration)
     }
 
+    internal fun removeDeletedComments(messages: List<ChatMessage>) {
+        bindingOrNull?.scrollingChat?.removeDeleted(messages)
+    }
+
+    private fun refreshScrollingChat() {
+        val overlay = bindingOrNull?.scrollingChat ?: return
+        overlay.isVisible = ScrollingChatSettings.isEnabled(prefs) && !prefs.getBoolean(AppConstants.CHAT_DISABLE, false)
+        if (overlay.isVisible) overlay.configure(ScrollingChatSettings.read(prefs)) else overlay.clear()
+    }
+
+    internal fun clearScrollingChat() {
+        bindingOrNull?.scrollingChat?.clear()
+    }
+
+    private fun scrollingChatActive(): Boolean =
+        bindingOrNull?.scrollingChat?.isVisible == true && isResumed &&
+            activity?.isInPictureInPictureMode == false && canEnterPictureInPicture() &&
+            bindingOrNull?.offlineOverlay?.isVisible == false
+
+    internal fun showScrollingMessage(message: ChatMessage, adapter: ChatAdapter) {
+        if (isMaximized && scrollingChatActive() && isPlaybackPlaying()) {
+            binding.scrollingChat.offer(message, adapter = adapter)
+        }
+    }
+
     fun isChatPlaybackPlaying(): Boolean =
         isMaximized &&
-            bindingOrNull?.chatLayout?.isVisible == true &&
+            (bindingOrNull?.chatLayout?.isVisible == true || scrollingChatActive()) &&
             ((viewModel.quality == CHAT_ONLY_QUALITY && chatOnlyPositionMs != null) || isPlaybackPlaying())
 
     protected fun seekChatOnly(position: Long): Boolean {
@@ -879,7 +906,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             } else {
                 disableBackground()
             }
-            isChatOpen = prefs.getBoolean(AppConstants.KEY_CHAT_OPENED, true) && !prefs.getBoolean(AppConstants.CHAT_DISABLE, false)
+            isChatOpen = shouldShowLandscapeChat()
             ensureChatWidthLandscape()
             chatOpenProgress = if (isChatOpen) 1f else 0f
             resizeMode = prefs.getInt(AppConstants.ASPECT_RATIO_LANDSCAPE, AspectRatioFrameLayout.RESIZE_MODE_FIT)
@@ -2537,7 +2564,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                     // After rotate while maximized (e.g. leave portrait PiP restore into landscape),
                     // always rebuild landscape chat from the user preference — not the temporary
                     // hideChatLayout() state used while minimized.
-                    restoreLandscapeChatIfNeeded(animate = false)
+                    restoreLandscapeChatIfNeeded()
                 } else {
                     showStatusBar()
                     chatProgressAnimator?.cancel()
@@ -2834,22 +2861,9 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         settleChatOpen(open = true, animate = true)
     }
 
-    private fun hideChatLayout(animate: Boolean = false) {
+    private fun hideChatLayout() {
         // Visual-only hide (minimize / system PiP). Does not change isChatOpen / prefs.
-        if (animate) {
-            animateChatOpenProgressTo(0f)
-        } else {
-            applyChatOpenProgress(0f, finalize = true)
-        }
-    }
-
-    private fun showChatLayout(animate: Boolean = false) {
-        ensureChatWidthLandscape()
-        if (animate) {
-            animateChatOpenProgressTo(1f)
-        } else {
-            applyChatOpenProgress(1f, finalize = true)
-        }
+        applyChatOpenProgress(0f, finalize = true)
     }
 
     private fun settleChatOpen(open: Boolean, animate: Boolean) {
@@ -2867,9 +2881,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     /** User preference for landscape chat (not the temporary hide used by minimize/PiP). */
-    private fun refreshChatOpenFromPrefs() {
-        isChatOpen = prefs.getBoolean(AppConstants.KEY_CHAT_OPENED, true) && !prefs.getBoolean(AppConstants.CHAT_DISABLE, false)
-    }
+    private fun shouldShowLandscapeChat() =
+        prefs.getBoolean(AppConstants.KEY_CHAT_OPENED, true) && !prefs.getBoolean(AppConstants.CHAT_DISABLE, false)
 
     private fun ensureChatWidthLandscape() {
         val metrics = resources.displayMetrics
@@ -2885,23 +2898,15 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         chatWidthLandscape = (screenWidth * (percent / 100f)).roundToInt()
     }
 
-    /**
-     * Restores landscape chat after in-app minimize or system PiP.
-     * Minimize only hides chat visually; user preference stays in [isChatOpen] / prefs.
-     */
-    private fun restoreLandscapeChatIfNeeded(animate: Boolean = false) {
-        if (!isAdded || _binding == null || isPortrait) {
-            return
-        }
-        refreshChatOpenFromPrefs()
+    private fun restoreLandscapeChatIfNeeded(onlyIfChanged: Boolean = false) {
+        if (!isAdded || _binding == null || isPortrait) return
+        val open = shouldShowLandscapeChat()
+        if (onlyIfChanged && open == isChatOpen) return
+        isChatOpen = open
         ensureChatWidthLandscape()
-        updateChatToggleButton(isChatOpen)
-        if (isChatOpen) {
-            showChatLayout(animate = animate)
-            scrollChatToBottomIfFollowing()
-        } else {
-            hideChatLayout(animate = false)
-        }
+        updateChatToggleButton(open)
+        applyChatOpenProgress(if (open) 1f else 0f, finalize = true)
+        if (open) scrollChatToBottomIfFollowing()
     }
 
     private fun updateChatToggleButton(open: Boolean) {
@@ -3412,6 +3417,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     open fun showOfflineOverlay(messageResId: Int = R.string.stream_ended) {
+        clearScrollingChat()
         if (_binding == null) return
         if (isVideoZoomActive()) {
             resetVideoZoom(showIndicator = false)
@@ -3639,6 +3645,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     fun changePlayerMode() {
         val videoEnabled = canEnterPictureInPicture()
+        if (!videoEnabled) clearScrollingChat()
         if (!videoEnabled && !viewModel.restoreQuality) clearVideoReturn()
         updateChatOnlyLayout()
         with(binding) {
@@ -3686,11 +3693,20 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     private fun createControllerTapDetector(viewBinding: FragmentPlayerBinding, doubleTap: Boolean): GestureDetector =
         GestureDetector(viewBinding.root.context, object : GestureDetector.SimpleOnGestureListener() {
-            private fun toggleController(): Boolean {
+            private fun toggleController(event: MotionEvent): Boolean {
                 if (_binding !== viewBinding || viewBinding.offlineOverlay.isVisible) return false
                 if (viewBinding.playerControls.root.isVisible) {
                     if (controllerHideOnTouch) hideController()
                 } else {
+                    if (scrollingChatActive()) {
+                        val overlay = viewBinding.scrollingChat
+                        val position = IntArray(2)
+                        overlay.getLocationOnScreen(position)
+                        overlay.messageAt(event.rawX - position[0], event.rawY - position[1], event.eventTime)?.let {
+                            activeChatFragment()?.openDanmakuMessage(it)
+                            return true
+                        }
+                    }
                     showController()
                     updateProgress()
                 }
@@ -3698,10 +3714,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             }
 
             override fun onSingleTapUp(e: MotionEvent): Boolean =
-                (!doubleTap || isPortrait) && toggleController()
+                (!doubleTap || isPortrait) && toggleController(e)
 
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean =
-                doubleTap && !isPortrait && toggleController()
+                doubleTap && !isPortrait && toggleController(e)
 
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (_binding !== viewBinding) return false
@@ -4262,6 +4278,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
 
     override fun onResume() {
         super.onResume()
+        refreshScrollingChat()
         videoReturnPending = false
         isScreenOff = false
         hasLockedScreenSinceLastPip = false
@@ -4277,6 +4294,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             useController = false
         } else {
             clearPipDismissState()
+            if (isMaximized) restoreLandscapeChatIfNeeded(onlyIfChanged = true)
             setPipActions(isPlaybackPlaying())
         }
         applyRefreshRateCap()
@@ -4581,7 +4599,10 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean) {
-        if (isInPictureInPictureMode) clearVideoReturn()
+        if (isInPictureInPictureMode) {
+            clearScrollingChat()
+            clearVideoReturn()
+        }
         hasLockedScreenSinceLastPip = false
         (activity as? MainActivity)?.hasLockedScreenSinceLastPip = false
         if (isInPictureInPictureMode) {
@@ -4637,7 +4658,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 }
                 // System PiP hides chat while active; restore the user's landscape preference on exit.
                 if (isMaximized && !isPortrait) {
-                    restoreLandscapeChatIfNeeded(animate = false)
+                    restoreLandscapeChatIfNeeded()
                 }
                 if (isMaximized && isPortrait) {
                     chatLayout.visibility = View.VISIBLE
@@ -4662,6 +4683,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
     }
 
     override fun onPause() {
+        clearScrollingChat()
         super.onPause()
         videoReturnPending = videoType == STREAM && bindingOrNull?.playerSurface?.isShown == true &&
             canEnterPictureInPicture() && isPlaybackPlaying() && !isGenuinePip() && shouldContinuePlaybackInBackground()
@@ -5006,6 +5028,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         with(binding) {
             resetVideoZoom(false)
             isMaximized = false
+            clearScrollingChat()
             playerLayout.isMinimized = true
             aspectRatioFrameLayout.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
             if (videoType == STREAM && chatFragment?.emoteMenuIsVisible() == true) {
@@ -5101,7 +5124,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 chatLayout.visibility = View.VISIBLE
             } else {
                 hideStatusBar()
-                restoreLandscapeChatIfNeeded(animate = false)
+                restoreLandscapeChatIfNeeded()
             }
             slidingLayout.animate().apply {
                 translationX(0f)
@@ -5124,7 +5147,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                                 // Re-apply after the mini-player scale animation so chat width/margins
                                 // match the restored full-size landscape layout.
                                 if (!isPortrait && isMaximized) {
-                                    restoreLandscapeChatIfNeeded(animate = false)
+                                    restoreLandscapeChatIfNeeded()
                                 }
                                 if (isMaximized && videoStatsActiveInSession && !requireActivity().isInPictureInPictureMode) {
                                     videoStatsOverlay.visibility = View.VISIBLE

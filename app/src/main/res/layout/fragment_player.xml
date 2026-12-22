@@ -46,6 +46,13 @@
 
             </androidx.media3.ui.AspectRatioFrameLayout>
 
+            <com.xtrakick.app.ui.player.ScrollingChatView
+                android:id="@+id/scrollingChat"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:importantForAccessibility="no"
+                android:visibility="gone" />
+
             <androidx.media3.ui.SubtitleView
                 android:id="@+id/subtitleView"
                 android:layout_width="match_parent"

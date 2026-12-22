@@ -43,6 +43,7 @@ import android.view.MotionEvent
 import com.xtrakick.app.model.chat.ChatBadge
 import com.xtrakick.app.model.chat.ChatEmote
 import com.xtrakick.app.model.chat.ChatEmoteSpan
+import com.xtrakick.app.model.chat.Image
 import com.xtrakick.app.util.chat.ChatAdapterUtils
 import com.xtrakick.app.util.chat.ChatBackgroundUtils
 import com.xtrakick.app.util.chat.ChatListParityUtils
@@ -390,6 +391,38 @@ class ChatAdapter(
     private var lastTapAt = 0L
     @Volatile
     var animationsFrozen: Boolean = false
+
+    internal fun danmakuEmotes(message: ChatMessage, body: SpannableStringBuilder): List<Image> {
+        val user = message.userId?.takeIf { showPersonalEmotes }?.let { id ->
+            synchronized(stvUsers) { ChatAdapterUtils.lookupStvUser(stvUsers, id) }
+        }
+        val images = arrayListOf<Image>()
+        ChatAdapterUtils.prepareEmotes(
+            message, body.toString(), body, 0, images, null, enableOverlayEmotes, false, null,
+            chatUrl, getEmoteBytes, localChatEmotes, showPersonalEmotes, personalEmoteSets, user,
+            thirdPartyEmotes, savedLocalChatEmotes, savedLocalEmotes,
+        )
+        return images
+    }
+
+    internal fun loadDanmakuEmote(
+        image: Image,
+        size: Int,
+        host: View,
+        active: () -> Boolean,
+        loaded: (Drawable) -> Unit,
+    ) {
+        val current = { active() && fragment.isAdded && fragment.view != null && host.isAttachedToWindow }
+        ChatAdapterUtils.loadImage(fragment, image, emoteQuality, size, host, animatedEmoteFps, animateGifs, current) {
+            if (it != null && current()) {
+                loaded(ChatAdapterUtils.prepareDrawableForChat(fragment, it, size, host, animateGifs, animatedEmoteFps))
+            }
+        }
+    }
+
+    internal fun openDanmakuMessage(message: ChatMessage) {
+        messageClickListener?.invoke(channelId, message)
+    }
 
     private fun bindMessage(holder: ViewHolder, position: Int) {
         val messages = currentList

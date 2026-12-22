@@ -8,14 +8,17 @@ import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.repository.KickWebsiteSearchMapper
 import kotlinx.coroutines.CancellationException
 import com.xtrakick.app.util.AppConstants
+import java.util.Locale
 
 class SearchStreamsDataSource(
     private val query: String,
     private val kickRepository: KickRepository,
     private val useLegacyKickSearch: Boolean,
 ) : PagingSource<String, Stream>() {
+    @Volatile
     private var matchingEvents: List<KickEvent>? = null
-    private val emittedEventChannels = mutableSetOf<String>()
+    private val eventDeduplicator = PageDeduplicator<String>()
+    private val directoryDeduplicator = PageDeduplicator<String>()
     private val languageCodes = StreamsDataSource.requestedLanguageCodes(null, listOf(query))
     private val languageSource = if (!useLegacyKickSearch && languageCodes.isNotEmpty()) {
         StreamsDataSource("VIEWER_COUNT", languages = languageCodes.toTypedArray(), kickRepository = kickRepository,
@@ -64,17 +67,25 @@ class SearchStreamsDataSource(
     }
 
     private suspend fun loadEvent(params: LoadParams<String>, events: List<KickEvent>): LoadResult<String, Stream> {
-        val eventIndex = params.key?.substringBefore(':')?.toIntOrNull() ?: 0
-        val cursor = params.key?.substringAfter(':', "")?.takeIf { it.isNotBlank() }
-        val event = events[eventIndex]
+        val requestKey = params.key
+        val snapshot = eventDeduplicator.snapshot(params)
+        val eventIndex = requestKey?.substringBefore(':')?.toIntOrNull() ?: 0
+        val cursor = requestKey?.substringAfter(':', "")?.takeIf { it.isNotBlank() }
+        val event = events.getOrNull(eventIndex) ?: return LoadResult.Page(emptyList(), null, null)
         val response = kickRepository.getEventStreams(event.id, cursor)
+        val seenInLoad = HashSet(snapshot.priorIds)
+        val emittedIds = HashSet<String>()
         val streams = kickRepository.toEventStreams(event, response.streams)
             .filter { stream ->
                 val key = stream.channelId ?: stream.channelLogin ?: return@filter false
-                emittedEventChannels.add(key)
+                seenInLoad.add(key).also { added -> if (added) emittedIds.add(key) }
             }
+        eventDeduplicator.record(snapshot.generation, requestKey, emittedIds)
+        val candidateNext = response.nextCursor?.takeIf { it.isNotBlank() && it != cursor }
+            ?.let { "$eventIndex:$it" }
+            ?.takeIf { it !in snapshot.priorKeys }
         val nextKey = when {
-            !response.nextCursor.isNullOrBlank() && response.nextCursor != cursor -> "$eventIndex:${response.nextCursor}"
+            candidateNext != null -> candidateNext
             eventIndex + 1 < events.size -> "${eventIndex + 1}:"
             else -> null
         }
@@ -82,19 +93,30 @@ class SearchStreamsDataSource(
     }
 
     private suspend fun loadDirectory(params: LoadParams<String>): LoadResult<String, Stream> {
-        var page = params.key?.toIntOrNull() ?: 1
+        val requestKey = params.key
+        val snapshot = directoryDeduplicator.snapshot(params)
+        var page = requestKey?.toIntOrNull() ?: 1
         var nextPage: Int? = page
+        val seenInLoad = HashSet(snapshot.priorIds)
+        val emittedIds = HashSet<String>()
         val streams = mutableListOf<Stream>()
         var scannedPages = 0
         while (streams.size < minOf(params.loadSize, 8) && nextPage != null && scannedPages < 8) {
             val response = kickRepository.getLivestreams(page = page, limit = params.loadSize, sort = "desc")
-            streams += response.data
+            response.data
                 .filter { StreamsDataSource.matchesSearchTag(it, query) }
                 .map { kickRepository.toStream(it) }
+                .forEach { stream ->
+                    val key = stream.channelId ?: stream.channelLogin?.lowercase(Locale.ROOT) ?: stream.id
+                    if (key.isNullOrBlank() || seenInLoad.add(key).also { added -> if (added) emittedIds.add(key) }) {
+                        streams += stream
+                    }
+                }
             scannedPages++
             nextPage = if (!response.nextPageUrl.isNullOrBlank()) page + 1 else null
             page++
         }
+        directoryDeduplicator.record(snapshot.generation, requestKey, emittedIds)
         return LoadResult.Page(data = streams, prevKey = null, nextKey = nextPage?.toString())
     }
 

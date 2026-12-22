@@ -34,9 +34,8 @@ internal fun SurfaceView.copyVideoFrame(probe: Boolean = false, done: (Int, Bitm
         done(PixelCopy.ERROR_SOURCE_NO_DATA, null)
         return
     }
-    val scale = minOf(1f, 960f / maxOf(width, height))
-    val w = if (probe) 1 else (width * scale).toInt().coerceAtLeast(1)
-    val h = if (probe) 1 else (height * scale).toInt().coerceAtLeast(1)
+    val w = if (probe) 1 else width
+    val h = if (probe) 1 else height
     val snapshot = source.copyForReadback() ?: return done(PixelCopy.ERROR_SOURCE_INVALID, null)
     Dispatchers.IO.asExecutor().execute {
         try {

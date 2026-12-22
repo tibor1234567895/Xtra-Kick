@@ -2642,6 +2642,7 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.newMessage.collect { result ->
+                                showScrollingMessage(result.first)
                                 scheduleRenderBufferedMessages()
                                 messageDialog?.newMessage(result.first)
                                 replyDialog?.newMessage(result.first)
@@ -2669,7 +2670,10 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            viewModel.removeMessages.collect { renderBufferedMessages() }
+                            viewModel.removeMessages.collect {
+                                (parentFragment as? PlayerFragment)?.clearScrollingChat()
+                                renderBufferedMessages()
+                            }
                         }
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
@@ -2695,7 +2699,9 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
-                            viewModel.updateMessages.collect { updatedMessages ->
+                            viewModel.updateMessages.collect { (updatedMessages, confirmedSend) ->
+                                confirmedSend?.let(::showScrollingMessage)
+                                (parentFragment as? PlayerFragment)?.removeDeletedComments(updatedMessages)
                                 updatedMessages.forEach { ChatAdapterUtils.invalidatePreparedMessage(it) }
                                 renderBufferedMessages()
                                 updatedMessages.forEach { message ->
@@ -3045,7 +3051,16 @@ class ChatFragment : BaseNetworkFragment(), MessageClickedDialog.OnButtonClickLi
         }
     }
 
+    private fun showScrollingMessage(message: ChatMessage) {
+        adapter?.let { (parentFragment as? PlayerFragment)?.showScrollingMessage(message, it) }
+    }
+
+    internal fun openDanmakuMessage(message: ChatMessage) {
+        if (!childFragmentManager.isStateSaved) adapter?.openDanmakuMessage(message)
+    }
+
     fun seekTo(position: Long) {
+        (parentFragment as? PlayerFragment)?.clearScrollingChat()
         viewModel.seekTo(position)
     }
 

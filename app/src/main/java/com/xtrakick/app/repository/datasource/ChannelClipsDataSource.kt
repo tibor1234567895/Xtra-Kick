@@ -19,6 +19,7 @@ class ChannelClipsDataSource(
     private val endedAt: String?,
     private val kickRepository: KickRepository,
 ) : PagingSource<String, Clip>() {
+    private val deduplicator = PageDeduplicator<String>()
 
     override suspend fun load(params: LoadParams<String>): LoadResult<String, Clip> {
         if (channelLogin.isNullOrBlank()) {
@@ -42,7 +43,7 @@ class ChannelClipsDataSource(
                     else -> null
                 }
             }
-            loadSortedClipPage(params, sort, startedAt, endedAt) { cursor, limit, serverSort ->
+            loadSortedClipPage(params, sort, startedAt, endedAt, deduplicator) { cursor, limit, serverSort ->
                 kickRepository.getChannelClipsPage(
                     channelSlug = channelLogin,
                     channelId = channelId,
@@ -64,32 +65,52 @@ class ChannelClipsDataSource(
 
 internal const val RECENT_CLIP_SORT_LIMIT = 100
 private const val RECENT_CLIP_PAGE_SIZE = 20
+private const val MAX_EMPTY_CLIP_PAGES = 5
 
 internal suspend fun loadSortedClipPage(
     params: PagingSource.LoadParams<String>,
     sort: String?,
     startedAt: String?,
     endedAt: String?,
+    deduplicator: PageDeduplicator<String> = PageDeduplicator(),
     fetch: suspend (cursor: String?, limit: Int, sort: String?) -> KickRepository.KickClipPage,
 ): PagingSource.LoadResult.Page<String, Clip> {
     val sortRecent = sort in setOf("time", "date", "duration")
-    var cursor = params.key
-    val clips = mutableListOf<Clip>()
-    val cursors = mutableSetOf(cursor)
-    var remainingPages = if (sortRecent) RECENT_CLIP_SORT_LIMIT / RECENT_CLIP_PAGE_SIZE else 1
-    while (remainingPages > 0) {
+    val requestKey = params.key
+    val snapshot = deduplicator.snapshot(params)
+    val start = startedAt?.let(KickApiHelper::parseIso8601DateUTC)
+    val end = endedAt?.let(KickApiHelper::parseIso8601DateUTC)
+    var cursor = requestKey
+    val pageIds = HashSet<String>()
+    val clips = mutableListOf<Pair<Clip, Long>>()
+    val visitedCursors = mutableSetOf<String?>()
+    val maxPages = if (sortRecent) RECENT_CLIP_SORT_LIMIT / RECENT_CLIP_PAGE_SIZE else MAX_EMPTY_CLIP_PAGES
+    var pagesFetched = 0
+    while (pagesFetched < maxPages && (sortRecent || clips.isEmpty())) {
+        visitedCursors.add(cursor)
         val page = fetch(
             cursor,
             if (sortRecent) RECENT_CLIP_PAGE_SIZE else maxOf(params.loadSize, RECENT_CLIP_PAGE_SIZE),
             if (sortRecent) "time" else sort,
         )
-        clips.addAll(page.clips)
-        cursor = page.nextCursor?.takeIf { next -> next.isNotBlank() && page.clips.isNotEmpty() && cursors.add(next) }
-        remainingPages--
+        pagesFetched++
+        page.clips.forEach { clip ->
+            val id = clip.id
+            if (id != null && (id in snapshot.priorIds || !pageIds.add(id))) return@forEach
+            val date = clip.uploadDate?.let(KickApiHelper::parseIso8601DateUTC)
+            val timestamp = date ?: Long.MIN_VALUE
+            val inRange = (date != null || (start == null && end == null)) &&
+                (start == null || timestamp >= start) &&
+                (end == null || timestamp <= end)
+            if (inRange) {
+                clips.add(clip to timestamp)
+            }
+        }
+        cursor = page.nextCursor?.takeIf { next ->
+            next.isNotBlank() && page.clips.isNotEmpty() && next !in snapshot.priorKeys && next !in visitedCursors
+        }
         if (cursor == null) break
     }
-    val start = startedAt?.let(KickApiHelper::parseIso8601DateUTC)
-    val end = endedAt?.let(KickApiHelper::parseIso8601DateUTC)
     val comparator = when (sort) {
         "time", "date" -> compareByDescending<Pair<Clip, Long>> { it.second }
             .thenByDescending { it.first.viewCount ?: -1 }
@@ -98,19 +119,22 @@ internal suspend fun loadSortedClipPage(
         else -> compareByDescending<Pair<Clip, Long>> { it.first.viewCount ?: -1 }
             .thenByDescending { it.second }
     }
-    val sorted = clips.asSequence()
-        .distinctBy { it.id }
+    val sorted = clips
+        .asSequence()
         .take(if (sortRecent) RECENT_CLIP_SORT_LIMIT else clips.size)
-        .mapNotNull { clip ->
-            val date = clip.uploadDate?.let(KickApiHelper::parseIso8601DateUTC)
-            if (date == null && (start != null || end != null)) return@mapNotNull null
-            val timestamp = date ?: Long.MIN_VALUE
-            if (start != null && timestamp < start) return@mapNotNull null
-            if (end != null && timestamp > end) return@mapNotNull null
-            clip to timestamp
-        }
         .sortedWith(comparator)
         .map { it.first }
         .toList()
-    return PagingSource.LoadResult.Page(sorted, prevKey = null, nextKey = if (sortRecent) null else cursor)
+    deduplicator.record(
+        generation = snapshot.generation,
+        requestKey = requestKey,
+        emittedIds = pageIds,
+        visitedKeys = visitedCursors,
+    )
+    return PagingSource.LoadResult.Page(
+        data = sorted,
+        prevKey = null,
+        // New clips outside the date range still advance a view-sorted feed.
+        nextKey = if (sortRecent || (pageIds.isEmpty() && sorted.isEmpty())) null else cursor,
+    )
 }

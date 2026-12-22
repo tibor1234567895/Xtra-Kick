@@ -20,6 +20,7 @@ class GameClipsDataSource(
     private val endedAt: String?,
     private val kickRepository: KickRepository,
 ) : PagingSource<String, Clip>() {
+    private val deduplicator = PageDeduplicator<String>()
 
     override suspend fun load(params: LoadParams<String>): LoadResult<String, Clip> {
         if (gameId.isNullOrBlank() && gameSlug.isNullOrBlank() && gameName.isNullOrBlank()) {
@@ -56,7 +57,7 @@ class GameClipsDataSource(
                 else -> null
             }
         }
-        return loadSortedClipPage(params, sort, startedAt, endedAt) { cursor, limit, serverSort ->
+        return loadSortedClipPage(params, sort, startedAt, endedAt, deduplicator) { cursor, limit, serverSort ->
             kickRepository.getCategoryClipsPage(
                 categorySlug = slug,
                 gameId = gameId,

@@ -12,91 +12,87 @@ class SearchChannelsDataSource(
     private val kickRepository: KickRepository,
     private val useLegacyKickSearch: Boolean,
 ) : PagingSource<Int, User>() {
-    private var offset: String? = null
-    private val emittedTypesenseSlugs = mutableSetOf<String>()
+    private val searchResults = PageDeduplicator<Int>()
+    private val legacyDeduplicator = PageDeduplicator<Int>()
+    private var usingTypesenseFallback = false
 
     companion object {
         private const val KEY_WEBSITE_SEARCH = 10000
     }
 
     override suspend fun load(params: LoadParams<Int>): LoadResult<Int, User> {
-        val trimmedQuery = query.trim()
-        return if (trimmedQuery.isBlank()) {
-            LoadResult.Page(
-                data = emptyList(),
-                prevKey = null,
-                nextKey = null
-            )
-        } else {
-            try {
-                val key = params.key ?: 1
-                if (key == KEY_WEBSITE_SEARCH) {
-                    loadWebsiteSearchResults()
-                } else if (params.key != null && !offset.isNullOrBlank() && useLegacyKickSearch) {
-                    kickLegacyLoad(params)
-                } else if (useLegacyKickSearch) {
+        if (query.isBlank()) return LoadResult.Page(emptyList(), null, null)
+        if (params is LoadParams.Refresh) usingTypesenseFallback = false
+        return try {
+            when {
+                params.key == KEY_WEBSITE_SEARCH -> loadWebsiteSearchResults(params)
+                !useLegacyKickSearch || usingTypesenseFallback -> kickTypesenseLoad(params)
+                else -> {
                     val result = kickLegacyLoad(params)
-                    if (result is LoadResult.Page && KickSearchLoadStrategy.shouldTryNextApi("kick", useLegacyKickSearch, result)) {
+                    if (params.key == null && KickSearchLoadStrategy.shouldTryNextApi("kick", useLegacyKickSearch, result)) {
+                        usingTypesenseFallback = true
                         kickTypesenseLoad(params)
-                    } else {
-                        result
-                    }
-                } else {
-                    kickTypesenseLoad(params)
+                    } else result
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                LoadResult.Error(e)
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            LoadResult.Error(e)
         }
     }
 
     private suspend fun kickTypesenseLoad(params: LoadParams<Int>): LoadResult<Int, User> {
         val page = params.key ?: 1
         val pageSize = params.loadSize.coerceIn(10, 50)
+        val snapshot = searchResults.snapshot(params)
         return try {
             val result = kickRepository.searchTypesenseChannels(
                 query = query,
                 page = page,
                 perPage = pageSize
             )
-            val users = result.hits.map { KickWebsiteSearchMapper.toUser(it.document) }
-            if (params.key == null) emittedTypesenseSlugs.clear()
-            result.hits.mapNotNullTo(emittedTypesenseSlugs) { it.document.slug?.lowercase() }
+            val keys = KickSearchLoadStrategy.ResultKeys(snapshot.priorIds)
+            val users = result.hits.mapNotNull { hit ->
+                if (!keys.add(hit.document.id, hit.document.slug)) return@mapNotNull null
+                KickWebsiteSearchMapper.toUser(hit.document)
+            }
+            searchResults.record(snapshot.generation, params.key, keys.emitted)
             val totalFound = result.found ?: 0
-            val hasMore = (page * pageSize) < totalFound && users.isNotEmpty()
+            val hasMore = (page * pageSize) < totalFound && result.hits.isNotEmpty()
             val nextKey = if (hasMore) {
                 page + 1
             } else {
                 KEY_WEBSITE_SEARCH
             }
-            val prevKey = if (page > 1) page - 1 else null
             LoadResult.Page(
                 data = users,
-                prevKey = prevKey,
+                prevKey = null,
                 nextKey = nextKey
             )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (page == 1) {
-                loadWebsiteSearchResults()
+                loadWebsiteSearchResults(params)
             } else {
                 LoadResult.Error(e)
             }
         }
     }
 
-    private suspend fun loadWebsiteSearchResults(): LoadResult<Int, User> {
-        offset = null
-        val response = runCatching { kickRepository.searchWebsite(query) }.getOrNull()
-        val websiteChannels = response?.channels.orEmpty()
-            .filter { ch ->
-                val slug = ch.slug?.lowercase() ?: return@filter true
-                !emittedTypesenseSlugs.contains(slug)
-            }
-            .map { KickWebsiteSearchMapper.toUser(it) }
+    private suspend fun loadWebsiteSearchResults(params: LoadParams<Int>): LoadResult<Int, User> {
+        val keys = KickSearchLoadStrategy.ResultKeys(searchResults.snapshot(params).priorIds)
+        val response = try {
+            kickRepository.searchWebsite(query)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        val websiteChannels = response?.channels.orEmpty().mapNotNull {
+            if (keys.add(it.id?.toString(), it.slug)) KickWebsiteSearchMapper.toUser(it) else null
+        }
 
         return LoadResult.Page(
             data = websiteChannels,
@@ -105,10 +101,13 @@ class SearchChannelsDataSource(
         )
     }
 
-    private suspend fun kickLegacyLoad(params: LoadParams<Int>): LoadResult<Int, User> {
-        var page = params.key ?: 1
+    private suspend fun kickLegacyLoad(params: LoadParams<Int>): LoadResult.Page<Int, User> {
+        val requestKey = params.key
+        val snapshot = legacyDeduplicator.snapshot(params)
+        var page = requestKey ?: 1
         var nextPage: Int? = page
-        val users = linkedMapOf<String, User>()
+        val emittedIds = HashSet<String>()
+        val users = mutableListOf<User>()
         var scannedPages = 0
         while (users.size < params.loadSize && nextPage != null && scannedPages < 5) {
             val response = kickRepository.getLivestreams(page = page, limit = params.loadSize, sort = "desc")
@@ -116,8 +115,8 @@ class SearchChannelsDataSource(
                 .filter { kickRepository.matchesQuery(it, query) }
                 .forEach { stream ->
                     val channelId = stream.channel?.id?.toString() ?: stream.channelId?.toString() ?: return@forEach
-                    if (!users.containsKey(channelId)) {
-                        users[channelId] = User(
+                    if (channelId !in snapshot.priorIds && emittedIds.add(channelId)) {
+                        users += User(
                             channelId = channelId,
                             channelLogin = stream.channel?.slug,
                             channelName = stream.channel?.user?.username,
@@ -134,17 +133,13 @@ class SearchChannelsDataSource(
             }
             page += 1
         }
+        legacyDeduplicator.record(snapshot.generation, requestKey, emittedIds)
         return LoadResult.Page(
-            data = users.values.take(params.loadSize),
+            data = users,
             prevKey = null,
             nextKey = nextPage
         )
     }
 
-    override fun getRefreshKey(state: PagingState<Int, User>): Int? {
-        return state.anchorPosition?.let { anchorPosition ->
-            val anchorPage = state.closestPageToPosition(anchorPosition)
-            anchorPage?.prevKey?.plus(1) ?: anchorPage?.nextKey?.minus(1)
-        }
-    }
+    override fun getRefreshKey(state: PagingState<Int, User>): Int? = null
 }

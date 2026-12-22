@@ -197,6 +197,8 @@ class ChatViewModel @Inject constructor(
     internal val chatIdentitySaveScope = CoroutineScope(applicationScope.coroutineContext + Dispatchers.Main.immediate)
     private val chatIdentitySaveMutex = Mutex()
 
+    internal data class MessageUpdate(val messages: List<ChatMessage>, val confirmedSend: ChatMessage? = null)
+
     data class ChatRestriction(
         val reason: KickChatSendErrorMapper.Reason,
         val message: String,
@@ -461,7 +463,7 @@ class ChatViewModel @Inject constructor(
     val appendMessages = MutableSharedFlow<Pair<List<ChatMessage>, Int>>()
     val removeMessages = MutableSharedFlow<Int>()
     val updateUserMessages = MutableSharedFlow<String>()
-    val updateMessages = MutableSharedFlow<List<ChatMessage>>(extraBufferCapacity = 16)
+    internal val updateMessages = MutableSharedFlow<MessageUpdate>(extraBufferCapacity = 16)
     val liveLatencyMs = MutableStateFlow(0L)
     val kickViewerCount = MutableStateFlow<Pair<Int, Long>?>(null)
 
@@ -2689,6 +2691,11 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    // HTTP and the live echo can arrive in either order. Only the first usable confirmation is new.
+    private fun ChatMessage.isConfirmedSend(localId: String): Boolean =
+        !isPending && !isDeleted && !id.isNullOrBlank() && id != localId &&
+            (!userName.isNullOrBlank() || !userLogin.isNullOrBlank())
+
     private suspend fun reconcileOptimisticEcho(
         entry: OptimisticChatTracker.Entry,
         serverMessage: ChatMessage,
@@ -2706,12 +2713,17 @@ class ChatViewModel @Inject constructor(
         fun matchesPendingReply(candidate: ChatMessage): Boolean =
             candidate.isReply && entry.replyPreviewLocalId != null && candidate.id == entry.replyPreviewLocalId
 
-        val inPlaceUpdates: List<ChatMessage> = synchronized(rawChatMessages) {
+        var confirmedSend: ChatMessage? = null
+        val inPlaceUpdates = synchronized(rawChatMessages) {
             synchronized(chatMessages) {
                 val updated = mutableListOf<ChatMessage>()
                 val visibleIdx = chatMessages.indexOfLast(::matchesPending)
                 if (visibleIdx != -1) {
-                    confirmedMessage.visualParitySlot = chatMessages[visibleIdx].visualParitySlot
+                    val previous = chatMessages[visibleIdx]
+                    if (!previous.isConfirmedSend(entry.localId) && confirmedMessage.isConfirmedSend(entry.localId)) {
+                        confirmedSend = confirmedMessage
+                    }
+                    confirmedMessage.visualParitySlot = previous.visualParitySlot
                     chatMessages[visibleIdx] = confirmedMessage
                     updated += confirmedMessage
 
@@ -2748,7 +2760,7 @@ class ChatViewModel @Inject constructor(
             }
         }
         if (inPlaceUpdates.isNotEmpty()) {
-            updateMessages.emit(inPlaceUpdates)
+            updateMessages.emit(MessageUpdate(inPlaceUpdates, confirmedSend))
         }
     }
 
@@ -2856,6 +2868,7 @@ class ChatViewModel @Inject constructor(
     ) {
         if (sessionGeneration != chatSessionGeneration) return
         val deletedByServerId = isMessageIdDeleted(entry.serverMessageId)
+        var confirmedSend: ChatMessage? = null
         val updated = synchronized(rawChatMessages) {
             synchronized(chatMessages) {
                 val updates = mutableListOf<ChatMessage>()
@@ -2867,6 +2880,7 @@ class ChatViewModel @Inject constructor(
                         isDeleted = existing.isDeleted || deletedByServerId,
                         isPending = false,
                     ).also { it.visualParitySlot = existing.visualParitySlot }
+                    confirmedSend = confirmed.takeIf { it.isConfirmedSend(entry.localId) }
                     chatMessages[visibleIdx] = confirmed
                     updates += confirmed
                 }
@@ -2899,7 +2913,7 @@ class ChatViewModel @Inject constructor(
             }
         }
         if (updated.isNotEmpty()) {
-            updateMessages.emit(updated)
+            updateMessages.emit(MessageUpdate(updated, confirmedSend))
         }
     }
 
@@ -3554,7 +3568,7 @@ class ChatViewModel @Inject constructor(
                 index to updatedMessage
             }
         }
-        update?.let { updateMessages.emit(listOf(it.second)) }
+        update?.let { updateMessages.emit(MessageUpdate(listOf(it.second))) }
         return update?.second
     }
 
@@ -3584,7 +3598,7 @@ class ChatViewModel @Inject constructor(
             }
         }
         if (updates.isNotEmpty()) {
-            updateMessages.emit(updates)
+            updateMessages.emit(MessageUpdate(updates))
         }
     }
 
