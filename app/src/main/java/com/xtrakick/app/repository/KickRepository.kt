@@ -134,6 +134,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -1110,10 +1111,83 @@ class KickRepository @Inject constructor(
         }
     }
 
-    suspend fun getUserLiveFollowedStreams(): List<Stream> = withContext(Dispatchers.IO) {
-        val root = json.parseToJsonElement(
-            executeKickWebSessionRequest("https://kick.com/api/v1/user/livestreams")
-        ) as? JsonArray ?: throw IOException("Invalid Kick live followed response")
+    private fun googleMobileToken(): String? = if (AuthStateHelper.isKickGoogleSession(context)) {
+        context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null)?.takeIf { it.isNotBlank() }
+    } else null
+
+    internal val googleRecovery = GoogleSessionRecovery(::googleMobileToken)
+
+    internal fun isAnonymousKickUserResponse(raw: String): Boolean = when (val user = json.parseToJsonElement(raw)) {
+        is JsonObject -> user.isEmpty() || (user.size == 1 && user["id"] == JsonNull)
+        is JsonArray -> user.isEmpty()
+        JsonNull -> true
+        else -> false
+    }
+
+    private suspend fun <T> accountRead(url: String, bearer: String? = null, parse: (String) -> T): T {
+        if (bearer != null) return accountReadWithBearer(url, bearer, parse)
+        val candidates = followedLiveBearers()
+        if (candidates.isEmpty()) return accountReadWithBearer(url, null, parse)
+        var lastUnauthorized: KickWebResponseException? = null
+        for (candidate in candidates) {
+            try {
+                return accountReadWithBearer(url, candidate, parse)
+            } catch (e: KickWebResponseException) {
+                if (e.statusCode != 401) throw e
+                lastUnauthorized = e
+            }
+        }
+        throw checkNotNull(lastUnauthorized)
+    }
+
+    private suspend fun <T> accountReadWithBearer(url: String, bearer: String?, parse: (String) -> T): T {
+        val token = googleMobileToken()?.takeIf { bearer == "Bearer $it" }
+        val headers = if (bearer == null) emptyMap() else mapOf("Authorization" to bearer)
+        return try {
+            parse(executeKickWebSessionRequest(url, extraHeaders = headers)).also {
+                if (token != null) googleRecovery.record(token, unauthorized = false)
+            }
+        } catch (e: KickWebResponseException) {
+            if (token != null && e.statusCode == 401) googleRecovery.record(token, unauthorized = true)
+            throw e
+        }
+    }
+
+    internal suspend fun verifyGoogleSession() = googleRecovery.verify { token ->
+        try {
+            getKickMobileUser(token)
+            false
+        } catch (_: TimeoutCancellationException) {
+            false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: KickAuthRequestException.HttpFailure) {
+            e.statusCode == 401
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun followedLiveBearers(): List<String> = buildList {
+        val expectedAccountId = context.tokenPrefs().getString(AppConstants.KICK_USER_ID, null)?.trim()?.takeIf { it.isNotEmpty() }
+        val cookies = getKickCookieHeader()
+        val sessionToken = AuthStateHelper.extractKickSessionToken(cookies)
+        val cachedWebUserId = kickFollowCredentialKey(cookies)?.let { key ->
+            cachedKickWebUserId?.takeIf { it.first == key }?.second
+        }
+        val cookieMismatched = expectedAccountId != null && cachedWebUserId != null && cachedWebUserId != expectedAccountId
+        if (sessionToken != null && !cookieMismatched) {
+            add("Bearer $sessionToken")
+        }
+        if (AuthStateHelper.isKickGoogleSession(context)) {
+            AuthStateHelper.getKickBearerToken(context)?.takeIf { it !in this }?.let(::add)
+        }
+    }
+
+    internal suspend fun getUserLiveFollowedStreams(bearer: String): List<Stream> = withContext(Dispatchers.IO) {
+        val root = accountRead("https://kick.com/api/v1/user/livestreams", bearer) {
+            json.parseToJsonElement(it) as? JsonArray ?: throw IOException("Invalid Kick live followed response")
+        }
         val parsed = root.mapNotNull { element ->
             val item = element as? JsonObject ?: return@mapNotNull null
             val channel = item.objOrNull("channel")
@@ -2781,17 +2855,20 @@ class KickRepository @Inject constructor(
             .header("Accept", "application/json")
             .header("Authorization", "Bearer $bearerToken")
             .build()
-        okHttpClient.newCall(request).execute().use { response ->
+        okHttpClient.newCall(request).useCancellable { response ->
             if (response.code == 401) {
                 throw KickAuthRequestException.HttpFailure(401)
             }
             if (response.code == 403 || response.code == 404) {
-                return@use null
+                return@useCancellable null
             }
             if (!response.isSuccessful) {
                 throw IOException("Kick user fetch failed (${response.code})")
             }
             val body = response.body.boundedString()
+            if (runCatching { isAnonymousKickUserResponse(body) }.getOrDefault(false)) {
+                throw KickAuthRequestException.HttpFailure(401)
+            }
             runCatching { JSONObject(body) }.getOrElse {
                 throw IOException("Malformed JSON response from Kick user endpoint")
             }
@@ -2802,8 +2879,7 @@ class KickRepository @Inject constructor(
     @Volatile private var webClipFallbackToken: String? = null
     @Volatile private var cachedKickWebUserId: Pair<String, String>? = null
 
-    internal fun kickFollowCredentialKey(): String? {
-        val cookies = getKickCookieHeader()
+    internal fun kickFollowCredentialKey(cookies: String? = getKickCookieHeader()): String? {
         val bearer = cookies?.let(AuthStateHelper::extractKickSessionToken)
             ?: cookies?.let(::extractKickWebAuthToken)
             ?: AuthStateHelper.getKickBearerToken(context)
@@ -2925,12 +3001,13 @@ class KickRepository @Inject constructor(
      * 40.31.0 bundle). Each entry carries the numeric user id and username.
      */
     suspend fun getKickAccountMutedUsers(): List<KickMutedUser> = withContext(Dispatchers.IO) {
-        val raw = executeKickWebSessionRequest("https://kick.com/api/v2/silenced-users")
-        val root = runCatching { JSONObject(raw) }.getOrElse {
-            throw IOException("Malformed JSON from Kick silenced-users endpoint")
+        val array = accountRead("https://kick.com/api/v2/silenced-users") { raw ->
+            val root = runCatching { JSONObject(raw) }.getOrElse {
+                throw IOException("Malformed JSON from Kick silenced-users endpoint")
+            }
+            root.optJSONArray("data")
+                ?: throw IOException("Kick silenced-users response was missing a data array")
         }
-        val array = root.optJSONArray("data")
-            ?: throw IOException("Kick silenced-users response was missing a data array")
         buildList {
             for (index in 0 until array.length()) {
                 val item = array.optJSONObject(index) ?: continue
@@ -7576,6 +7653,15 @@ class KickRepository @Inject constructor(
         }
     }
 
+    internal fun resolveKickWebSessionBearer(cookies: String?, oauthBearer: String?): String? {
+        val raw = cookies?.let { AuthStateHelper.extractKickSessionToken(it) }?.let { "Bearer $it" }
+            ?: oauthBearer?.takeIf { it.isNotBlank() }
+            ?: cookies?.let { extractKickWebAuthToken(it) }?.let { "Bearer $it" }
+        return raw?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            if (it.startsWith("Bearer ", ignoreCase = true)) it else "Bearer $it"
+        }
+    }
+
     internal suspend fun executeKickWebSessionRequest(
         url: String,
         body: String? = null,
@@ -7585,11 +7671,9 @@ class KickRepository @Inject constructor(
         requireAuth: Boolean = true,
     ): String {
         val cookies = getKickCookieHeader()
-        val sessionBearer = cookies?.let { AuthStateHelper.extractKickSessionToken(it) }?.let { "Bearer $it" }
-            ?: cookies?.let { extractKickWebAuthToken(it) }?.let { "Bearer $it" }
-        val oauthBearer = AuthStateHelper.getKickBearerToken(context)
-        val bearer = sessionBearer ?: oauthBearer
-        if (requireAuth && bearer == null) {
+        val bearer = resolveKickWebSessionBearer(cookies, AuthStateHelper.getKickBearerToken(context))
+        val explicitAuth = extraHeaders.keys.any { it.equals("Authorization", ignoreCase = true) }
+        if (requireAuth && !explicitAuth && bearer == null) {
             throw IOException("Kick login is required.")
         }
         val engine = try {
@@ -7612,7 +7696,7 @@ class KickRepository @Inject constructor(
                         .addHeader("Origin", "https://kick.com")
                         .addHeader("Referer", buildKickWebReferer(url))
                         .addHeader("x-app-platform", "web")
-                    if (bearer != null) {
+                    if (!explicitAuth && bearer != null) {
                         builder.addHeader("Authorization", bearer)
                     }
                     extraHeaders.forEach { (name, value) -> builder.addHeader(name, value) }
@@ -7750,21 +7834,15 @@ class KickRepository @Inject constructor(
                     header("Referer", buildKickWebReferer(url))
                     header("Accept", "application/json, text/plain, */*")
                     header("x-app-platform", "web")
-                    getKickCookieHeader()?.let { cookies ->
+                    val cookies = getKickCookieHeader()
+                    if (cookies != null) {
                         header("Cookie", cookies)
-                        // Kick's private web endpoints require the composite bearer from the
-                        // session_token cookie. OAuth access tokens are only a fallback when the
-                        // WebView has no usable website session.
-                        val bearer = AuthStateHelper.extractKickSessionToken(cookies)?.let { "Bearer $it" }
-                            ?: AuthStateHelper.getKickBearerToken(context)
-                            ?: extractKickWebAuthToken(cookies)?.let { "Bearer $it" }
-                        bearer?.let { header("Authorization", it) }
                         extractKickXsrfToken(cookies)?.let { xsrfToken ->
                             header("X-XSRF-TOKEN", xsrfToken)
                         }
-                    } ?: AuthStateHelper.getKickBearerToken(context)?.let { bearer ->
-                        header("Authorization", bearer.trim().let { if (it.startsWith("Bearer ", true)) it else "Bearer $it" })
                     }
+                    resolveKickWebSessionBearer(cookies, AuthStateHelper.getKickBearerToken(context))
+                        ?.let { header("Authorization", it) }
                 }
             }
     }

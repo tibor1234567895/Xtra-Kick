@@ -1,6 +1,7 @@
 package com.xtrakick.app.ui.following.streams
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.xtrakick.app.model.ui.SortChannel
@@ -9,7 +10,6 @@ import com.xtrakick.app.repository.FollowedLiveStreamsRepository
 import com.xtrakick.app.repository.LocalFollowChannelRepository
 import com.xtrakick.app.repository.SortChannelRepository
 import com.xtrakick.app.util.AppConstants
-import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.tokenPrefs
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -29,8 +29,8 @@ import kotlinx.coroutines.delay
 @OptIn(FlowPreview::class)
 class FollowedStreamsViewModel @Inject constructor(
     @param:ApplicationContext private val applicationContext: Context,
-    private val localFollowsChannel: LocalFollowChannelRepository,
-    private val followedLiveStreamsRepository: FollowedLiveStreamsRepository,
+    internal val localFollowsChannel: LocalFollowChannelRepository,
+    internal val followedLiveStreamsRepository: FollowedLiveStreamsRepository,
     private val sortChannelRepository: SortChannelRepository,
 ) : ViewModel() {
 
@@ -55,26 +55,40 @@ class FollowedStreamsViewModel @Inject constructor(
 
     private var refreshJob: Job? = null
     private var refreshGeneration = 0L
-    private var lastRefreshedAt = 0L
+    private var requestedFollowVersion = -1L
+    private var showPartialResults = false
+    private var pullInProgress = false
+    internal var lastRefreshedAt = 0L
     private var lastRefreshProgressAt = 0L
 
     companion object {
         // Bound loading indicators while large follow lists continue loading in batches.
         private const val REFRESH_TIMEOUT_MS = 30_000L
-        private const val STALE_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
     }
 
     private fun currentAccount(): String? =
         applicationContext.tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
 
+    internal fun hasAccountChanged(): Boolean = currentAccount() != loadedAccount
+
     fun maybeRefreshIfStale(minAgeMs: Long = 30_000L, silent: Boolean = true): Boolean {
-        val accountChanged = _uiState.value.hasLoadedOnce && currentAccount() != loadedAccount
+        val accountChanged = currentAccount() != loadedAccount
         val now = System.currentTimeMillis()
-        if (accountChanged || (now - lastRefreshedAt >= minAgeMs && refreshJob == null)) {
-            refresh(silent = silent)
-            return true
+        val age = now - lastRefreshedAt
+        val expired = allLoadedStreams.isNotEmpty() && age !in 0..FollowedLiveStreamsRepository.CACHE_TTL_MS
+        if (expired && !accountChanged) {
+            allLoadedStreams = emptyList()
+            val pulling = pullInProgress && _uiState.value.isRefreshing
+            _uiState.value = FollowedStreamsUiState(isInitialLoading = !pulling, isRefreshing = pulling)
+            if (refreshJob?.isActive == true && remainingRefreshTimeMs() > 0) {
+                showPartialResults = !pulling
+                return true
+            }
         }
-        return false
+        val due = if (refreshJob?.isActive == true) remainingRefreshTimeMs() <= 0 else age !in 0 until minAgeMs
+        if (!expired && !accountChanged && !due) return false
+        refresh(silent = silent)
+        return true
     }
 
     init {
@@ -82,8 +96,9 @@ class FollowedStreamsViewModel @Inject constructor(
             localFollowsChannel.followsChanged
                 .debounce(500L)
                 .collect {
-                    refreshJob?.cancel()
-                    refresh(silent = true)
+                    if (requestedFollowVersion == localFollowsChannel.changeVersion && loadedAccount == currentAccount()) return@collect
+                    val pulling = pullInProgress && _uiState.value.isRefreshing
+                    refresh(silent = !pulling, isPullToRefresh = pulling, forceRestart = true)
                 }
         }
     }
@@ -97,7 +112,7 @@ class FollowedStreamsViewModel @Inject constructor(
         }
         // Recompute every time so the sort bar follows app-locale changes
         sortText.value = buildSortText(sort.value)
-        val accountChanged = _uiState.value.hasLoadedOnce && currentAccount() != loadedAccount
+        val accountChanged = currentAccount() != loadedAccount
         if (accountChanged || (!_uiState.value.hasLoadedOnce && refreshJob == null)) {
             refresh()
         }
@@ -181,90 +196,105 @@ class FollowedStreamsViewModel @Inject constructor(
         }
     }
 
-    fun refresh(silent: Boolean = false, isPullToRefresh: Boolean = false) {
-        val account = applicationContext.tokenPrefs().getString(AppConstants.KICK_USER_ID, null)
-        if (account != loadedAccount) {
+    fun refresh(silent: Boolean = false, isPullToRefresh: Boolean = false, forceRestart: Boolean = false) {
+        val account = currentAccount()
+        val accountChanged = account != loadedAccount
+        val canCoalesce = silent && !forceRestart && !accountChanged
+        if (canCoalesce && refreshJob?.isActive == true && remainingRefreshTimeMs() > 0) return
+        val generation = ++refreshGeneration
+        if (accountChanged) {
             loadedAccount = account
-            refreshJob?.cancel()
+            lastRefreshedAt = 0L
             allLoadedStreams = emptyList()
             _uiState.value = FollowedStreamsUiState()
         }
-        val now = System.currentTimeMillis()
-        if (silent && refreshJob?.isActive == true) {
-            // A hung first load must not starve unlock/pull retries forever.
-            if (now - lastRefreshProgressAt < REFRESH_TIMEOUT_MS) {
-                return
-            }
-            refreshJob?.cancel()
-        }
-        val generation = ++refreshGeneration
-        lastRefreshProgressAt = now
+        requestedFollowVersion = localFollowsChannel.changeVersion
+        pullInProgress = isPullToRefresh
+        lastRefreshProgressAt = SystemClock.elapsedRealtime()
         refreshJob?.cancel()
 
-        // Stale-while-revalidate: seed even the first load from cache (up to a
-        // day old) so unlock shows a list + top spinner instead of a stuck
-        // full-screen spinner when the network is slow (screen-off launch).
-        followedLiveStreamsRepository.cachedSnapshot(STALE_CACHE_MAX_AGE_MS)?.let { allLoadedStreams = it.items }
         val currentState = _uiState.value
-        val currentItems = visibleStreams()
+        // A refresh can already have shown newer partial results than the saved snapshot.
+        if (!currentState.hasLoadedOnce) {
+            followedLiveStreamsRepository.freshSnapshot(requireComplete = true)?.let {
+                allLoadedStreams = it.items
+                lastRefreshedAt = it.cachedAt
+            }
+        }
+        val currentItems = if (currentState.hasLoadedOnce) currentState.items else visibleStreams()
+        showPartialResults = !isPullToRefresh && allLoadedStreams.isEmpty()
 
-        val isInitial = !silent && currentItems.isEmpty() && !isPullToRefresh && !currentState.hasLoadedOnce
-        val isRefreshing = !silent && (currentItems.isNotEmpty() || isPullToRefresh)
+        val awaitingResult = allLoadedStreams.isEmpty() && (!currentState.hasLoadedOnce || currentState.refreshFailed)
+        val isInitial = awaitingResult && !isPullToRefresh
+        val isRefreshing = !silent && (!awaitingResult || isPullToRefresh)
 
         _uiState.value = currentState.copy(
             items = currentItems,
             refreshFailed = false,
             isInitialLoading = isInitial,
             isRefreshing = isRefreshing,
-            showEmpty = currentItems.isEmpty() && currentState.hasLoadedOnce,
-            hasLoadedOnce = currentState.hasLoadedOnce || currentItems.isNotEmpty(),
+            showEmpty = currentItems.isEmpty() && !awaitingResult,
+            hasLoadedOnce = !awaitingResult,
         )
 
         refreshJob = viewModelScope.launch {
-            val loadingTimeout = launch {
-                delay(REFRESH_TIMEOUT_MS)
-                if (refreshGeneration == generation) {
-                    _uiState.value = _uiState.value.copy(isInitialLoading = false, isRefreshing = false)
-                }
-            }
+            val loadingTimeout = launch { monitorRefresh(generation) }
             try {
                 val result = followedLiveStreamsRepository.loadLiveFollowed(
                     forceRefresh = true,
                     allowPerChannelFallback = true,
                     onPartial = { items ->
-                        lastRefreshProgressAt = System.currentTimeMillis()
-                        if (items.isNotEmpty()) {
-                            updateStateForGeneration(
-                                generation, items, false, false, hasLoadedOnce = true,
-                            )
-                        }
+                        updateStateForGeneration(generation, items, partial = true)
                     },
                 )
-                if (!result.networkSucceeded) {
-                    reportRefreshFailure(generation)
-                    return@launch
-                }
-                val items = result.items
-                lastRefreshedAt = System.currentTimeMillis()
-                updateStateForGeneration(generation, items, false, false, hasLoadedOnce = true)
+                finishRefresh(generation, result)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 reportRefreshFailure(generation)
             } finally {
                 loadingTimeout.cancel()
                 if (refreshGeneration == generation) {
+                    pullInProgress = false
                     refreshJob = null
-                    val finalState = _uiState.value
-                    if (finalState.isRefreshing || finalState.isInitialLoading) {
-                        _uiState.value = finalState.copy(
-                            isInitialLoading = false,
-                            isRefreshing = false,
-                            showEmpty = finalState.items.isEmpty() && finalState.hasLoadedOnce,
-                            hasLoadedOnce = true,
-                        )
+                    if (loadedAccount != currentAccount()) {
+                        refresh()
+                    } else {
+                        val finalState = _uiState.value
+                        if (finalState.isRefreshing || finalState.isInitialLoading) {
+                            _uiState.value = finalState.copy(
+                                isInitialLoading = false,
+                                isRefreshing = false,
+                                showEmpty = finalState.items.isEmpty(),
+                                hasLoadedOnce = true,
+                            )
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private fun remainingRefreshTimeMs() = REFRESH_TIMEOUT_MS - (SystemClock.elapsedRealtime() - lastRefreshProgressAt)
+
+    private suspend fun monitorRefresh(generation: Long) {
+        while (refreshGeneration == generation) {
+            val state = _uiState.value
+            val remaining = remainingRefreshTimeMs()
+            if (remaining <= 0L) {
+                if (!state.hasLoadedOnce || state.isRefreshing) reportRefreshFailure(generation)
+                delay(REFRESH_TIMEOUT_MS)
+            } else {
+                delay(remaining)
+            }
+        }
+    }
+
+    internal fun finishRefresh(generation: Long, result: FollowedLiveStreamsRepository.LoadResult) {
+        if (generation != refreshGeneration || loadedAccount != currentAccount()) return
+        if (result.networkSucceeded || result.hasPartialResults) {
+            updateStateForGeneration(generation, result.items, partial = false, failed = !result.networkSucceeded)
+        } else {
+            reportRefreshFailure(generation)
         }
     }
 
@@ -279,32 +309,37 @@ class FollowedStreamsViewModel @Inject constructor(
         )
     }
 
-    private fun updateStateForGeneration(
+    internal fun updateStateForGeneration(
         generation: Long,
         items: List<Stream>,
-        isInitialLoading: Boolean,
-        isRefreshing: Boolean,
-        hasLoadedOnce: Boolean,
+        partial: Boolean,
+        failed: Boolean = false,
     ) {
         if (refreshGeneration != generation) return
-        allLoadedStreams = items
-        val deduped = visibleStreams()
+        lastRefreshProgressAt = SystemClock.elapsedRealtime()
+        // Every batch counts as progress, but only an empty initial load renders batches.
+        if (partial && (!showPartialResults || items.isEmpty())) return
+        lastRefreshedAt = System.currentTimeMillis()
+        // The repository also publishes the final list through its partial callback.
+        val deduped = if (items === allLoadedStreams) _uiState.value.items else {
+            allLoadedStreams = items
+            visibleStreams()
+        }
         _uiState.value = _uiState.value.copy(
             items = deduped,
-            isInitialLoading = isInitialLoading,
-            isRefreshing = isRefreshing,
-            showEmpty = deduped.isEmpty() && hasLoadedOnce,
-            hasLoadedOnce = hasLoadedOnce,
+            refreshFailed = failed,
+            isInitialLoading = false,
+            isRefreshing = false,
+            showEmpty = deduped.isEmpty(),
+            hasLoadedOnce = true,
         )
     }
 
-    private fun List<Stream>.distinctByStreamer(): List<Stream> {
-        return distinctBy { stream ->
-            stream.channelLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
-                ?: stream.channelId?.trim()?.takeIf { it.isNotEmpty() }
-                ?: stream.id?.trim()?.takeIf { it.isNotEmpty() }
-                ?: stream.channelName?.trim()?.lowercase(Locale.ROOT)
-        }
+    private fun List<Stream>.distinctByStreamer(): List<Stream> = distinctBy { stream ->
+        stream.channelLogin?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+            ?: stream.channelId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: stream.id?.trim()?.takeIf { it.isNotEmpty() }
+            ?: stream.channelName?.trim()?.lowercase(Locale.ROOT)
     }
 
     private fun List<Stream>.sortedForFollowedLive(): List<Stream> {

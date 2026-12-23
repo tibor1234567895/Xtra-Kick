@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="sign_in_again">Volver a iniciar sesión</string>
+    <string name="kick_session_recovery">Kick no pudo verificar tu sesión. Vuelve a iniciar sesión para sincronizar los canales que sigues y ver quién está en directo.</string>
     <string name="games">Juegos</string>
     <string name="popular">Popular</string>
     <string name="following">Siguiendo</string>

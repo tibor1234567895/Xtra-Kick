@@ -381,9 +381,13 @@ class MainActivity : BaseStateActivity() {
                 }
             }
         }
+        observeGoogleSessionRecovery(kickRepository.googleRecovery, kickRepository::verifyGoogleSession) {
+            loginResultLauncher?.launch(Intent(this, LoginActivity::class.java))
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 AuthStateHelper.authStateChanged.collectLatest { loggedIn ->
+                    if (!kickRepository.googleRecovery.current()) kickRepository.googleRecovery.reset()
                     kickFollowActions.discardOtherAccounts()
                     kickFollowActions.resumePending()
                     kickFollowSync.requestSync()

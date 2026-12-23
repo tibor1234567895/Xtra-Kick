@@ -27,6 +27,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -52,45 +53,90 @@ class FollowedLiveStreamsRepositoryTest {
     private val active = AtomicInteger()
     private val peak = AtomicInteger()
     private var publicStatus = 503
+    private var publicChannelsStatus: Int? = null
     private var channelStatus = 200
+    private var failingChannel: Int? = null
+    private var offlineChannels = false
+    private var limitEnrichment = false
+    private var beforeOfficialResponse: () -> Unit = {}
     private var channelGate: CountDownLatch? = null
     private var publicGate: CountDownLatch? = null
     private var publicEntered: CountDownLatch? = null
+    private var identityEntered: CountDownLatch? = null
+    private var identityGate: CountDownLatch? = null
+    private var identityCall: okhttp3.Call? = null
     private var cancelPublic = false
     private var officialLiveResponse = "[]"
+    private var officialStatus = 200
+    private var rejectedOfficialBearer: String? = null
+    private var mutedStatus = 200
+    private var rejectedMutedBearer: String? = null
+    private var identityStatus = 200
+    private var identityResponse = "{}"
     private val client = OkHttpClient.Builder().addInterceptor { chain ->
         val request = chain.request()
         requests += request
         val path = request.url.encodedPath
         var status = 200
         val body = when {
-            path == "/api/v1/user/livestreams" -> officialLiveResponse
+            path == "/api/v2/silenced-users" -> {
+                status = if (rejectedMutedBearer != null && request.header("Authorization") == rejectedMutedBearer) 401 else mutedStatus
+                """{"data":[]}"""
+            }
+            path == "/api/v1/user" -> {
+                identityCall = chain.call()
+                identityEntered?.countDown()
+                identityGate?.await(5, TimeUnit.SECONDS)
+                status = identityStatus
+                identityResponse
+            }
+            path == "/api/v1/user/livestreams" -> {
+                beforeOfficialResponse()
+                status = if (rejectedOfficialBearer != null && request.header("Authorization") == rejectedOfficialBearer) {
+                    401
+                } else {
+                    officialStatus
+                }
+                officialLiveResponse
+            }
             path == "/public/v1/livestreams" -> {
                 if (cancelPublic) throw kotlinx.coroutines.CancellationException("Refresh cancelled")
                 publicEntered?.countDown()
                 publicGate?.await(5, TimeUnit.SECONDS)
                 status = publicStatus
                 val ids = request.url.queryParameterValues("broadcaster_user_id").toSet()
-                """{"data":[${(1..27).filter { "${1000 + it}" in ids }.joinToString { """{"broadcaster_user_id":${1000 + it},"slug":"follow$it","viewer_count":$it}""" }}]}"""
+                val entries = (1..27).filter { "${1000 + it}" in ids }.map {
+                    """{"broadcaster_user_id":${1000 + it},"slug":"follow$it","viewer_count":$it}"""
+                } + if ("9001" in ids) listOf("""{"broadcaster_user_id":9001,"slug":"IrfanLive","viewer_count":99}""") else emptyList()
+                """{"data":[${entries.joinToString()}]}"""
             }
             path == "/public/v1/channels" -> {
-                status = publicStatus
+                status = publicChannelsStatus ?: publicStatus
                 val slugs = request.url.queryParameterValues("slug").toSet()
-                """{"data":[${(1..27).filter { "follow$it" in slugs }.joinToString { """{"broadcaster_user_id":${1000 + it},"slug":"follow$it"}""" }}]}"""
+                val entries = (1..27).filter { "follow$it" in slugs }.map {
+                    """{"broadcaster_user_id":${1000 + it},"slug":"follow$it"}"""
+                } + if ("irfanlive" in slugs) listOf("""{"broadcaster_user_id":9001,"slug":"IrfanLive"}""") else emptyList()
+                """{"data":[${entries.joinToString()}]}"""
             }
             path == "/public/v1/users/livestreams" -> {
                 status = publicStatus
                 """{"data":[]}"""
             }
+            path.endsWith("/livestream") && limitEnrichment -> {
+                status = 429
+                "{}"
+            }
             path.matches(Regex("/api/v2/channels/follow\\d+")) -> {
-                status = channelStatus
                 val index = path.substringAfterLast("follow").toInt()
+                if (failingChannel == null || failingChannel == index) status = channelStatus
                 if (index > 4) channelGate?.await(5, TimeUnit.SECONDS)
                 val count = active.incrementAndGet()
                 peak.updateAndGet { maxOf(it, count) }
                 try {
                     Thread.sleep(10)
-                    """{"id":$index,"user_id":${1000 + index},"slug":"follow$index","livestream":{
+                    if (offlineChannels) """{"id":$index,"slug":"follow$index","livestream":null}"""
+                    else if (limitEnrichment) """{"id":$index,"slug":"follow$index","livestream":{"id":${2000 + index}}}"""
+                    else """{"id":$index,"user_id":${1000 + index},"slug":"follow$index","livestream":{
                         "id":${2000 + index},"viewer_count":$index,"category":{"id":8,"name":"GTA"},
                         "thumbnail":{"url":"https://example.com/$index.jpg"}}}"""
                 } finally {
@@ -104,9 +150,11 @@ class FollowedLiveStreamsRepositoryTest {
             .body(body.toResponseBody("application/json".toMediaType())).build()
     }.build()
 
+    private fun kickRepository() = KickRepository(context, client, null, executor, json,
+        AuthRepository(null, null, executor, client, json), KickOfficialApiClient(context, client, json))
+
     private fun repository(): FollowedLiveStreamsRepository {
-        val kick = KickRepository(context, client, null, executor, json,
-            AuthRepository(null, null, executor, client, json), KickOfficialApiClient(context, client, json))
+        val kick = kickRepository()
         val publicApi = KickPublicApiRepository(null, null, executor, client, json)
         return FollowedLiveStreamsRepository(context, follows, publicApi, kick, json).apply {
             enablePrefetchTopStreams = false
@@ -115,6 +163,345 @@ class FollowedLiveStreamsRepositoryTest {
 
     private suspend fun addFollows() {
         for (index in 1..27) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+    }
+
+    @Test
+    fun repeatedGoogleRejectionsAndAnonymousIdentityPromptOnceWithoutClearingLogin() = runBlocking {
+        login("google")
+        val kick = kickRepository()
+        val recovery = kick.googleRecovery
+        officialStatus = 401
+        mutedStatus = 401
+        repeat(2) {
+            assertTrue(runCatching { kick.getKickAccountMutedUsers() }.exceptionOrNull() is KickWebResponseException)
+            assertEquals(GoogleSessionRecovery.State.IDLE, recovery.state.value)
+            val bearer = requireNotNull(kick.followedLiveBearers().firstOrNull())
+            assertTrue(runCatching { kick.getUserLiveFollowedStreams(bearer) }.exceptionOrNull() is KickWebResponseException)
+            kick.verifyGoogleSession()
+            if (it == 0) {
+                assertEquals(GoogleSessionRecovery.State.PROMPT, recovery.state.value)
+                recovery.dismiss()
+            }
+            assertEquals(GoogleSessionRecovery.State.IDLE, recovery.state.value)
+            assertEquals(bearer, kick.followedLiveBearers().firstOrNull())
+        }
+        assertEquals(1, requests.count { it.url.encodedPath == "/api/v1/user" })
+    }
+
+    @Test
+    fun validIdentityAndTransientFailuresDoNotPromptForGoogleLogin() = runBlocking {
+        login("google")
+        val kick = kickRepository()
+        val recovery = kick.googleRecovery
+        for ((code, body) in listOf(
+            200 to """{"id":123}""", 200 to """{"message":"temporary failure"}""", 200 to "invalid",
+            403 to "", 404 to "", 429 to "", 503 to "",
+        )) {
+            identityStatus = code
+            identityResponse = body
+            repeat(2) { recovery.record("fixture-mobile-token", unauthorized = true) }
+            assertEquals(GoogleSessionRecovery.State.VERIFY, recovery.state.value)
+            kick.verifyGoogleSession()
+            assertEquals(GoogleSessionRecovery.State.IDLE, recovery.state.value)
+        }
+    }
+
+    @Test
+    fun malformedAccountResponseDoesNotCancelReauthentication() = runBlocking {
+        login("google")
+        val kick = kickRepository()
+        val recovery = kick.googleRecovery
+        recovery.record("fixture-mobile-token", unauthorized = true, identityCheck = true)
+        officialLiveResponse = """{"error":"unavailable"}"""
+        val bearer = requireNotNull(kick.followedLiveBearers().firstOrNull())
+        assertTrue(runCatching { kick.getUserLiveFollowedStreams(bearer) }.isFailure)
+        assertEquals(GoogleSessionRecovery.State.PROMPT, recovery.state.value)
+        officialLiveResponse = "[]"
+        kick.getUserLiveFollowedStreams(bearer)
+        assertEquals(GoogleSessionRecovery.State.IDLE, recovery.state.value)
+    }
+
+    @Test
+    fun googleRecoveryIgnoresOldCredentialsAndClearsEvidenceAfterSuccess() = runBlocking {
+        login("google")
+        val recovery = kickRepository().googleRecovery
+        recovery.record("fixture-mobile-token", unauthorized = true)
+        recovery.record("fixture-mobile-token", unauthorized = false)
+        recovery.record("fixture-mobile-token", unauthorized = true)
+        assertEquals(GoogleSessionRecovery.State.IDLE, recovery.state.value)
+        recovery.record("fixture-mobile-token", unauthorized = true)
+        recovery.verify { login("oauth"); true }
+        assertEquals(GoogleSessionRecovery.State.IDLE, recovery.state.value)
+        recovery.record("fixture-mobile-token", unauthorized = true, identityCheck = true)
+        assertEquals(GoogleSessionRecovery.State.IDLE, recovery.state.value)
+        login("google")
+        recovery.record("fixture-mobile-token", unauthorized = true, identityCheck = true)
+        assertEquals(GoogleSessionRecovery.State.PROMPT, recovery.state.value)
+    }
+
+    @Test
+    fun verifyGoogleSessionDoesNotSendWebViewCookies() = runBlocking {
+        login("google")
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=stale-web; kick_session=abc; XSRF-TOKEN=xsrf; Path=/")
+        val kick = kickRepository()
+        val recovery = kick.googleRecovery
+        identityStatus = 401
+        repeat(2) { recovery.record("fixture-mobile-token", unauthorized = true) }
+        kick.verifyGoogleSession()
+        assertEquals(GoogleSessionRecovery.State.PROMPT, recovery.state.value)
+        val userRequest = requests.single { it.url.encodedPath == "/api/v1/user" }
+        assertNull(userRequest.header("Cookie"))
+        assertNull(userRequest.header("X-XSRF-TOKEN"))
+        assertEquals("Bearer fixture-mobile-token", userRequest.header("Authorization"))
+    }
+
+    @Test
+    fun mutedUsersWithAuthTokenCookieUsesGoogleBearerAndRecords401() = runBlocking {
+        login("google")
+        CookieManager.getInstance().setCookie("https://kick.com", "auth-token=unrelated; Path=/")
+        val kick = kickRepository()
+        mutedStatus = 401
+        repeat(2) {
+            assertTrue(runCatching { kick.getKickAccountMutedUsers() }.exceptionOrNull() is KickWebResponseException)
+        }
+        assertEquals(GoogleSessionRecovery.State.VERIFY, kick.googleRecovery.state.value)
+        val mutedRequests = requests.filter { it.url.encodedPath == "/api/v2/silenced-users" }
+        assertEquals(2, mutedRequests.size)
+        assertTrue(mutedRequests.all { it.header("Authorization") == "Bearer fixture-mobile-token" })
+    }
+
+    @Test
+    fun expiredWebSessionCookieFallsBackToValidGoogleTokenInSameRefresh() = runBlocking {
+        login("google")
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=expired-web; Path=/")
+        follows.saveFollow(LocalFollowChannel("1001", "follow1"))
+        rejectedOfficialBearer = "Bearer expired-web"
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1","user_id":1001}}]"""
+        val result = repository().loadLiveFollowed(true, false)
+        assertTrue(result.networkSucceeded)
+        assertEquals(listOf("follow1"), result.items.map { it.channelLogin })
+        val authHeaders = requests.filter { it.url.encodedPath == "/api/v1/user/livestreams" }.map { it.header("Authorization") }
+        assertEquals(listOf("Bearer expired-web", "Bearer fixture-mobile-token"), authHeaders)
+    }
+
+    @Test
+    fun loggedOutWebSessionCookieDoesNotMarkLocalFollowsAsKickFollows() = runBlocking {
+        login("web")
+        follows.saveFollow(LocalFollowChannel("1001", "follow1"))
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1","user_id":1001}}]"""
+        val result = repository().loadLiveFollowed(true, true)
+        assertEquals(listOf("follow1"), result.items.map { it.channelLogin })
+        assertTrue(follows.loadFollows().single().isLocalOnlyFollow)
+    }
+
+    @Test
+    fun partialPublicFailureWithFallbackDisabledPreservesCompleteCache() = runBlocking {
+        login("oauth")
+        for (index in 1..3) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+        val repo = repository()
+        assertEquals(3, repo.loadLiveFollowed(true, true).items.size)
+        val cached = repo.cachedSnapshot(Long.MAX_VALUE)
+        // Leave only follow1 cached so fast (/public/v1/livestreams -> 200) resolves 1/3 while bulk (/public/v1/channels -> 503) fails.
+        context.prefs().edit().putString(FollowedLiveStreamsRepository.BROADCASTER_ID_CACHE_KEY, """{"follow1":"1001"}""").commit()
+        publicStatus = 200
+        publicChannelsStatus = 503
+        val partial = repo.loadLiveFollowed(forceRefresh = true, allowPerChannelFallback = false)
+        assertFalse(partial.networkSucceeded)
+        assertTrue(partial.hasPartialResults)
+        assertEquals(1, partial.items.size)
+        assertEquals(cached, repo.cachedSnapshot(Long.MAX_VALUE))
+    }
+
+    @Test
+    fun incompleteOfficialLoadWithFallbackDisabledPreservesFreshCompleteCache() = runBlocking {
+        login("google")
+        for (index in 1..2) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+        val repo = repository()
+        assertEquals(2, repo.loadLiveFollowed(true, true).items.size)
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1","user_id":1001}}]"""
+        val fastOnly = repo.loadLiveFollowed(forceRefresh = true, allowPerChannelFallback = false)
+        assertTrue(fastOnly.networkSucceeded)
+        assertEquals(1, fastOnly.items.size)
+        assertEquals(2, repo.freshSnapshot(requireComplete = true)?.items?.size)
+    }
+
+    @Test
+    fun concurrentIncompleteFallbackDisabledLoadDoesNotShortCircuitForceRefresh() = runBlocking {
+        login("google")
+        for (index in 1..2) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+        val repo = repository()
+        assertEquals(2, repo.loadLiveFollowed(true, true).items.size)
+        requests.clear()
+
+        val officialEntered = CountDownLatch(1)
+        val releaseOfficial = CountDownLatch(1)
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1","user_id":1001}}]"""
+        beforeOfficialResponse = {
+            officialEntered.countDown()
+            releaseOfficial.await(5, TimeUnit.SECONDS)
+            beforeOfficialResponse = {}
+        }
+
+        val fastOnly = async(kotlinx.coroutines.Dispatchers.IO) {
+            repo.loadLiveFollowed(forceRefresh = true, allowPerChannelFallback = false)
+        }
+        assertTrue(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { officialEntered.await(5, TimeUnit.SECONDS) })
+        // UNDISPATCHED enters loadLiveFollowed synchronously up to loadMutex.withLock before we release fastOnly.
+        val fullRefresh = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            repo.loadLiveFollowed(forceRefresh = true, allowPerChannelFallback = true)
+        }
+        releaseOfficial.countDown()
+
+        assertTrue(fastOnly.await().networkSucceeded)
+        val fullResult = fullRefresh.await()
+        assertFalse(fullResult.fromCache)
+        assertEquals(2, fullResult.items.size)
+        assertEquals(2, requests.count { it.url.encodedPath == "/api/v1/user/livestreams" })
+    }
+
+    @Test
+    fun cachedMismatchedWebSessionCookieIsSkippedInFavorOfGoogleToken() = runBlocking {
+        login("google")
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "1267209").commit()
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=420708377|other-account; Path=/")
+        identityResponse = """{"id":999999}"""
+        val kick = kickRepository()
+        assertEquals("999999", kick.getKickWebUserId(allowCache = true))
+        assertEquals(listOf("Bearer fixture-mobile-token"), kick.followedLiveBearers())
+    }
+
+    @Test
+    fun resolveKickWebSessionBearerPrecedenceMatchesCronetAndOkHttp() {
+        val kick = kickRepository()
+        assertEquals(
+            "Bearer sess-tok",
+            kick.resolveKickWebSessionBearer("session_token=sess-tok; auth-token=web-auth", "Bearer app-tok"),
+        )
+        assertEquals(
+            "Bearer app-tok",
+            kick.resolveKickWebSessionBearer("auth-token=web-auth", "Bearer app-tok"),
+        )
+        assertEquals(
+            "Bearer app-tok",
+            kick.resolveKickWebSessionBearer("auth-token=web-auth", "app-tok"),
+        )
+        assertEquals(
+            "Bearer web-auth",
+            kick.resolveKickWebSessionBearer("auth-token=web-auth", null),
+        )
+        assertEquals(
+            "Bearer web-auth",
+            kick.resolveKickWebSessionBearer("auth-token=web-auth", "   "),
+        )
+        assertNull(kick.resolveKickWebSessionBearer(null, null))
+    }
+
+    @Test
+    fun sanctumSessionTokenWithNumericPrefixWorksForLoggedInUser() = runBlocking {
+        login("oauth")
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "1267209").commit()
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=420708377|sanctum-secret; Path=/")
+        follows.saveFollow(LocalFollowChannel("1001", "follow1"))
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1","user_id":1001}}]"""
+        val result = repository().loadLiveFollowed(true, false)
+        assertTrue(result.networkSucceeded)
+        assertEquals("Bearer 420708377|sanctum-secret", requests.single { it.url.encodedPath == "/api/v1/user/livestreams" }.header("Authorization"))
+    }
+
+    @Test
+    fun mutedUsersFallsBackFromExpiredWebSessionToValidGoogleToken() = runBlocking {
+        login("google")
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=expired-web; Path=/")
+        rejectedMutedBearer = "Bearer expired-web"
+        val kick = kickRepository()
+        assertTrue(kick.getKickAccountMutedUsers().isEmpty())
+        val authHeaders = requests.filter { it.url.encodedPath == "/api/v2/silenced-users" }.map { it.header("Authorization") }
+        assertEquals(listOf("Bearer expired-web", "Bearer fixture-mobile-token"), authHeaders)
+        assertEquals(GoogleSessionRecovery.State.IDLE, kick.googleRecovery.state.value)
+    }
+
+    @Test
+    fun verifyGoogleSessionCancelsInFlightOkHttpCallOnCoroutineCancellation() = runBlocking {
+        login("google")
+        val kick = kickRepository()
+        val recovery = kick.googleRecovery
+        repeat(2) { recovery.record("fixture-mobile-token", unauthorized = true) }
+        assertEquals(GoogleSessionRecovery.State.VERIFY, recovery.state.value)
+
+        val entered = CountDownLatch(1).also { identityEntered = it }
+        val gate = CountDownLatch(1).also { identityGate = it }
+        val job = async(kotlinx.coroutines.Dispatchers.Default) { kick.verifyGoogleSession() }
+        try {
+            assertTrue(kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { entered.await(5, TimeUnit.SECONDS) })
+            job.cancel()
+            withTimeout(1_000) {
+                while (!requireNotNull(identityCall).isCanceled()) kotlinx.coroutines.delay(5)
+            }
+            assertTrue(requireNotNull(identityCall).isCanceled())
+            gate.countDown()
+            job.join()
+            assertEquals(GoogleSessionRecovery.State.VERIFY, recovery.state.value)
+        } finally {
+            gate.countDown()
+        }
+    }
+
+    @Test
+    fun broadcasterIdCacheAndMarkKickFollowsWorkUnderTurkishLocale() = runBlocking {
+        val previous = java.util.Locale.getDefault()
+        java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"))
+        try {
+            // Exercise broadcasterIdCache write/read in Public API bulk + fast paths under tr-TR.
+            login("oauth")
+            follows.saveFollow(LocalFollowChannel(userId = null, userLogin = "IrfanLive"))
+            publicStatus = 200
+            val oauthRepo = repository()
+            val first = oauthRepo.loadLiveFollowed(true, false)
+            assertEquals(listOf("IrfanLive"), first.items.map { it.channelLogin })
+            assertEquals(1, requests.count { it.url.encodedPath == "/public/v1/channels" })
+            requests.clear()
+            val second = oauthRepo.loadLiveFollowed(true, false)
+            assertEquals(listOf("IrfanLive"), second.items.map { it.channelLogin })
+            assertEquals(0, requests.count { it.url.encodedPath == "/public/v1/channels" })
+
+            // Exercise markKickFollows normalization under tr-TR.
+            login("google")
+            context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "acc-tr").commit()
+            officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"IRFANLIVE","user_id":9001}}]"""
+            repository().loadLiveFollowed(true, false)
+            assertTrue(follows.loadFollows().single().isKickFollow)
+        } finally {
+            java.util.Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun authCookieAloneDoesNotQualifyForPrivateLiveAndCannotOverrideMobileLogin() = runBlocking {
+        follows.saveFollow(LocalFollowChannel("1001", "follow1"))
+        for (state in listOf("oauth", "google")) {
+            login(state)
+            CookieManager.getInstance().setCookie("https://kick.com", "auth-token=unrelated; Path=/")
+            val result = repository().loadLiveFollowed(true, true)
+            assertEquals("follow1", result.items.single().channelLogin)
+            val privateRequests = requests.filter { it.url.encodedPath == "/api/v1/user/livestreams" }
+            if (state == "oauth") assertTrue(privateRequests.isEmpty())
+            else assertEquals(listOf("Bearer fixture-mobile-token"), privateRequests.single().headers("Authorization"))
+        }
+    }
+
+    @Test
+    fun rejectedSessionFallsBackWithoutRepeated401AndNewCredentialsRetryImmediately() = runBlocking {
+        login("google")
+        follows.saveFollow(LocalFollowChannel("1001", "follow1"))
+        val repo = repository()
+        officialStatus = 401
+        repeat(2) { assertEquals("follow1", repo.loadLiveFollowed(true, true).items.single().channelLogin) }
+        assertTrue(!repo.loadLiveFollowed(true, false).networkSucceeded)
+        assertEquals(1, requests.count { it.url.encodedPath == "/api/v1/user/livestreams" })
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=renewed; Path=/")
+        officialStatus = 200
+        assertTrue(repo.loadLiveFollowed(true, false).networkSucceeded)
+        assertEquals("Bearer renewed", requests.last().header("Authorization"))
     }
 
     @Test
@@ -191,6 +578,7 @@ class FollowedLiveStreamsRepositoryTest {
     @After fun close() {
         channelGate?.countDown()
         publicGate?.countDown()
+        identityGate?.countDown()
         login("logged-out")
         database.close()
         executor.shutdownNow()
@@ -220,6 +608,106 @@ class FollowedLiveStreamsRepositoryTest {
         assertEquals(27, result.items.size)
         assertEquals(1, requests.count { it.url.encodedPath == "/public/v1/livestreams" })
         assertFalse(requests.any { it.url.encodedPath.startsWith("/api/v2/channels/follow") })
+    }
+
+    @Test fun partialFallbackCannotReplaceACompleteSnapshot() = runBlocking {
+        login("logged-out")
+        for (index in 1..3) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+        val repo = repository()
+        val complete = repo.loadLiveFollowed(true, true)
+        assertEquals(3, complete.items.size)
+        val cached = repo.cachedSnapshot(Long.MAX_VALUE)
+        failingChannel = 2
+        for (status in listOf(404, 429, 503)) {
+            channelStatus = status
+            val partial = repo.loadLiveFollowed(true, true)
+            assertEquals(2, partial.items.size)
+            assertFalse(partial.networkSucceeded)
+            assertTrue(partial.hasPartialResults)
+            assertEquals(cached, repo.cachedSnapshot(Long.MAX_VALUE))
+        }
+    }
+
+    @Test fun partialOfflineFallbackDoesNotMarkEmptyPartialResults() = runBlocking {
+        login("logged-out")
+        for (index in 1..2) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+        offlineChannels = true
+        failingChannel = 2
+        channelStatus = 429
+        val result = repository().loadLiveFollowed(true, true)
+        assertTrue(result.items.isEmpty())
+        assertFalse(result.networkSucceeded)
+        assertFalse(result.hasPartialResults)
+    }
+
+    @Test fun rateLimitedPrivateRequestDoesNotFanOutToSameHost() = runBlocking {
+        login("google")
+        addFollows()
+        officialStatus = 429
+        val result = repository().loadLiveFollowed(true, true)
+        assertFalse(result.networkSucceeded)
+        assertFalse(result.hasPartialResults)
+        assertEquals(1, requests.count { it.url.encodedPath == "/api/v1/user/livestreams" })
+        assertFalse(requests.any { it.url.encodedPath.startsWith("/api/v2/channels/") })
+    }
+
+    @Test fun oldOfficialResponseCannotMarkTheNewAccountsLocalFollows() = runBlocking {
+        login("google")
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "old").commit()
+        follows.saveFollow(LocalFollowChannel("1001", "follow1"))
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1","user_id":1001}}]"""
+        beforeOfficialResponse = {
+            context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "new").commit()
+        }
+        val repo = repository()
+        val error = runCatching { repo.loadLiveFollowed(true, true) }.exceptionOrNull()
+        assertTrue(error is kotlinx.coroutines.CancellationException)
+        assertTrue(follows.loadFollows().single().isLocalOnlyFollow)
+        assertTrue(repo.peekCache().isEmpty())
+    }
+
+    @Test fun enrichmentRateLimitKeepsVerifiedStreamsAndStopsSubsequentBatches() = runBlocking {
+        login("logged-out")
+        addFollows()
+        limitEnrichment = true
+        val repo = repository()
+        val result = repo.loadLiveFollowed(true, true)
+        assertTrue(result.hasPartialResults)
+        assertFalse(result.networkSucceeded)
+        assertEquals(4, result.items.size)
+        assertTrue(requests.count { it.url.encodedPath.endsWith("/livestream") } in 1..4)
+        assertEquals(4, requests.count { it.url.encodedPath.matches(Regex("/api/v2/channels/follow\\d+")) })
+        assertTrue(repo.peekCache().isEmpty())
+    }
+
+    @Test fun accountChangeAfterMixedBatchCancelsTheFinalResult() = runBlocking {
+        login("logged-out")
+        for (index in 1..2) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+        failingChannel = 2
+        channelStatus = 503
+        val repo = repository()
+        val failure = runCatching {
+            repo.loadLiveFollowed(true, true) {
+                context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "another-account").commit()
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is kotlinx.coroutines.CancellationException)
+        assertTrue(repo.peekCache().isEmpty())
+    }
+
+    @Test fun emptyProgressCannotHideCompleteRowsFromSharedReaders() = runBlocking {
+        login("logged-out")
+        for (index in 1..5) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+        val repo = repository()
+        assertEquals(5, repo.loadLiveFollowed(true, true).items.size)
+        offlineChannels = true
+        var batches = 0
+        val result = repo.loadLiveFollowed(true, true) {
+            if (batches++ == 0) assertEquals(5, repo.peekCache().size)
+        }
+        assertTrue(batches >= 2)
+        assertTrue(result.networkSucceeded)
+        assertTrue(repo.peekCache().isEmpty())
     }
 
     @Test fun rateLimitStopsFurtherFallbackBatches() = runBlocking {

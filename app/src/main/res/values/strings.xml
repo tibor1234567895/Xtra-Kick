@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="sign_in_again">Sign in again</string>
+    <string name="kick_session_recovery">Kick couldn’t verify your session. Sign in again to sync your follows and see who’s live.</string>
     <string name="app_name" translatable="false">Xtra Kick</string>
     <string name="notification_downloads_channel_id" translatable="false">xtra_downloads_channel</string>
     <string name="notification_live_channel_id" translatable="false">xtra_live_channel</string>

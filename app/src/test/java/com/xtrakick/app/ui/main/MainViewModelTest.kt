@@ -7,6 +7,7 @@ import androidx.room.Room
 import com.xtrakick.app.db.AppDatabase
 import com.xtrakick.app.model.ui.Clip
 import com.xtrakick.app.repository.AuthRepository
+import com.xtrakick.app.repository.GoogleSessionRecovery
 import com.xtrakick.app.repository.KickAccountMutedUsersStore
 import com.xtrakick.app.repository.KickOfficialApiClient
 import com.xtrakick.app.repository.KickPublicApiRepository
@@ -36,6 +37,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
@@ -51,8 +53,13 @@ class MainViewModelTest {
     private val json = Json { ignoreUnknownKeys = true }
     private val client = OkHttpClient.Builder().addInterceptor { chain ->
         val path = chain.request().url.encodedPath
-        val code = if (path.startsWith("/repos/") || path.endsWith("release-version.json")) updateFeedStatusCode else 200
+        val code = when {
+            path == "/api/v1/user" -> mobileUserStatusCode
+            path.startsWith("/repos/") || path.endsWith("release-version.json") -> updateFeedStatusCode
+            else -> 200
+        }
         val body = when {
+            path == "/api/v1/user" -> mobileUserResponseBody
             path == "/api/v1/clips/working" ->
                 """{"data":{"id":"working","playback_url":"https://clips.kick.com/working/playlist.m3u8"}}"""
             path.startsWith("/repos/") ->
@@ -70,6 +77,8 @@ class MainViewModelTest {
         Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(code).message("fixture")
             .body(body.toResponseBody("application/json".toMediaType())).build()
     }.build()
+    @Volatile private var mobileUserStatusCode = 200
+    @Volatile private var mobileUserResponseBody = """{"id":42,"username":"streamer"}"""
     private var updateFeedStatusCode = 200
     private var updateFeedRequests = 0
     private var updateVersionRequests = 0
@@ -216,14 +225,54 @@ class MainViewModelTest {
         assertEquals(0, updateFeedRequests)
     }
 
+    private fun createViewModel() = MainViewModel(context, publicApi, kick, player,
+        OfflineRepository(database.videos(), database.localFollowsChannel(), database.bookmarks()), auth,
+        client, json, dagger.Lazy { error("Unused FCM") }, KickAccountMutedUsersStore(kick))
+
+    @Test fun googleStartupValidationPromptsOn401AndAnonymous200WithoutClearingLogin() = runBlocking {
+        val controller = Robolectric.buildActivity(androidx.fragment.app.FragmentActivity::class.java).setup()
+        try {
+            val activity = controller.get()
+            context.tokenPrefs().edit()
+                .putString(AppConstants.KICK_ACCESS_TOKEN, "google-token")
+                .putString(AppConstants.KICK_LOGIN_METHOD, AppConstants.KICK_LOGIN_METHOD_GOOGLE)
+                .commit()
+
+            for ((status, body) in listOf(401 to "", 200 to "{}", 200 to """{"id":null}""", 200 to "[]")) {
+                com.xtrakick.app.util.KickApiHelper.checkedValidation = false
+                kick.googleRecovery.reset()
+                mobileUserStatusCode = status
+                mobileUserResponseBody = body
+                val vm = createViewModel()
+                vm.startKickValidationIfNeeded(activity)
+                awaitViewModelChildren(vm)
+                assertEquals("status=$status body=$body", GoogleSessionRecovery.State.PROMPT, kick.googleRecovery.state.value)
+                assertEquals("google-token", context.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null))
+            }
+
+            com.xtrakick.app.util.KickApiHelper.checkedValidation = false
+            mobileUserStatusCode = 200
+            mobileUserResponseBody = """{"id":42,"username":"streamer"}"""
+            val vm = createViewModel()
+            vm.startKickValidationIfNeeded(activity)
+            awaitViewModelChildren(vm)
+            assertEquals(GoogleSessionRecovery.State.IDLE, kick.googleRecovery.state.value)
+            assertEquals("42", context.tokenPrefs().getString(AppConstants.KICK_USER_ID, null))
+            assertEquals("streamer", context.tokenPrefs().getString(AppConstants.KICK_USER_LOGIN, null))
+        } finally {
+            com.xtrakick.app.util.KickApiHelper.checkedValidation = false
+            controller.pause().stop().destroy()
+        }
+    }
+
     private suspend fun loadClip(id: String) {
         viewModel.loadClip(id)
         awaitViewModelChildren()
     }
 
-    private suspend fun awaitViewModelChildren() {
+    private suspend fun awaitViewModelChildren(target: MainViewModel = viewModel) {
         withTimeout(5_000) {
-            while (viewModel.viewModelScope.coroutineContext[Job]!!.children.any { it.isActive }) {
+            while (target.viewModelScope.coroutineContext[Job]!!.children.any { it.isActive }) {
                 shadowOf(Looper.getMainLooper()).idle()
                 delay(5)
             }

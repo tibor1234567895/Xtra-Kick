@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="sign_in_again">Tekrar giriş yap</string>
+    <string name="kick_session_recovery">Kick oturumunu doğrulayamadı. Takip ettiğin kanalları eşitlemek ve kimlerin yayında olduğunu görmek için tekrar giriş yap.</string>
     <string name="games">Oyunlar</string>
     <string name="popular">Popüler</string>
     <string name="following">Takip Edilenler</string>

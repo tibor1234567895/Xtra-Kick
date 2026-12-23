@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="sign_in_again">Erneut anmelden</string>
+    <string name="kick_session_recovery">Kick konnte deine Sitzung nicht bestätigen. Melde dich erneut an, um deine gefolgten Kanäle zu synchronisieren und zu sehen, wer live ist.</string>
     <string name="games">Spiele</string>
     <string name="popular">Beliebt</string>
     <string name="following">Gefolgt</string>

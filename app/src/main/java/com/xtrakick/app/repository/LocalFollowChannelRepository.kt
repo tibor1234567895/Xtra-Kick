@@ -6,6 +6,7 @@ import androidx.room.withTransaction
 import com.xtrakick.app.model.ui.LocalFollowChannel
 import com.xtrakick.app.model.PendingKickFollow
 import com.xtrakick.app.util.AppConstants
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -214,6 +215,16 @@ class LocalFollowChannelRepository @Inject constructor(
         database.withTransaction { findExistingFollow(userId, userLogin) }
     }
 
+    internal suspend fun updateCachedLogo(follow: LocalFollowChannel, logo: String) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            val current = findExistingFollow(follow.userId, follow.userLogin) ?: return@withTransaction
+            if (current.channelLogo == follow.channelLogo) {
+                current.channelLogo = logo
+                localFollowsChannelDao.update(current)
+            }
+        }
+    }
+
     suspend fun saveFollow(item: LocalFollowChannel) = withContext(Dispatchers.IO) {
         upsertLocalFollow(item.userId, item.userLogin, item.userName, item.channelLogo, item.sourceMask)
     }
@@ -295,22 +306,18 @@ class LocalFollowChannelRepository @Inject constructor(
         }
     }
 
-    suspend fun markKickFollows(logins: Collection<String>, notify: Boolean = true): Int = withContext(Dispatchers.IO) {
-        val normalized = logins.mapNotNull { it.trim().takeIf(String::isNotBlank)?.lowercase() }.toSet()
-        if (normalized.isEmpty()) return@withContext 0
-        val toUpdate = ArrayList<LocalFollowChannel>()
-        loadFollows().forEach { existing ->
-            val loginKey = existing.userLogin?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return@forEach
-            if (loginKey in normalized && !existing.isKickFollow) {
-                existing.sourceMask = existing.sourceMask or AppConstants.FOLLOW_SOURCE_MASK_KICK
-                toUpdate.add(existing)
+    internal suspend fun markKickFollows(logins: Collection<String>, canApply: () -> Boolean) = withContext(Dispatchers.IO) {
+        val normalized = logins.mapNotNull { it.trim().takeIf(String::isNotBlank)?.lowercase(Locale.ROOT) }.toSet()
+        if (normalized.isEmpty()) return@withContext
+        database.withTransaction {
+            if (!canApply()) throw CancellationException("Following account changed")
+            val toUpdate = localFollowsChannelDao.getAll().filter {
+                !it.isKickFollow && it.userLogin?.trim()?.lowercase(Locale.ROOT) in normalized
             }
+            toUpdate.forEach { it.sourceMask = it.sourceMask or AppConstants.FOLLOW_SOURCE_MASK_KICK }
+            if (toUpdate.isNotEmpty()) localFollowsChannelDao.updateAll(toUpdate)
+            if (!canApply()) throw CancellationException("Following account changed")
         }
-        if (toUpdate.isNotEmpty()) {
-            localFollowsChannelDao.updateAll(toUpdate)
-            if (notify) notifyFollowsChanged()
-        }
-        toUpdate.size
     }
 
     private fun upsertLocalFollowInternal(

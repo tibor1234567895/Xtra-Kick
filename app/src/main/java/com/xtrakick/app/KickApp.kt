@@ -28,6 +28,7 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.svg.SvgDecoder
 import coil3.video.VideoFrameDecoder
 import coil3.disk.directory
+import com.xtrakick.app.ui.common.clearMissingThumbnailsCache
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.AuthStateHelper
 import com.xtrakick.app.util.DiagnosticCoilLogger
@@ -297,6 +298,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         when (resolveTrimAction(level)) {
             TrimAction.CLEAR -> {
                 ChatAdapterUtils.trimMemory()
+                clearMissingThumbnailsCache()
                 createdImageLoader?.memoryCache?.clear()
             }
             TrimAction.TRIM -> {
@@ -311,6 +313,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
     override fun onLowMemory() {
         super.onLowMemory()
         ChatAdapterUtils.trimMemory()
+        clearMissingThumbnailsCache()
         createdImageLoader?.memoryCache?.clear()
     }
 

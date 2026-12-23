@@ -28,6 +28,7 @@ import com.xtrakick.app.ui.common.Scrollable
 import com.xtrakick.app.ui.common.Sortable
 import com.xtrakick.app.ui.common.StreamsCompactListAdapter
 import com.xtrakick.app.ui.common.StreamsListAdapter
+import com.xtrakick.app.ui.common.isThumbnailBackedOff
 import com.xtrakick.app.ui.common.streamThumbnailPrefetchRequest
 import com.xtrakick.app.ui.following.KickFollowSync
 import com.xtrakick.app.util.AppConstants
@@ -125,9 +126,19 @@ class FollowedStreamsFragment : BaseNetworkFragment(), Scrollable, Sortable, Fol
         }
         val prefs = requireContext().prefs()
         val refreshOnReturn = prefs.getBoolean(AppConstants.FOLLOWED_LIVE_REFRESH_ON_RETURN, true)
-        if (refreshOnReturn && viewModel.uiState.value.hasLoadedOnce) {
+        if (shouldRefreshFollowedOnReturn(viewModel.hasAccountChanged(), refreshOnReturn, viewModel.uiState.value.hasLoadedOnce)) {
             viewModel.maybeRefreshIfStale(minAgeMs = 30_000L, silent = true)
         }
+    }
+
+    internal companion object {
+        private const val PRELOAD_THUMBNAIL_LIMIT = 25
+
+        internal fun shouldRefreshFollowedOnReturn(
+            accountChanged: Boolean,
+            refreshOnReturn: Boolean,
+            hasLoadedOnce: Boolean,
+        ): Boolean = accountChanged || (refreshOnReturn && hasLoadedOnce)
     }
 
     override fun initialize() {
@@ -135,11 +146,10 @@ class FollowedStreamsFragment : BaseNetworkFragment(), Scrollable, Sortable, Fol
         viewLifecycleOwner.lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.uiState.collectLatest { state ->
-                    val shouldScrollToTop = wasRefreshing && !state.isRefreshing && state.items.isNotEmpty()
                     @Suppress("UNCHECKED_CAST")
                     (listAdapter as ListAdapter<Stream, RecyclerView.ViewHolder>).submitList(state.items.toList()) {
                         val b = _binding ?: return@submitList
-                        if (shouldScrollToTop || scrollToTopAfterSort) {
+                        if (scrollToTopAfterSort) {
                             b.recyclerView.scrollToPosition(0)
                             scrollToTopAfterSort = false
                         }
@@ -253,7 +263,7 @@ class FollowedStreamsFragment : BaseNetworkFragment(), Scrollable, Sortable, Fol
         val imageLoader = appContext.imageLoader
         candidateItems.forEach { item ->
             val resolvedThumbnail = item.thumbnail
-            if (!resolvedThumbnail.isNullOrBlank()) {
+            if (!resolvedThumbnail.isNullOrBlank() && !isThumbnailBackedOff(resolvedThumbnail)) {
                 imageLoader.enqueue(streamThumbnailPrefetchRequest(appContext, resolvedThumbnail, key))
             }
         }
@@ -265,9 +275,5 @@ class FollowedStreamsFragment : BaseNetworkFragment(), Scrollable, Sortable, Fol
         lastPreloadKey = null
         lastPreloadItemsSignature = null
         _binding = null
-    }
-
-    private companion object {
-        private const val PRELOAD_THUMBNAIL_LIMIT = 25
     }
 }

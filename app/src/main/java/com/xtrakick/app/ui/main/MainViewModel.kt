@@ -544,9 +544,7 @@ class MainViewModel @Inject constructor(
                 if (accessToken.isNullOrBlank()) {
                     return@launch
                 }
-                if (activity.tokenPrefs().getString(AppConstants.KICK_LOGIN_METHOD, null) ==
-                    AppConstants.KICK_LOGIN_METHOD_GOOGLE
-                ) {
+                if (AuthStateHelper.isKickGoogleSession(activity)) {
                     // Google-login sessions hold Kick's mobile-gateway token, which is not
                     // an OAuth token: the backend introspect/refresh path cannot validate
                     // it. The official app validates it against GET /api/v1/user instead.
@@ -555,10 +553,17 @@ class MainViewModel @Inject constructor(
                     } catch (e: CancellationException) {
                         // Caller cancellation is not an auth failure — let it propagate.
                         throw e
-                    } catch (e: Exception) {
-                        if (KickAuthRequestException.isUnauthorized(e)) {
-                            throw IllegalStateException("401")
+                    } catch (e: KickAuthRequestException.HttpFailure) {
+                        if (e.statusCode == 401) {
+                            kickRepository.googleRecovery.record(accessToken, unauthorized = true, identityCheck = true)
+                        } else if (isNetworkDebugEnabled()) {
+                            DiagnosticLogger.w(
+                                kickAuthValidateTag,
+                                "Kick mobile user validation non-fatal error: ${e.message}",
+                            )
                         }
+                        return@launch
+                    } catch (e: Exception) {
                         if (isNetworkDebugEnabled()) {
                             DiagnosticLogger.w(
                                 kickAuthValidateTag,
@@ -580,16 +585,16 @@ class MainViewModel @Inject constructor(
                         return@launch
                     }
                     val userId = user.optString("id").takeIf { it.isNotBlank() && it != "null" }
+                    if (userId == null || activity.tokenPrefs().getString(AppConstants.KICK_ACCESS_TOKEN, null) != accessToken) {
+                        return@launch
+                    }
+                    kickRepository.googleRecovery.record(accessToken, unauthorized = false)
                     val loginName = user.optString("username").takeIf { it.isNotBlank() && it != "null" } ?: userId
                     activity.tokenPrefs().edit {
-                        userId?.let {
-                            putString(AppConstants.KICK_USER_ID, it)
-                            putString(AppConstants.USER_ID, it)
-                        }
-                        loginName?.let {
-                            putString(AppConstants.KICK_USER_LOGIN, it)
-                            putString(AppConstants.USERNAME, it)
-                        }
+                        putString(AppConstants.KICK_USER_ID, userId)
+                        putString(AppConstants.USER_ID, userId)
+                        putString(AppConstants.KICK_USER_LOGIN, loginName)
+                        putString(AppConstants.USERNAME, loginName)
                     }
                     return@launch
                 }
