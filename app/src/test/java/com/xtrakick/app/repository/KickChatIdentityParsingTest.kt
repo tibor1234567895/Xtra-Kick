@@ -262,7 +262,7 @@ class KickChatIdentityParsingTest {
             append("}")
         }
         val refreshed = buildString {
-            // app_open_web has an older timestamp than filler channels and must still be retained!
+            // Retired website refresh timestamps must not displace channel API timestamps.
             append("""{"app_open_web":50,"1001":100,"9999":999999,"freshslug":999998""")
             for (i in 1..2050) {
                 append(""","${2000 + i}":${1000 + i}""")
@@ -300,9 +300,9 @@ class KickChatIdentityParsingTest {
             assertTrue(persistedEntries.containsKey("kick:chat:channel:9999:subscriber:1"))
             assertTrue(persistedEntries.containsKey("kick:chat:login:freshslug:subscriber:1"))
             assertFalse(persistedEntries.containsKey("kick:chat:channel:1001:subscriber:1"))
-            assertTrue(persistedRefreshed.containsKey("app_open_web"))
-            assertTrue(persistedRefreshed.containsKey("9999"))
-            assertFalse(persistedRefreshed.containsKey("1001"))
+            assertFalse(persistedRefreshed.containsKey("app_open_web"))
+            assertTrue(persistedRefreshed.containsKey("channel:9999"))
+            assertFalse(persistedRefreshed.containsKey("channel:1001"))
 
             // Verify extractBadgeScopeLookupKeys parses all production scoped key forms.
             assertEquals("channel:9999" to "9999", repo.extractBadgeScopeLookupKeys("kick:chat:channel:9999:subscriber:1"))
@@ -342,6 +342,7 @@ class KickChatIdentityParsingTest {
                 put("3", JsonPrimitive(now + 2))
                 put("web:3", JsonPrimitive(now + 2))
                 put("30", JsonPrimitive(now - 1))
+                put("chatroom:30", JsonPrimitive(now - 1))
                 put("app_open_web", JsonPrimitive(now))
             })
         }
@@ -356,20 +357,62 @@ class KickChatIdentityParsingTest {
         assertTrue(entries.keys.any { it.startsWith("kick:chat:channel:1:") })
         assertTrue(entries.containsKey("kick:chat:channel:3:subscriber:1"))
         assertFalse(entries.containsKey("kick:chat:chatroom:30:subscriber:1"))
-        assertFalse(refreshed.containsKey("1"))
-        assertFalse(refreshed.containsKey("web:1"))
-        assertFalse(refreshed.containsKey("3"))
-        assertFalse(refreshed.containsKey("web:3"))
-        assertFalse(refreshed.containsKey("30"))
-        assertTrue(refreshed.containsKey("2"))
-        assertTrue(refreshed.containsKey("web:2"))
-        assertTrue(refreshed.containsKey("app_open_web"))
+        assertEquals(setOf("channel:2", "channel:3", "channel:30"), refreshed.keys)
 
         // A second persist must not resurrect the evicted catalog's in-memory gates.
         assertTrue(kickRepository.persistKickBadgeCacheToDisk())
         val repeated = json.parseToJsonElement(cacheFile.readText()).jsonObject.getValue("refreshed").jsonObject
-        assertFalse(repeated.containsKey("1"))
-        assertFalse(repeated.containsKey("web:1"))
+        assertEquals(refreshed, repeated)
+    }
+
+    @Test
+    fun scopedAliasesShareOneEntryWithoutLosingTiersOrInvalidatingRefresh() {
+        val context = RuntimeEnvironment.getApplication()
+        val payload = buildJsonObject {
+            put("entries", buildJsonObject {
+                for (tier in 1..550) {
+                    for (name in listOf("subscriber", "subscription", "subscribers", "sub")) {
+                        put("kick:chat:channel:42:$name:$tier", JsonPrimitive("https://files.kick.com/$tier.svg"))
+                    }
+                }
+                put("kick:chat:chatroom:42:sub:1", JsonPrimitive("https://files.kick.com/room.svg"))
+                put("kick:chat:user:42:gift_sub:5", JsonPrimitive("https://files.kick.com/gift.svg"))
+                put("kick:chat:login:other:sub:1", JsonPrimitive("https://files.kick.com/1.svg"))
+                put("kick:chat:channel:7:sub:1", JsonPrimitive("https://files.kick.com/alternate.svg"))
+                put("kick:chat:channel:7:subscriber:1", JsonPrimitive("https://files.kick.com/main.svg"))
+                put("kick:vip:1", JsonPrimitive("https://files.kick.com/old-vip.svg"))
+            })
+            put("refreshed", buildJsonObject {
+                put("42", JsonPrimitive(System.currentTimeMillis()))
+                put("web:42", JsonPrimitive(1))
+                put("app_open_web", JsonPrimitive(1))
+            })
+        }
+        context.prefs().edit().putString("kick_badge_url_cache_v1", payload.toString()).commit()
+        kickRepository.restoreKickBadgeCacheFromDisk()
+        val disk = java.io.File(context.cacheDir, "kick_badge_url_cache_v1.json")
+        val cache = json.parseToJsonElement(disk.readText()).jsonObject
+        val entries = cache.getValue("entries").jsonObject
+        assertEquals(556, entries.size)
+        assertEquals(JsonPrimitive("https://files.kick.com/alternate.svg"), entries["kick:chat:channel:7:sub:1"])
+        assertEquals(JsonPrimitive("https://files.kick.com/main.svg"), entries["kick:chat:channel:7:subscriber:1"])
+        assertEquals(setOf("channel:42"), cache.getValue("refreshed").jsonObject.keys)
+        for (tier in 1..550) {
+            assertEquals("https://files.kick.com/$tier.svg", kickRepository.resolveKickBadgeUrl("sub", "$tier", "channel:42"))
+        }
+        assertEquals("https://files.kick.com/room.svg", kickRepository.resolveKickBadgeUrl("subscriber", "1", "42"))
+        assertEquals("https://files.kick.com/gift.svg", kickRepository.resolveKickBadgeUrl("sub_gifter", "5", "user:42"))
+        assertEquals("https://files.kick.com/1.svg", kickRepository.resolveKickBadgeUrl("sub", "1", "other"))
+        assertEquals("https://files.kick.com/old-vip.svg", kickRepository.resolveKickBadgeUrl("vip", "1"))
+    }
+
+    @Test
+    fun allFormerWebBadgeTargetsHaveBundledArtwork() {
+        val types = listOf("moderator", "vip", "verified", "founder", "subscriber", "sub_gifter", "staff", "broadcaster", "og")
+        for (type in types) {
+            val url = kickRepository.resolveKickInlineBadgeUrl(type, "1")
+            assertTrue(type, !url.isNullOrBlank() && url.startsWith("data:image/"))
+        }
     }
 
     @Test

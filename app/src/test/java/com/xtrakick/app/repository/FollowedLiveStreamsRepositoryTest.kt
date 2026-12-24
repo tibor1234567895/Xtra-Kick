@@ -54,6 +54,8 @@ class FollowedLiveStreamsRepositoryTest {
     private val peak = AtomicInteger()
     private var publicStatus = 503
     private var publicChannelsStatus: Int? = null
+    private var failKickOnlyBatch = false
+    private val playbackPrefetched = CountDownLatch(1)
     private var channelStatus = 200
     private var failingChannel: Int? = null
     private var offlineChannels = false
@@ -67,6 +69,7 @@ class FollowedLiveStreamsRepositoryTest {
     private var identityCall: okhttp3.Call? = null
     private var cancelPublic = false
     private var officialLiveResponse = "[]"
+    private var websiteLiveResponse: String? = null
     private var officialStatus = 200
     private var rejectedOfficialBearer: String? = null
     private var mutedStatus = 200
@@ -77,6 +80,7 @@ class FollowedLiveStreamsRepositoryTest {
         val request = chain.request()
         requests += request
         val path = request.url.encodedPath
+        if (path == "/api/v2/channels/follow1/livestream") playbackPrefetched.countDown()
         var status = 200
         val body = when {
             path == "/api/v2/silenced-users" -> {
@@ -97,7 +101,8 @@ class FollowedLiveStreamsRepositoryTest {
                 } else {
                     officialStatus
                 }
-                officialLiveResponse
+                if (request.header("Authorization") == "Bearer fixture-mobile-token") officialLiveResponse
+                else websiteLiveResponse ?: officialLiveResponse
             }
             path == "/public/v1/livestreams" -> {
                 if (cancelPublic) throw kotlinx.coroutines.CancellationException("Refresh cancelled")
@@ -113,6 +118,7 @@ class FollowedLiveStreamsRepositoryTest {
             path == "/public/v1/channels" -> {
                 status = publicChannelsStatus ?: publicStatus
                 val slugs = request.url.queryParameterValues("slug").toSet()
+                if (failKickOnlyBatch && "follow1" !in slugs) status = 503
                 val entries = (1..27).filter { "follow$it" in slugs }.map {
                     """{"broadcaster_user_id":${1000 + it},"slug":"follow$it"}"""
                 } + if ("irfanlive" in slugs) listOf("""{"broadcaster_user_id":9001,"slug":"IrfanLive"}""") else emptyList()
@@ -153,8 +159,7 @@ class FollowedLiveStreamsRepositoryTest {
     private fun kickRepository() = KickRepository(context, client, null, executor, json,
         AuthRepository(null, null, executor, client, json), KickOfficialApiClient(context, client, json))
 
-    private fun repository(): FollowedLiveStreamsRepository {
-        val kick = kickRepository()
+    private fun repository(kick: KickRepository = kickRepository()): FollowedLiveStreamsRepository {
         val publicApi = KickPublicApiRepository(null, null, executor, client, json)
         return FollowedLiveStreamsRepository(context, follows, publicApi, kick, json).apply {
             enablePrefetchTopStreams = false
@@ -492,14 +497,18 @@ class FollowedLiveStreamsRepositoryTest {
     @Test
     fun rejectedSessionFallsBackWithoutRepeated401AndNewCredentialsRetryImmediately() = runBlocking {
         login("google")
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "999").commit()
         follows.saveFollow(LocalFollowChannel("1001", "follow1"))
-        val repo = repository()
+        val kick = kickRepository()
+        val repo = repository(kick)
         officialStatus = 401
         repeat(2) { assertEquals("follow1", repo.loadLiveFollowed(true, true).items.single().channelLogin) }
         assertTrue(!repo.loadLiveFollowed(true, false).networkSucceeded)
         assertEquals(1, requests.count { it.url.encodedPath == "/api/v1/user/livestreams" })
         CookieManager.getInstance().setCookie("https://kick.com", "session_token=renewed; Path=/")
         officialStatus = 200
+        identityResponse = """{"id":999}"""
+        assertEquals("999", kick.getKickWebUserId(allowCache = true))
         assertTrue(repo.loadLiveFollowed(true, false).networkSucceeded)
         assertEquals("Bearer renewed", requests.last().header("Authorization"))
     }
@@ -618,7 +627,7 @@ class FollowedLiveStreamsRepositoryTest {
         assertEquals(3, complete.items.size)
         val cached = repo.cachedSnapshot(Long.MAX_VALUE)
         failingChannel = 2
-        for (status in listOf(404, 429, 503)) {
+        for (status in listOf(429, 503)) {
             channelStatus = status
             val partial = repo.loadLiveFollowed(true, true)
             assertEquals(2, partial.items.size)
@@ -626,6 +635,245 @@ class FollowedLiveStreamsRepositoryTest {
             assertTrue(partial.hasPartialResults)
             assertEquals(cached, repo.cachedSnapshot(Long.MAX_VALUE))
         }
+    }
+
+    @Test fun missingOrGoneChannelDoesNotFailRefresh() = runBlocking {
+        login("logged-out")
+        for (index in 1..3) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index"))
+        failingChannel = 2
+        val repo = repository()
+        for (status in listOf(404, 410)) {
+            channelStatus = status
+            val result = repo.loadLiveFollowed(true, true)
+            assertEquals(listOf("follow3", "follow1"), result.items.map { it.channelLogin })
+            assertTrue(result.networkSucceeded)
+            assertFalse(result.hasPartialResults)
+            assertEquals(2, repo.freshSnapshot(requireComplete = true)?.items?.size)
+        }
+    }
+
+    @Test fun officialLiveSuccessDoesNotFailWhenOfflineKickFollowFallbackRateLimits() = runBlocking {
+        login("google")
+        offlineChannels = true
+        follows.saveFollow(LocalFollowChannel("1001", "follow1", sourceMask = 2))
+        for (index in 2..6) follows.saveFollow(LocalFollowChannel("${1000 + index}", "follow$index", sourceMask = 2))
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1","user_id":1001}}]"""
+        failingChannel = 3
+        channelStatus = 429
+        val kick = kickRepository()
+        val repo = repository(kick).apply { enablePrefetchTopStreams = true }
+        try {
+            val result = repo.loadLiveFollowed(true, true)
+            assertTrue(result.networkSucceeded)
+            assertFalse(result.hasPartialResults)
+            assertEquals(listOf("follow1"), result.items.map { it.channelLogin })
+            assertNull(repo.freshSnapshot(requireComplete = true))
+            assertTrue(repo.loadLiveFollowed().fromCache)
+            assertFalse(playbackPrefetched.await(500, TimeUnit.MILLISECONDS))
+            channelStatus = 200
+            assertFalse(repo.loadLiveFollowed(allowPerChannelFallback = true).fromCache)
+            assertEquals(1, repo.freshSnapshot(requireComplete = true)?.items?.size)
+        } finally {
+            kick.cancelBackgroundScopesForTests()
+        }
+    }
+
+    @Test fun rateLimitCannotReplaceSixVerifiedRowsWithFour() = runBlocking {
+        login("google")
+        for (i in 1..6) follows.saveFollow(LocalFollowChannel("$i", "follow$i", sourceMask = 2))
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1"}}]"""
+        val repo = repository()
+        assertEquals(6, repo.loadLiveFollowed(true, true).items.size)
+        val cached = repo.freshSnapshot(requireComplete = true)
+        requests.clear()
+        failingChannel = 3
+        channelStatus = 429
+        val result = repo.loadLiveFollowed(true, true)
+        assertFalse(result.networkSucceeded)
+        assertTrue(result.hasPartialResults)
+        assertEquals(4, result.items.size)
+        assertEquals(4, requests.count { it.url.encodedPath.matches(Regex("/api/v2/channels/follow\\d+")) })
+        assertEquals(cached, repo.freshSnapshot(requireComplete = true))
+        assertEquals(6, repository().freshSnapshot(requireComplete = true)?.items?.size)
+    }
+
+    @Test fun unmatchableOfficialRowsDoNotConfirmOfflineStatus() = runBlocking {
+        login("google")
+        follows.saveFollow(LocalFollowChannel("1", "follow1", sourceMask = 2))
+        channelStatus = 503
+        val repo = repository()
+        for (body in listOf("[null,{}]", """[{"id":2001,"channel":{"id":1}}]""")) {
+            officialLiveResponse = body
+            val result = repo.loadLiveFollowed(true, true)
+            assertFalse(body, result.networkSucceeded)
+            assertNull(repo.cachedSnapshot(Long.MAX_VALUE))
+        }
+    }
+
+    @Test fun pendingAndDualSourceFollowsNeedIndependentVerification() = runBlocking {
+        login("google")
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "999").commit()
+        follows.stageKickFollow("999", LocalFollowChannel("1", "follow1"), true)
+        follows.saveFollow(LocalFollowChannel("2", "follow2", sourceMask = 3))
+        val repo = repository()
+        for (index in 1..2) {
+            offlineChannels = true
+            failingChannel = index
+            channelStatus = 503
+            assertFalse(repo.loadLiveFollowed(true, true).networkSucceeded)
+            assertNull(repo.cachedSnapshot(Long.MAX_VALUE))
+        }
+    }
+
+    @Test fun unknownWebsiteIdentityCannotConfirmMissedChannels() = runBlocking {
+        login("google")
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "999").commit()
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=unverified; Path=/")
+        rejectedOfficialBearer = "Bearer fixture-mobile-token"
+        follows.saveFollow(LocalFollowChannel("1", "follow1", sourceMask = 2))
+        channelStatus = 503
+        val repo = repository()
+        assertFalse(repo.loadLiveFollowed(true, true).networkSucceeded)
+        assertNull(repo.cachedSnapshot(Long.MAX_VALUE))
+    }
+
+    @Test fun unverifiedEmptyWebsiteResponseStillTriesGoogleSession() = runBlocking {
+        login("google")
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "999").commit()
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=unverified; Path=/")
+        follows.saveFollow(LocalFollowChannel("1", "follow1", sourceMask = 2))
+        websiteLiveResponse = "[]"
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1"}}]"""
+        channelStatus = 503
+        val result = repository().loadLiveFollowed(true, true)
+        assertTrue(result.networkSucceeded)
+        assertEquals(listOf("follow1"), result.items.map { it.channelLogin })
+        assertEquals(listOf("Bearer unverified", "Bearer fixture-mobile-token"),
+            requests.filter { it.url.encodedPath == "/api/v1/user/livestreams" }.map { it.header("Authorization") })
+        assertFalse(requests.any { it.url.encodedPath == "/api/v2/channels/follow1" })
+    }
+
+    @Test fun recentlySeenLiveFollowIsProtectedEvenWithAnOlderCompleteEmptyCache() =
+        checkRecentlyLiveFollow(refreshWidget = false)
+
+    @Test fun forcedWidgetRefreshCannotForgetAnUnverifiedLiveFollow() =
+        checkRecentlyLiveFollow(refreshWidget = true)
+
+    @Test fun failedRefreshStillProtectsItsVerifiedLiveRows() =
+        checkRecentlyLiveFollow(refreshWidget = false, localSecondFollow = true)
+
+    @Test fun skippedWidgetChecksDoNotExtendTheLiveObservation() =
+        checkPartialExpiry(recreate = false)
+
+    @Test fun widgetAfterRestartKeepsOnlyTheRemainingObservationTime() =
+        checkPartialExpiry(recreate = true)
+
+    private fun checkPartialExpiry(recreate: Boolean) = runBlocking {
+        login("google")
+        for (i in 1..2) follows.saveFollow(LocalFollowChannel("$i", "follow$i", sourceMask = 2))
+        var repo = repository()
+        channelStatus = 503
+        failingChannel = 2
+        assertEquals("follow1", repo.loadLiveFollowed(true, true).items.single().channelLogin)
+        if (recreate) {
+            val key = FollowedLiveStreamsRepository.CACHE_KEY
+            val persisted = org.json.JSONObject(requireNotNull(context.prefs().getString(key, null)))
+            persisted.put("cachedAt", System.currentTimeMillis() - 30_000L)
+            context.prefs().edit().putString(key, persisted.toString()).commit()
+            repo = repository()
+        } else {
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(30))
+        }
+        assertTrue(repo.loadLiveFollowed(true, false).items.isEmpty())
+        offlineChannels = true
+        failingChannel = 1
+        assertFalse(repo.loadLiveFollowed(true, true).networkSucceeded)
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(16))
+        assertTrue(repo.loadLiveFollowed(true, true).networkSucceeded)
+    }
+
+    private fun checkRecentlyLiveFollow(refreshWidget: Boolean, localSecondFollow: Boolean = false) = runBlocking {
+        login("google")
+        follows.saveFollow(LocalFollowChannel("1", "follow1", sourceMask = 2))
+        follows.saveFollow(LocalFollowChannel("2", "follow2", sourceMask = if (localSecondFollow) 1 else 2))
+        val repo = repository()
+        offlineChannels = true
+        assertTrue(repo.loadLiveFollowed(true, true).items.isEmpty())
+        val complete = requireNotNull(repo.freshSnapshot(requireComplete = true))
+        offlineChannels = false
+        channelStatus = 503
+        failingChannel = 2
+        val partial = repo.loadLiveFollowed(true, true)
+        assertEquals(localSecondFollow, partial.hasPartialResults)
+        assertEquals(listOf("follow1"), partial.items.map { it.channelLogin })
+        assertEquals(complete, repo.freshSnapshot(requireComplete = true))
+        if (partial.networkSucceeded) {
+            assertEquals(listOf("follow1"), repo.peekCache().map { it.channelLogin })
+            val shared = repo.loadLiveFollowed()
+            assertTrue(shared.fromCache)
+            assertEquals(listOf("follow1"), shared.items.map { it.channelLogin })
+        }
+        if (refreshWidget) {
+            val widget = repo.loadLiveFollowed(forceRefresh = true, allowPerChannelFallback = false)
+            assertTrue(widget.networkSucceeded)
+            assertTrue(widget.items.isEmpty())
+        }
+        offlineChannels = true
+        failingChannel = 1
+        assertFalse(repo.loadLiveFollowed(true, true).networkSucceeded)
+        assertEquals(complete, repo.freshSnapshot(requireComplete = true))
+        channelStatus = 200
+        assertTrue(repo.loadLiveFollowed(true, true).networkSucceeded)
+        channelStatus = 503
+        assertTrue(repo.loadLiveFollowed(true, true).networkSucceeded)
+    }
+
+    @Test fun fastReadersReuseNewPartialWhilePreservingStaleCompleteCache() = runBlocking {
+        login("google")
+        for (i in 1..2) follows.saveFollow(LocalFollowChannel("$i", "follow$i", sourceMask = 2))
+        val old = System.currentTimeMillis() - 3_600_000L
+        context.prefs().edit().putString(FollowedLiveStreamsRepository.CACHE_KEY,
+            """{"cachedAt":$old,"items":[{"channelLogin":"follow2"}],"account":"","complete":true}""").commit()
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1"}}]"""
+        val repo = repository()
+        assertTrue(repo.loadLiveFollowed(true, false).networkSucceeded)
+        val second = repo.loadLiveFollowed()
+        assertTrue(second.fromCache)
+        assertEquals(listOf("follow1"), second.items.map { it.channelLogin })
+        assertNull(repo.freshSnapshot(requireComplete = true))
+        assertEquals(old, repo.cachedSnapshot(Long.MAX_VALUE)?.cachedAt)
+        assertEquals(1, requests.count { it.url.encodedPath == "/api/v1/user/livestreams" })
+    }
+
+    @Test fun failedOptionalBulkLookupDoesNotDiscardVerifiedLocalRowsForWidget() = runBlocking {
+        login("combined")
+        context.tokenPrefs().edit().putString(AppConstants.KICK_USER_ID, "999").commit()
+        identityResponse = """{"id":999}"""
+        val kick = kickRepository()
+        assertEquals("999", kick.getKickWebUserId(allowCache = true))
+        follows.saveFollow(LocalFollowChannel("1", "follow1"))
+        for (i in 2..51) follows.saveFollow(LocalFollowChannel("$i", "follow$i", sourceMask = 2))
+        failKickOnlyBatch = true
+        publicStatus = 200
+        val repo = repository(kick)
+        val result = repo.loadLiveFollowed(true, false)
+        assertEquals(2, requests.count { it.url.encodedPath == "/public/v1/channels" })
+        assertTrue(result.networkSucceeded)
+        assertTrue(result.items.any { it.channelLogin == "follow1" })
+        assertNull(repo.freshSnapshot(requireComplete = true))
+    }
+
+    @Test fun officialLiveSuccessStillFailsWhenLocalOnlyFollowRateLimits() = runBlocking {
+        login("google")
+        follows.saveFollow(LocalFollowChannel("1001", "follow1", sourceMask = 2))
+        follows.saveFollow(LocalFollowChannel("1002", "follow2", sourceMask = 1))
+        officialLiveResponse = """[{"id":2001,"channel":{"id":1,"slug":"follow1","user_id":1001}}]"""
+        failingChannel = 2
+        channelStatus = 429
+        val repo = repository()
+        val result = repo.loadLiveFollowed(true, true)
+        assertFalse(result.networkSucceeded)
+        assertTrue(result.hasPartialResults)
     }
 
     @Test fun partialOfflineFallbackDoesNotMarkEmptyPartialResults() = runBlocking {

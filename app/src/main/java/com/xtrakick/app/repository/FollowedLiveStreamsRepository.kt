@@ -56,6 +56,7 @@ class FollowedLiveStreamsRepository @Inject constructor(
         const val CACHE_KEY = "followed_streams_cache_v1"
         internal const val BROADCASTER_ID_CACHE_KEY = "kick_broadcaster_id_cache_v2"
         const val CACHE_TTL_MS = 45_000L
+        private const val FALLBACK_CACHE_AGE_MS = 24 * 60 * 60 * 1000L
         // /public/v1/livestreams caps broadcaster_user_id params at 50 per request (400 above).
         private const val LIVESTREAM_BATCH_SIZE = 50
         private const val USER_LOOKUP_BATCH_SIZE = 100
@@ -129,6 +130,7 @@ class FollowedLiveStreamsRepository @Inject constructor(
         val complete: Boolean = true,
     )
     @Volatile private var liveCache: LiveCache? = null
+    @Volatile private var recentPartial: LiveCache? = null
     @Volatile private var progressiveCache: LiveCache? = null
 
     /**
@@ -181,9 +183,11 @@ class FollowedLiveStreamsRepository @Inject constructor(
 
     internal val loadMutex = Mutex()
     private val rejectedBearers = HashMap<Int, Long>()
+    private val partialLiveUntil = HashMap<Pair<String, String>, Long>()
     @Volatile private var loadGeneration = 0L
     @Volatile private var completeLoadGeneration = 0L
     @Volatile private var lastLoadAllowedFallback = false
+    @Volatile private var prefetchBlockedUntil = 0L
 
     private suspend fun loadLiveFollowedUncached(
         allowPerChannelFallback: Boolean,
@@ -236,8 +240,8 @@ class FollowedLiveStreamsRepository @Inject constructor(
 
         var sawRateLimit = false
         var websiteRateLimited = false
-        var incomplete = false
         var anyNetworkSucceeded = false
+        var officialCoversKickFollows = false
 
         val nowElapsed = SystemClock.elapsedRealtime()
         val candidateBearers = kickRepository.followedLiveBearers().filter { bearer ->
@@ -247,20 +251,22 @@ class FollowedLiveStreamsRepository @Inject constructor(
         for (bearer in candidateBearers) {
             val bearerHash = bearer.hashCode()
             val retryNext = try {
-                val officialLive = (withTimeoutOrNull(30_000L) { kickRepository.getUserLiveFollowedStreams(bearer) }
-                    ?: throw java.io.IOException("Followed-live request timed out"))
-                    .filter { it.channelLogin?.trim()?.lowercase(Locale.ROOT) in savedLogins }
+                val response = withTimeoutOrNull(30_000L) { kickRepository.getUserLiveFollowedStreams(bearer) }
+                    ?: throw java.io.IOException("Followed-live request timed out")
+                val officialLive = response.items.filter { it.channelLogin?.trim()?.lowercase(Locale.ROOT) in savedLogins }
+                val matchesAccount = kickRepository.followedLiveBearerMatchesAccount(bearer, account)
                 rejectedBearers.remove(bearerHash)
                 officialLive.forEach(::putStream)
                 val liveLogins = officialLive.mapNotNull { it.channelLogin?.trim()?.lowercase(Locale.ROOT) }
-                if (liveLogins.isNotEmpty() && account.isNotEmpty()) {
+                if (matchesAccount && liveLogins.isNotEmpty() && account.isNotEmpty()) {
                     localFollowsChannel.markKickFollows(liveLogins) { account == accountKey() }
                 }
                 if (officialLive.isNotEmpty()) {
                     onPartial(resolved.values.toList().sortedByViewersDesc())
                 }
-                anyNetworkSucceeded = true
-                false
+                officialCoversKickFollows = matchesAccount && response.complete
+                anyNetworkSucceeded = anyNetworkSucceeded || officialCoversKickFollows || officialLive.isNotEmpty()
+                !officialCoversKickFollows
             } catch (error: CancellationException) {
                 throw error
             } catch (error: KickWebResponseException) {
@@ -268,10 +274,12 @@ class FollowedLiveStreamsRepository @Inject constructor(
                     rejectedBearers[bearerHash] = SystemClock.elapsedRealtime() + OFFICIAL_401_RETRY_COOLDOWN_MS
                 }
                 websiteRateLimited = error.statusCode == 429
+                if (websiteRateLimited) blockPlaybackPrefetch()
                 diagnosticWarn("Official followed-live path failed: ${failureDetail(error)}")
                 error.statusCode == 401
             } catch (error: Exception) {
                 websiteRateLimited = error.isRateLimit()
+                if (websiteRateLimited) blockPlaybackPrefetch()
                 diagnosticWarn("Official followed-live path failed: ${failureDetail(error)}")
                 false
             }
@@ -301,7 +309,10 @@ class FollowedLiveStreamsRepository @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (error.isRateLimit()) sawRateLimit = true
+                if (error.isRateLimit()) {
+                    sawRateLimit = true
+                    blockPlaybackPrefetch()
+                }
                 diagnosticWarn("Fast followed-live path failed: ${failureDetail(error)}")
                 null
             }
@@ -322,13 +333,14 @@ class FollowedLiveStreamsRepository @Inject constructor(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                if (error.isRateLimit()) sawRateLimit = true
+                if (error.isRateLimit()) {
+                    sawRateLimit = true
+                    blockPlaybackPrefetch()
+                }
                 diagnosticWarn("Bulk followed-live fallback failed: ${failureDetail(error)}")
                 null
             }
         }
-        val bulkFailed = bulk == null || bulk.partialFailure
-        if (attemptBulk && bulkFailed && !allowPerChannelFallback) incomplete = true
         if (bulk != null) anyNetworkSucceeded = true
         bulk?.items?.forEach(::putStream)
         if (bulk != null && bulk.items.isNotEmpty()) {
@@ -336,14 +348,29 @@ class FollowedLiveStreamsRepository @Inject constructor(
         }
 
         val unresolvedAfterBulk = bulk?.unresolved ?: unresolvedAfterFast
+        val unverified = unresolvedAfterBulk.toMutableSet()
+        val previous = if (unverified.isEmpty()) null else withContext(Dispatchers.IO) {
+            cachedSnapshot(FALLBACK_CACHE_AGE_MS)?.takeIf { it.account == account }
+        }
+        if (previous != null && !previous.complete) restorePartialLive(previous)
+        val required = if (officialCoversKickFollows && unresolvedAfterBulk.isNotEmpty()) {
+            requiredFollowChecks(unresolvedAfterBulk, account, previous?.takeIf { it.complete }?.items.orEmpty())
+        } else {
+            unresolvedAfterBulk.toSet()
+        }
         if (allowPerChannelFallback && unresolvedAfterBulk.isNotEmpty()) {
             if (sawRateLimit || websiteRateLimited) {
-                incomplete = true
                 diagnosticWarn("Skipping per-channel fallback: kick API is rate limiting")
             } else {
+                val orderedUnresolved = if (required.isNotEmpty() && required.size < unresolvedAfterBulk.size) {
+                    val (first, rest) = unresolvedAfterBulk.partition { it in required }
+                    first + rest
+                } else {
+                    unresolvedAfterBulk
+                }
                 val resolvedIds = ConcurrentHashMap<String, String>()
                 val enrichmentLimited = AtomicBoolean()
-                for ((offset, batch) in unresolvedAfterBulk.chunked(PER_CHANNEL_BATCH_SIZE).withIndex()) {
+                for ((offset, batch) in orderedUnresolved.chunked(PER_CHANNEL_BATCH_SIZE).withIndex()) {
                     currentCoroutineContext().ensureActive()
                     if (offset > 0) delay(250L)
                     val batchResults = coroutineScope {
@@ -356,19 +383,25 @@ class FollowedLiveStreamsRepository @Inject constructor(
                                 } catch (error: CancellationException) {
                                     throw error
                                 } catch (error: Exception) {
+                                    if (error.isRateLimit()) blockPlaybackPrefetch()
                                     Result.failure(error)
                                 }
                             }
                         }.awaitAll()
                     }
-                    if (batchResults.any { it.isFailure }) incomplete = true
-                    if (batchResults.any { it.isSuccess }) {
+                    var batchSucceeded = false
+                    batchResults.forEachIndexed { index, result ->
+                        result.onSuccess { stream ->
+                            batchSucceeded = true
+                            unverified.remove(batch[index])
+                            stream?.let(::putStream)
+                        }
+                    }
+                    if (batchSucceeded) {
                         anyNetworkSucceeded = true
-                        batchResults.mapNotNull { it.getOrNull() }.forEach(::putStream)
                         onPartial(resolved.values.toList().sortedByViewersDesc())
                     }
                     if (enrichmentLimited.get() || batchResults.any { it.exceptionOrNull()?.isRateLimit() == true }) {
-                        if ((offset + 1) * PER_CHANNEL_BATCH_SIZE < unresolvedAfterBulk.size) incomplete = true
                         diagnosticWarn("Stopping per-channel fallback after rate limit")
                         break
                     }
@@ -384,15 +417,23 @@ class FollowedLiveStreamsRepository @Inject constructor(
         }
 
         val finalItems = resolved.values.toList().sortedByViewersDesc()
-        val success = anyNetworkSucceeded && !incomplete && !sawRateLimit
-        val completeCoverage = unresolvedAfterBulk.isEmpty() || allowPerChannelFallback
+        // A failed optional lookup need not show a warning, but it never completes a scan.
+        val bulkFailed = attemptBulk && (bulk == null || bulk.partialFailure)
+        val failedRequiredCheck = (allowPerChannelFallback || sawRateLimit || bulkFailed) && unverified.any { it in required }
+        val success = anyNetworkSucceeded && !failedRequiredCheck
+        val completeCoverage = unverified.isEmpty()
+        if (account != accountKey()) throw CancellationException("Following account changed")
+        // Even a failed refresh can display verified live rows. Only successful results enter the cache.
+        if (!completeCoverage) rememberPartialLive(account, finalItems, unverified)
         if (success) {
-            if (completeCoverage || withContext(Dispatchers.IO) { cachedSnapshot(CACHE_TTL_MS)?.complete != true }) {
+            if (completeCoverage || previous?.complete != true) {
                 persistCache(finalItems, account, complete = completeCoverage)
                 lastLoadAllowedFallback = completeCoverage
-                loadGeneration++
                 if (completeCoverage) completeLoadGeneration++
+            } else {
+                recentPartial = LiveCache(account, System.currentTimeMillis(), finalItems, complete = false)
             }
+            loadGeneration++
             onPartial(finalItems)
             prefetchTopStreams(finalItems)
         }
@@ -404,16 +445,69 @@ class FollowedLiveStreamsRepository @Inject constructor(
         )
     }
 
-    private fun Throwable.isRateLimit() = when (this) {
-        is KickPublicApiRepository.KickPublicApiHttpException -> statusCode == 429
-        is KickWebResponseException -> statusCode == 429
-        else -> message?.startsWith("Kick request failed (429)") == true
+    private fun restorePartialLive(previous: LiveCache) {
+        val age = System.currentTimeMillis() - previous.cachedAt
+        if (age !in 0L until CACHE_TTL_MS) return
+        val expiry = SystemClock.elapsedRealtime() + (CACHE_TTL_MS - age)
+        for (stream in previous.items) {
+            val login = stream.channelLogin?.trim()?.lowercase(Locale.ROOT) ?: continue
+            partialLiveUntil.putIfAbsent(previous.account to login, expiry)
+        }
     }
+
+    // A widget refresh can skip a just-seen channel. Keep its original expiry until it is checked.
+    private fun rememberPartialLive(account: String, items: List<Stream>, unverified: Set<LocalFollowChannel>) {
+        val now = SystemClock.elapsedRealtime()
+        val skipped = unverified.mapNotNullTo(HashSet()) { it.userLogin?.trim()?.lowercase(Locale.ROOT) }
+        partialLiveUntil.entries.removeAll { (key, expiry) ->
+            key.first != account || key.second !in skipped || expiry <= now
+        }
+        for (stream in items) {
+            val login = stream.channelLogin?.trim()?.lowercase(Locale.ROOT) ?: continue
+            partialLiveUntil[account to login] = now + CACHE_TTL_MS
+        }
+    }
+
+    private suspend fun requiredFollowChecks(
+        follows: List<LocalFollowChannel>,
+        account: String,
+        previous: List<Stream>,
+    ): Set<LocalFollowChannel> {
+        val liveLogins = previous.mapNotNullTo(HashSet()) { it.channelLogin?.trim()?.lowercase(Locale.ROOT) }
+        val liveIds = previous.mapNotNullTo(HashSet()) { it.channelId }
+        val pending = localFollowsChannel.pendingKickFollows.pending().asSequence()
+            .filter { it.accountId == account && it.following }
+            .mapTo(HashSet()) { it.login }
+        val now = SystemClock.elapsedRealtime()
+        return follows.filterTo(HashSet()) { follow ->
+            val login = follow.userLogin?.trim()?.lowercase(Locale.ROOT)
+            follow.sourceMask != AppConstants.FOLLOW_SOURCE_MASK_KICK ||
+                login.isNullOrEmpty() || login in pending || login in liveLogins || follow.userId in liveIds ||
+                (partialLiveUntil[account to login] ?: 0L) > now
+        }
+    }
+
+    private fun Throwable.httpStatusCode(): Int? = when (this) {
+        is KickPublicApiRepository.KickPublicApiHttpException -> statusCode
+        is KickWebResponseException -> statusCode
+        else -> message?.takeIf { it.startsWith("Kick request failed (") }
+            ?.substringAfter("Kick request failed (")
+            ?.substringBefore(')')
+            ?.toIntOrNull()
+    }
+
+    private fun Throwable.isRateLimit() = httpStatusCode() == 429
+
+    private fun Throwable.isChannelNotFound() = httpStatusCode().let { it == 404 || it == 410 }
 
     internal var enablePrefetchTopStreams: Boolean = true
 
+    private fun blockPlaybackPrefetch() {
+        prefetchBlockedUntil = SystemClock.elapsedRealtime() + CACHE_TTL_MS
+    }
+
     private fun prefetchTopStreams(items: List<Stream>) {
-        if (!enablePrefetchTopStreams) return
+        if (!enablePrefetchTopStreams || SystemClock.elapsedRealtime() < prefetchBlockedUntil) return
         items.take(2).forEach { stream ->
             stream.channelLogin?.let { kickRepository.prefetchPlaybackUrl(it) }
         }
@@ -428,17 +522,25 @@ class FollowedLiveStreamsRepository @Inject constructor(
     private fun freshCache(maxAgeMs: Long = CACHE_TTL_MS, requireComplete: Boolean = false) =
         freshSnapshot(maxAgeMs, requireComplete)?.items
 
+    private fun selectSnapshot(cached: LiveCache?, account: String, maxAgeMs: Long, requireComplete: Boolean): LiveCache? {
+        if (requireComplete) return cached?.takeIf { it.complete }
+        val partial = recentPartial?.takeIf {
+            it.account == account && System.currentTimeMillis() - it.cachedAt in 0..minOf(maxAgeMs, CACHE_TTL_MS)
+        }
+        // A fast refresh that skipped every follow cannot establish that everyone went offline.
+        return partial?.takeIf { it.items.isNotEmpty() } ?: cached ?: partial
+    }
+
     private suspend fun freshCacheIo(maxAgeMs: Long = CACHE_TTL_MS, requireComplete: Boolean = false): List<Stream>? {
         val account = accountKey()
         val now = System.currentTimeMillis()
-        liveCache?.takeIf { it.account == account && now - it.cachedAt in 0..maxAgeMs }?.let {
-            return it.takeIf { !requireComplete || it.complete }?.items
-        }
+        val cached = liveCache?.takeIf { it.account == account && now - it.cachedAt in 0..maxAgeMs }
+        selectSnapshot(cached, account, maxAgeMs, requireComplete)?.let { return it.items }
         return withContext(Dispatchers.IO) { freshCache(maxAgeMs, requireComplete) }
     }
 
     internal fun freshSnapshot(maxAgeMs: Long = CACHE_TTL_MS, requireComplete: Boolean = false) =
-        cachedSnapshot(maxAgeMs)?.takeIf { !requireComplete || it.complete }
+        selectSnapshot(cachedSnapshot(maxAgeMs), accountKey(), maxAgeMs, requireComplete)
             ?: progressiveCache?.takeIf {
                 !requireComplete && it.account == accountKey() && System.currentTimeMillis() - it.cachedAt in 0..maxAgeMs
             }
@@ -638,6 +740,14 @@ class FollowedLiveStreamsRepository @Inject constructor(
         )
     }
 
+    private suspend fun loadFollowChannel(slug: String, hasLogin: Boolean, forceRefresh: Boolean) = try {
+        kickRepository.getChannel(slug, prefetchBadgeCatalog = false, forceRefresh = forceRefresh)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (hasLogin && e.isChannelNotFound()) null else throw e
+    }
+
     private suspend fun loadStreamForFollow(
         follow: LocalFollowChannel,
         forceRefresh: Boolean,
@@ -646,11 +756,7 @@ class FollowedLiveStreamsRepository @Inject constructor(
     ): Stream? {
         val login = follow.userLogin?.takeIf { it.isNotBlank() }
         val slug = login ?: follow.userId?.takeIf { it.isNotBlank() } ?: return null
-        val channel = kickRepository.getChannel(
-            channelSlug = slug,
-            prefetchBadgeCatalog = false,
-            forceRefresh = forceRefresh,
-        )
+        val channel = loadFollowChannel(slug, login != null, forceRefresh) ?: return null
         val slugKey = (channel.slug ?: login)?.trim()?.lowercase(Locale.ROOT)
         val broadcasterId = channel.userId ?: channel.user?.id
         if (!slugKey.isNullOrEmpty() && broadcasterId != null) resolvedIds[slugKey] = broadcasterId.toString()
@@ -671,7 +777,10 @@ class FollowedLiveStreamsRepository @Inject constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (e.isRateLimit()) enrichmentLimited.set(true)
+                if (e.isRateLimit()) {
+                    blockPlaybackPrefetch()
+                    enrichmentLimited.set(true)
+                }
                 livestream
             }
         } else {
@@ -746,6 +855,8 @@ class FollowedLiveStreamsRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             if (account != accountKey()) throw CancellationException("Following account changed")
             liveCache = LiveCache(account, payload.cachedAt, items, complete)
+            recentPartial = null
+            if (complete) partialLiveUntil.clear()
             applicationContext.prefs().edit()
                 .putString(CACHE_KEY, json.encodeToString(payload))
                 .apply()

@@ -1,6 +1,9 @@
 package com.xtrakick.app.repository
 
+import com.xtrakick.app.model.kick.KickChannelResponse
+import com.xtrakick.app.model.kick.KickChatroom
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -19,6 +22,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -27,33 +31,80 @@ import kotlin.concurrent.thread
 @Config(application = android.app.Application::class)
 @RunWith(RobolectricTestRunner::class)
 class KickRequestCancellationTest {
-    @Test fun badgeChunkCacheReusesParsedResultsIncludingEmptyChunks() = runBlocking {
+    @Test fun liveAndDownloadRequestsShareApiBadgesWithoutWebScraping() = runBlocking {
         val executor = Executors.newSingleThreadExecutor()
-        val requests = mutableListOf<String>()
+        val requests = CopyOnWriteArrayList<String>()
+        val started = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
         val client = OkHttpClient.Builder().addInterceptor { chain ->
-            val path = chain.request().url.encodedPath
-            val body = if (path == "/badges.js") {
-                """ "vip":{"image_url":"https://files.kick.com/vip.svg"} """
+            val url = chain.request().url
+            if (url.host == "kick.com" || url.host == "assets.kick.com") requests.add(url.encodedPath)
+            val body = if (url.encodedPath.endsWith("/info")) {
+                started.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS))
+                """{"subscriber_badges":[
+                    {"months":1,"badge_image":{"src":"https://files.kick.com/sub1.svg","srcset":""}},
+                    {"months":6,"badge_image":{"src":"https://files.kick.com/sub6.svg","srcset":""}}
+                ]}"""
             } else "{}"
-            if (path.endsWith(".js")) requests.add(path)
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
                 .body(body.toResponseBody()).build()
         }.build()
+        val repo = repository(client, executor)
         try {
-            val repository = repository(client, executor)
-            repeat(2) {
-                val badges = repository.loadChunkBadgeUrls("https://assets.kick.com/badges.js")
-                assertEquals(mapOf("vip" to "https://files.kick.com/vip.svg"), badges)
-                assertTrue(repository.loadChunkBadgeUrls("https://assets.kick.com/empty.js").isEmpty())
+            val channel = KickChannelResponse(id = 42, slug = "sample", chatroom = KickChatroom(id = 99))
+            withTimeout(10_000) {
+                val live = async { repo.prefetchKickBadgeCatalog(channel, forceRefresh = false) }
+                started.await()
+                val download = async(start = CoroutineStart.UNDISPATCHED) {
+                    repo.prefetchKickBadgeCatalog(channel)
+                }
+                assertTrue(download.isActive)
+                release.countDown()
+                download.await()
+                live.await()
             }
-            assertEquals(listOf("/badges.js", "/empty.js"), requests)
-            repeat(62) { repository.loadChunkBadgeUrls("https://assets.kick.com/$it.js") }
-            repository.loadChunkBadgeUrls("https://assets.kick.com/badges.js")
-            repository.loadChunkBadgeUrls("https://assets.kick.com/overflow.js")
-            repository.loadChunkBadgeUrls("https://assets.kick.com/empty.js")
-            assertEquals(66, requests.size)
-            assertEquals("/empty.js", requests.last())
+            repo.prefetchKickBadgeCatalog(channel, forceRefresh = false)
+            assertEquals(listOf("/api/v2/channels/sample/info", "/api/v2/channels/sample/chatroom"), requests)
+            for (scope in listOf("channel:42", "chatroom:99", "login:sample")) {
+                assertEquals("https://files.kick.com/sub1.svg", repo.resolveKickBadgeUrl("subscriber", "1", scope))
+                assertEquals("https://files.kick.com/sub6.svg", repo.resolveKickBadgeUrl("sub", "6", scope))
+            }
+            repo.prefetchKickBadgeCatalog(channel)
+            assertEquals(2, requests.count { it.endsWith("/info") })
         } finally {
+            release.countDown()
+            repo.cancelBackgroundScopesForTests()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test fun failedBadgeRefreshCanRetryAndRecoverFromLegacyApi() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        val paths = CopyOnWriteArrayList<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val path = chain.request().url.encodedPath
+            if (path.startsWith("/api/")) paths.add(path)
+            val body = when {
+                paths.size <= 4 -> "invalid"
+                path == "/api/v1/channels/retry" -> """{"badges":[{"type":"vip","image_url":"https://files.kick.com/vip.svg"}]}"""
+                else -> "{}"
+            }
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
+                .body(body.toResponseBody()).build()
+        }.build()
+        val repo = repository(client, executor)
+        try {
+            val channel = KickChannelResponse(id = 43, slug = "retry")
+            repo.prefetchKickBadgeCatalog(channel, forceRefresh = false)
+            assertEquals(4, paths.size)
+            repo.prefetchKickBadgeCatalog(channel, forceRefresh = false)
+            assertEquals("https://files.kick.com/vip.svg", repo.resolveKickBadgeUrl("vip", "1"))
+            val successfulCount = paths.size
+            repo.prefetchKickBadgeCatalog(channel, forceRefresh = false)
+            assertEquals(successfulCount, paths.size)
+        } finally {
+            repo.cancelBackgroundScopesForTests()
             executor.shutdownNow()
         }
     }
