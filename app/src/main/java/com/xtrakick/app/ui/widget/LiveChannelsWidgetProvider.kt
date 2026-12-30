@@ -60,10 +60,30 @@ class LiveChannelsWidgetProvider : AppWidgetProvider() {
         appWidgetIds: IntArray,
     ) {
         clearPendingFeedback(appWidgetIds)
+        appWidgetIds.forEach(pendingDataRefreshWidgetIds::add)
         for (appWidgetId in appWidgetIds) {
             updateAppWidget(context, appWidgetManager, appWidgetId)
         }
+        if (appWidgetIds.isNotEmpty()) {
+            @Suppress("DEPRECATION")
+            appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widgetListView)
+        }
         super.onUpdate(context, appWidgetManager, appWidgetIds)
+    }
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        clearPendingFeedback(appWidgetIds)
+        appWidgetIds.forEach { id ->
+            pendingDataRefreshWidgetIds.remove(id)
+            pendingRefreshWidgetIds.remove(id)
+        }
+        super.onDeleted(context, appWidgetIds)
+    }
+
+    override fun onDisabled(context: Context) {
+        pendingDataRefreshWidgetIds.clear()
+        pendingRefreshWidgetIds.clear()
+        super.onDisabled(context)
     }
 
     private fun updateAppWidget(
@@ -137,6 +157,7 @@ class LiveChannelsWidgetProvider : AppWidgetProvider() {
         private const val NORMAL_ICON_ALPHA = 255
 
         private val pendingRefreshWidgetIds = ConcurrentHashMap.newKeySet<Int>()
+        private val pendingDataRefreshWidgetIds = ConcurrentHashMap.newKeySet<Int>()
         private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
         private val feedbackLock = Any()
         private val resetRunnables = HashMap<Int, Runnable>()
@@ -145,13 +166,22 @@ class LiveChannelsWidgetProvider : AppWidgetProvider() {
 
         internal fun consumeRefreshRequest(
             appWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID,
+        ): Boolean = consumePendingId(pendingRefreshWidgetIds, appWidgetId)
+
+        internal fun consumeDataRefreshRequest(
+            appWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID,
+        ): Boolean = consumePendingId(pendingDataRefreshWidgetIds, appWidgetId)
+
+        private fun consumePendingId(
+            ids: MutableSet<Int>,
+            appWidgetId: Int,
         ): Boolean {
             return if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) {
-                val hadPending = pendingRefreshWidgetIds.isNotEmpty()
-                pendingRefreshWidgetIds.clear()
+                val hadPending = ids.isNotEmpty()
+                ids.clear()
                 hadPending
             } else {
-                pendingRefreshWidgetIds.remove(appWidgetId)
+                ids.remove(appWidgetId)
             }
         }
 
@@ -296,11 +326,21 @@ class LiveChannelsWidgetProvider : AppWidgetProvider() {
             val appWidgetManager = AppWidgetManager.getInstance(context) ?: return
             val appWidgetIds = resolveWidgetIds(context, AppWidgetManager.INVALID_APPWIDGET_ID)
             if (appWidgetIds.isNotEmpty()) {
+                appWidgetIds.forEach(pendingDataRefreshWidgetIds::add)
                 if (forceRefresh) {
                     appWidgetIds.forEach(pendingRefreshWidgetIds::add)
                 }
                 // Both overloads are deprecated with no replacement; this is the
                 // supported way to refresh a collection widget's data.
+                @Suppress("DEPRECATION")
+                appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widgetListView)
+            }
+        }
+
+        internal fun notifyAvatarChanged(context: Context, appWidgetId: Int) {
+            val appWidgetManager = AppWidgetManager.getInstance(context) ?: return
+            val appWidgetIds = resolveWidgetIds(context, appWidgetId)
+            if (appWidgetIds.isNotEmpty()) {
                 @Suppress("DEPRECATION")
                 appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetIds, R.id.widgetListView)
             }

@@ -38,10 +38,12 @@ class MediaButtonReceiver : BroadcastReceiver() {
                     val resumeIntent = Intent(context, IvsPlayerService::class.java).apply {
                         action = Intent.ACTION_MEDIA_BUTTON
                         putExtra(Intent.EXTRA_KEY_EVENT, keyEvent)
+                        putExtra(IvsPlayerService.EXTRA_STARTED_AS_FOREGROUND, true)
                     }
                     try {
                         context.startForegroundService(resumeIntent)
                     } catch (_: Exception) {
+                        resumeIntent.removeExtra(IvsPlayerService.EXTRA_STARTED_AS_FOREGROUND)
                         try {
                             context.startService(resumeIntent)
                         } catch (_: Exception) {

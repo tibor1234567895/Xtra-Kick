@@ -112,6 +112,26 @@
         app:singleLineTitle="false" />
 
     <PreferenceCategory
+        android:key="community_vod_section"
+        android:title="@string/subvod_title"
+        app:iconSpaceReserved="false">
+
+        <SwitchPreferenceCompat
+            android:defaultValue="true"
+            android:key="community_vods"
+            android:summary="@string/subvod_summary"
+            android:title="@string/subvod_toggle"
+            app:iconSpaceReserved="false"
+            app:singleLineTitle="false" />
+
+        <Preference
+            android:key="community_vod_help"
+            android:title="@string/subvod_help"
+            app:iconSpaceReserved="false"
+            app:singleLineTitle="false" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
         android:title="@string/watch_history_and_resume"
         app:iconSpaceReserved="false" />
 

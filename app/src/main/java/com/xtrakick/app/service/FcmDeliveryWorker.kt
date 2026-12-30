@@ -48,7 +48,10 @@ class FcmDeliveryWorker @AssistedInject constructor(
     companion object {
         internal const val TOKEN_SYNC = "token_sync"
         private const val LEGACY_TOKEN_UNSUBSCRIBE = "token_unsubscribe"
-        private val CHANNEL_SLUG = Regex("[A-Za-z0-9_-]{1,64}")
+        private val CHANNEL_SLUG = Regex("[A-Za-z0-9_.-]{1,64}")
+
+        private fun isValidChannelSlug(slug: String): Boolean =
+            CHANNEL_SLUG.matches(slug) && slug != "." && !slug.contains("..")
 
         internal fun enqueueTokenSync(context: Context, deduplicatePending: Boolean = true) {
             val manager = WorkManager.getInstance(context)
@@ -63,7 +66,7 @@ class FcmDeliveryWorker @AssistedInject constructor(
         internal fun liveEvent(data: Data): KickLiveNotificationEvent? {
             val userId = data.getString("user_id")?.toLongOrNull() ?: return null
             val slug = data.getString("channel_slug")?.trim()?.removePrefix("/")
-                ?.takeIf(CHANNEL_SLUG::matches) ?: userId.toString()
+                ?.takeIf(::isValidChannelSlug) ?: userId.toString()
             return KickLiveNotificationEvent(
                 channelId = data.getString("channel_id")?.toLongOrNull(),
                 userId = userId,

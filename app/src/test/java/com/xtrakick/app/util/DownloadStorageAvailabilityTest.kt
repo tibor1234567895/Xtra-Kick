@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.os.Bundle
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import com.xtrakick.app.model.ui.OfflineVideo
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -74,6 +75,26 @@ class DownloadStorageAvailabilityTest {
         assertTrue(DownloadStorage.exists(context, playlist.path))
         init.delete()
         assertFalse(DownloadStorage.exists(context, playlist.path))
+    }
+
+    @Test fun existsChecksOpaqueSafPlaylistsAndRejectsZeroByteFiles() {
+        val root = File(context.cacheDir, "opaque-saf-availability").apply { mkdirs() }
+        assertFalse(DownloadStorage.exists(context, root.path))
+        assertFalse(DownloadStorage.exists(context, File(root, "empty.mp4").apply { writeBytes(ByteArray(0)) }.path))
+
+        val opaqueUri = "content://availability.test/document/msf%3A12345"
+        val playlist = File(root, "opaque_manifest").apply {
+            writeText("#EXTM3U\n#EXTINF:1,\ncontent://availability.test/seg0.ts\n")
+        }
+        val provider = object : AssetProvider() {
+            override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor? =
+                if (uri.toString() == opaqueUri) MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME)).apply { addRow(arrayOf("video.M3U8")) } else null
+        }.apply { files[opaqueUri] = playlist }
+        register(provider)
+
+        assertFalse(DownloadStorage.exists(context, opaqueUri))
+        provider.files["content://availability.test/seg0.ts"] = File(root, "seg0.ts").apply { writeText("media") }
+        assertTrue(DownloadStorage.exists(context, opaqueUri))
     }
 
     private fun register(provider: AssetProvider) {

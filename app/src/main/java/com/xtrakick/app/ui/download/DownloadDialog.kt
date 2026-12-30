@@ -78,6 +78,8 @@ class DownloadDialog : DialogFragment() {
         private const val KEY_QUALITY_KEYS = "quality_keys"
         private const val KEY_QUALITY_NAMES = "quality_names"
         private const val KEY_QUALITY_URLS = "quality_urls"
+        private const val KEY_VOD_ID = "vodId"
+        private const val KEY_VIDEO_UUID = "videoUuid"
 
         fun newInstance(id: String?, title: String?, startedAt: String?, channelId: String?, channelLogin: String?, channelName: String?, channelLogo: String?, thumbnail: String?, gameId: String?, gameSlug: String?, gameName: String?, qualityKeys: Array<String>? = null, qualityNames: Array<String>? = null, qualityUrls: Array<String>? = null): DownloadDialog {
             return DownloadDialog().apply {
@@ -101,11 +103,13 @@ class DownloadDialog : DialogFragment() {
             }
         }
 
-        fun newInstance(id: String?, title: String?, uploadDate: String?, duration: String?, videoType: String?, animatedPreviewUrl: String?, channelId: String?, channelLogin: String?, channelName: String?, channelLogo: String?, thumbnail: String?, gameId: String?, gameSlug: String?, gameName: String?, totalDuration: Long? = null, currentPosition: Long? = null, qualityKeys: Array<String>? = null, qualityNames: Array<String>? = null, qualityUrls: Array<String>? = null): DownloadDialog {
+        fun newInstance(id: String?, title: String?, uploadDate: String?, duration: String?, videoType: String?, animatedPreviewUrl: String?, channelId: String?, channelLogin: String?, channelName: String?, channelLogo: String?, thumbnail: String?, gameId: String?, gameSlug: String?, gameName: String?, totalDuration: Long? = null, currentPosition: Long? = null, qualityKeys: Array<String>? = null, qualityNames: Array<String>? = null, qualityUrls: Array<String>? = null, vodId: String? = null, videoUuid: String? = null): DownloadDialog {
             return DownloadDialog().apply {
                 arguments = bundleOf(
                     KEY_TYPE to VIDEO,
                     KEY_VIDEO_ID to id,
+                    KEY_VOD_ID to vodId,
+                    KEY_VIDEO_UUID to videoUuid,
                     KEY_TITLE to title,
                     KEY_UPLOAD_DATE to uploadDate,
                     KEY_DURATION to duration,
@@ -268,6 +272,8 @@ class DownloadDialog : DialogFragment() {
                     },
                     channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
                     channelId = requireArguments().getString(KEY_CHANNEL_ID),
+                    vodId = requireArguments().getString(KEY_VOD_ID),
+                    videoUuid = requireArguments().getString(KEY_VIDEO_UUID),
                     playerType = requireContext().prefs().getString(AppConstants.TOKEN_PLAYERTYPE_VIDEO, "channel_home_live"),
                     supportedCodecs = requireContext().prefs().getString(AppConstants.TOKEN_SUPPORTED_CODECS, "av1,h265,h264"),
                     skipAccessToken = requireContext().prefs().getString(AppConstants.TOKEN_SKIP_VIDEO_ACCESS_TOKEN, "2")?.toIntOrNull() ?: 2,

@@ -1443,4 +1443,20 @@
     <string name="scrolling_play">Was für ein Spielzug!</string>
     <string name="scrolling_hello">Hallo zusammen!</string>
     <string name="scrolling_go">Los geht’s!</string>
+    <string name="sub_vod_unavailable">Dieses VOD ist nicht verfügbar.</string>
+    <string name="subvod_title">VODs nur für Abonnenten</string>
+    <string name="subvod_toggle">Wiedergabe aktivieren</string>
+    <string name="subvod_summary">VODs nur für Abonnenten abspielen, wenn eine gespeicherte Aufzeichnung verfügbar ist.</string>
+    <string name="subvod_help">So funktioniert’s</string>
+    <string name="subvod_explanation">Spielt VODs nur für Abonnenten ab, sobald eine Aufzeichnung verfügbar ist.\n\n• <b>Automatische Erfassung:</b> Manche Kanäle werden automatisch gespeichert.\n\n• <b>Live-Erfassung:</b> Andere Streams werden verfügbar, wenn jemand sie mit aktivierter Option live anschaut.\n\n• <b>Kein Konto nötig:</b> Dein Kick-Konto wird niemals verwendet, und der Inkognitomodus pausiert die Live-Erfassung.\n\n• <b>Verfügbarkeit:</b> Ein VOD kann nicht abgespielt werden, wenn es nicht live gespeichert wurde, abgelaufen ist oder vom Streamer gelöscht wurde.</string>
+    <string name="incognito_mode">Inkognitomodus</string>
+    <string name="incognito_hint">Wiedergabeaktivität nicht an Kick melden.</string>
+    <string name="incognito_paused">Tracking pausiert.</string>
+    <string name="incognito_off">Aus</string>
+    <string name="incognito_half_hour">30 Minuten</string>
+    <string name="incognito_hour">1 Stunde</string>
+    <string name="incognito_four_hours">4 Stunden</string>
+    <string name="incognito_manual">Bis zum Ausschalten</string>
+    <string name="incognito_remaining">Noch %d Min.</string>
+    <string name="incognito_ended">Inkognitomodus beendet</string>
 </resources>

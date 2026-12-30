@@ -2,6 +2,7 @@ package com.xtrakick.app.util.chat
 
 import com.xtrakick.app.BuildConfig
 import com.xtrakick.app.util.WebSocket
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,6 +16,7 @@ class StvEventApiWebSocket(
     private val trustManager: X509TrustManager?,
     private val listener: Listener,
 ) {
+    @Volatile
     private var webSocket: WebSocket? = null
 
     fun connect(coroutineScope: CoroutineScope): Job {
@@ -94,10 +96,12 @@ class StvEventApiWebSocket(
                         }
                     }
                     OPCODE_RECONNECT -> {
-                        webSocket.disconnect()
+                        webSocket.reconnect()
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
 
             }
         }

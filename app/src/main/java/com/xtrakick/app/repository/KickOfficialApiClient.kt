@@ -34,9 +34,11 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import com.xtrakick.app.util.NetworkUtils.boundedString
+import com.xtrakick.app.util.NetworkUtils.useCancellable
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.Locale
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -46,8 +48,25 @@ class KickOfficialApiClient @Inject constructor(
     private val okHttpClient: OkHttpClient,
     private val json: Json,
 ) {
+    private val apiClient by lazy {
+        okHttpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
+
     companion object {
         private const val BASE_URL = "https://api.kick.com/public/v1"
+        private const val INVALID_PATH_SEGMENT_CHARS = "/\\?#&"
+    }
+
+    private fun requireSafePathSegment(value: String, name: String): String {
+        val trimmed = value.trim()
+        require(trimmed.isNotEmpty() && trimmed != "." && trimmed != "..") { "Invalid Kick $name" }
+        require(trimmed.none { it in INVALID_PATH_SEGMENT_CHARS || it.isWhitespace() || it.isISOControl() }) {
+            "Invalid Kick $name"
+        }
+        return trimmed
     }
 
     suspend fun getUsers(accessToken: String, ids: List<Long>? = null): List<KickOfficialUser> {
@@ -103,8 +122,10 @@ class KickOfficialApiClient @Inject constructor(
     }
 
     suspend fun deleteChatMessage(accessToken: String, messageId: String) {
+        val safeId = requireSafePathSegment(messageId, "messageId")
         requestRaw(
-            path = "/chat/$messageId",
+            path = "/chat",
+            pathSegments = listOf(safeId),
             accessToken = accessToken,
             method = "DELETE",
         )
@@ -197,8 +218,10 @@ class KickOfficialApiClient @Inject constructor(
     }
 
     suspend fun updateChannelReward(accessToken: String, rewardId: String, request: KickOfficialRewardUpdateRequest): KickOfficialReward {
+        val safeId = requireSafePathSegment(rewardId, "rewardId")
         return requestData(
-            path = "/channels/rewards/$rewardId",
+            path = "/channels/rewards",
+            pathSegments = listOf(safeId),
             accessToken = accessToken,
             method = "PATCH",
             body = json.encodeToString(request)
@@ -206,8 +229,10 @@ class KickOfficialApiClient @Inject constructor(
     }
 
     suspend fun deleteChannelReward(accessToken: String, rewardId: String) {
+        val safeId = requireSafePathSegment(rewardId, "rewardId")
         requestRaw(
-            path = "/channels/rewards/$rewardId",
+            path = "/channels/rewards",
+            pathSegments = listOf(safeId),
             accessToken = accessToken,
             method = "DELETE"
         )
@@ -291,6 +316,7 @@ class KickOfficialApiClient @Inject constructor(
         body: String? = null,
         query: Map<String, Any?>? = null,
         unwrapData: Boolean = true,
+        pathSegments: List<String> = emptyList(),
     ): T {
         val raw = requestRaw(
             path = path,
@@ -298,6 +324,7 @@ class KickOfficialApiClient @Inject constructor(
             method = method,
             body = body,
             query = query,
+            pathSegments = pathSegments,
         )
         if (raw.isBlank()) {
             throw IOException("Kick request returned an empty response for $path")
@@ -317,8 +344,10 @@ class KickOfficialApiClient @Inject constructor(
         method: String = "GET",
         body: String? = null,
         query: Map<String, Any?>? = null,
+        pathSegments: List<String> = emptyList(),
     ): String = withContext(Dispatchers.IO) {
-        val url = buildUrl(path, query)
+        val url = buildUrl(path, query, pathSegments)
+        val normalizedMethod = method.uppercase(Locale.ROOT)
         val request = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $accessToken")
@@ -329,12 +358,12 @@ class KickOfficialApiClient @Inject constructor(
                     header("Client-Id", it)
                 }
                 val requestBody = body?.toRequestBody("application/json".toMediaTypeOrNull())
-                when (method.uppercase()) {
+                when (normalizedMethod) {
                     "GET" -> get()
                     "POST" -> post(requestBody ?: "".toRequestBody("application/json".toMediaTypeOrNull()))
                     "PATCH" -> patch(requestBody ?: "".toRequestBody("application/json".toMediaTypeOrNull()))
                     "DELETE" -> delete(requestBody)
-                    else -> method(method.uppercase(), requestBody)
+                    else -> method(normalizedMethod, requestBody)
                 }
                 if (body != null) {
                     header("Content-Type", "application/json")
@@ -342,7 +371,7 @@ class KickOfficialApiClient @Inject constructor(
             }
             .build()
 
-        okHttpClient.newCall(request).execute().use { response ->
+        apiClient.newCall(request).useCancellable { response ->
             val responseBody = response.body.boundedString()
             if (!response.isSuccessful) {
                 val message = responseBody
@@ -355,10 +384,15 @@ class KickOfficialApiClient @Inject constructor(
         }
     }
 
-    private fun buildUrl(path: String, query: Map<String, Any?>?): String {
+    private fun buildUrl(
+        path: String,
+        query: Map<String, Any?>?,
+        pathSegments: List<String> = emptyList(),
+    ): String {
         val baseUrl = "$BASE_URL$path".toHttpUrlOrNull()
             ?: throw IOException("Invalid Kick URL path: $path")
         val builder = baseUrl.newBuilder()
+        pathSegments.forEach { builder.addPathSegment(it) }
         query.orEmpty().forEach { (key, value) ->
             when (value) {
                 null -> Unit

@@ -69,8 +69,20 @@ object KickLinkRouter {
         val trimmed = rawUrl?.trim().takeUnless { it.isNullOrBlank() } ?: return null
         val normalized = when {
             trimmed.startsWith("//") -> "https:$trimmed"
-            !trimmed.contains("://") -> "https://$trimmed"
-            else -> trimmed
+            trimmed.contains("://") -> {
+                val scheme = trimmed.substringBefore("://").lowercase(Locale.ROOT)
+                if (scheme != "http" && scheme != "https") return null
+                trimmed
+            }
+            else -> {
+                val authority = trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+                val colonIndex = authority.indexOf(':')
+                if (colonIndex >= 0) {
+                    val afterColon = authority.substring(colonIndex + 1)
+                    if (afterColon.isEmpty() || !afterColon.all(Char::isDigit)) return null
+                }
+                "https://$trimmed"
+            }
         }
 
         val (host, rawPath, rawQuery) = try {
@@ -148,12 +160,16 @@ object KickLinkRouter {
             return clipId?.let { KickLink.Clip(clipId = it) }
         }
 
-        val queryClipId = params["clip"]?.takeIf { it.isNotBlank() && isValidIdentifier(it) }
+        val rawQueryClip = params["clip"]?.takeIf { it.isNotBlank() }
         val channel = segments.singleOrNull()?.takeUnless {
             it.lowercase(Locale.ROOT) in RESERVED_SEGMENTS || !isValidIdentifier(it)
         }
-        if (queryClipId != null && (segments.isEmpty() || channel != null)) {
-            return KickLink.Clip(clipId = queryClipId, channelLogin = channel)
+        if (rawQueryClip != null && (segments.isEmpty() || channel != null)) {
+            return if (isValidIdentifier(rawQueryClip)) {
+                KickLink.Clip(clipId = rawQueryClip, channelLogin = channel)
+            } else {
+                null
+            }
         }
 
         if (segments.isEmpty()) return null
@@ -187,14 +203,13 @@ object KickLinkRouter {
         }
         if (videoSegmentIndex != -1 && videoSegmentIndex + 1 < segments.size) {
             val videoId = segments[videoSegmentIndex + 1]
-            if (videoId.isNotBlank() && isValidIdentifier(videoId)) {
-                val channel = if (videoSegmentIndex > 0) segments[0] else null
-                return KickLink.Video(
-                    videoId = videoId,
-                    channelLogin = channel?.takeUnless { it.lowercase(Locale.ROOT) in RESERVED_SEGMENTS || !isValidIdentifier(it) },
-                    offsetMs = extractOffsetMs(params)
-                )
-            }
+            if (videoId.isBlank() || !isValidIdentifier(videoId)) return null
+            val channel = if (videoSegmentIndex > 0) segments[0] else null
+            return KickLink.Video(
+                videoId = videoId,
+                channelLogin = channel?.takeUnless { it.lowercase(Locale.ROOT) in RESERVED_SEGMENTS || !isValidIdentifier(it) },
+                offsetMs = extractOffsetMs(params)
+            )
         }
 
         val clipSegmentIndex = segments.indexOfFirst {
@@ -202,13 +217,12 @@ object KickLinkRouter {
         }
         if (clipSegmentIndex != -1 && clipSegmentIndex + 1 < segments.size) {
             val clipId = segments[clipSegmentIndex + 1]
-            if (clipId.isNotBlank() && isValidIdentifier(clipId)) {
-                val channel = if (clipSegmentIndex > 0) segments[0] else null
-                return KickLink.Clip(
-                    clipId = clipId,
-                    channelLogin = channel?.takeUnless { it.lowercase(Locale.ROOT) in RESERVED_SEGMENTS || !isValidIdentifier(it) }
-                )
-            }
+            if (clipId.isBlank() || !isValidIdentifier(clipId)) return null
+            val channel = if (clipSegmentIndex > 0) segments[0] else null
+            return KickLink.Clip(
+                clipId = clipId,
+                channelLogin = channel?.takeUnless { it.lowercase(Locale.ROOT) in RESERVED_SEGMENTS || !isValidIdentifier(it) }
+            )
         }
 
         if (firstLower !in RESERVED_SEGMENTS && isValidIdentifier(segments[0])) {
@@ -236,8 +250,10 @@ object KickLinkRouter {
         }
     }
 
+    private const val INVALID_IDENTIFIER_CHARS = "/\\?#&"
+
     private fun isValidIdentifier(id: String): Boolean {
-        return id.none { it == '/' || it == '\\' || it.isWhitespace() || it.isISOControl() }
+        return id.none { it in INVALID_IDENTIFIER_CHARS || it.isWhitespace() || it.isISOControl() }
     }
 
     private fun isSafeString(text: String): Boolean {

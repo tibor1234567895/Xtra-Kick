@@ -14,6 +14,7 @@ import java.util.regex.Pattern
 import java.net.URI
 import java.io.EOFException
 import java.security.MessageDigest
+import java.util.Locale
 import kotlin.math.roundToInt
 
 object PlaylistUtils {
@@ -67,7 +68,7 @@ object PlaylistUtils {
             .replace(Regex("[^a-zA-Z0-9._-]"), "_")
         if (!parsed.isAbsolute && parsed.path == name && parsed.rawQuery == null && name != "." && name != "..") return name
         val hash = MessageDigest.getInstance("SHA-256").digest(uri.toByteArray())
-            .take(8).joinToString("") { "%02x".format(it) }
+            .take(8).joinToString("") { "%02x".format(Locale.ROOT, it) }
         return "${hash}_${name.takeLast(100)}"
     }
 
@@ -129,8 +130,8 @@ object PlaylistUtils {
     private val startDatePattern = Pattern.compile("START-DATE=\"(.+?)\"")
     private val rangeClassPattern = Pattern.compile("CLASS=\"(.+?)\"")
     private val endDatePattern = Pattern.compile("END-DATE=\"(.+?)\"")
-    private val durationPattern = Pattern.compile("DURATION=(.+?)")
-    private val plannedDurationPattern = Pattern.compile("PLANNED-DURATION=(.+?)")
+    private val durationPattern = Pattern.compile("(?:^|[,:])DURATION=([\\d.]+)")
+    private val plannedDurationPattern = Pattern.compile("(?:^|[,:])PLANNED-DURATION=([\\d.]+)")
     private val uriPattern = Pattern.compile("URI=\"(.+?)\"")
     private val encryptionMethodPattern = Pattern.compile("METHOD=([A-Za-z0-9\\-]+)")
     private val segmentDurationPattern = Pattern.compile("#EXTINF:([\\d.]+)\\b")
@@ -195,10 +196,17 @@ object PlaylistUtils {
                             // continues where the previous range ended (0 for the first).
                             val matcher = byteRangePattern.matcher(line)
                             if (matcher.find()) {
-                                matcher.group(1)?.toLongOrNull()?.let { length ->
-                                    val offset = matcher.group(2)?.toLongOrNull() ?: byteRangeCursor
-                                    pendingByteRange = Pair(offset, length)
-                                    byteRangeCursor = offset + length
+                                matcher.group(1)?.toLongOrNull()?.takeIf { it > 0L }?.let { length ->
+                                    val offsetGroup = matcher.group(2)
+                                    val offset = if (offsetGroup != null) {
+                                        offsetGroup.toLongOrNull() ?: return@let
+                                    } else {
+                                        byteRangeCursor
+                                    }
+                                    if (offset >= 0L && offset <= Long.MAX_VALUE - length) {
+                                        pendingByteRange = Pair(offset, length)
+                                        byteRangeCursor = offset + length
+                                    }
                                 }
                             }
                         }

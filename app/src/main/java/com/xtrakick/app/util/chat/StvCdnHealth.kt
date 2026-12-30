@@ -1,5 +1,6 @@
 package com.xtrakick.app.util.chat
 
+import java.util.concurrent.ExecutorService
 import okhttp3.Dispatcher
 
 /** Adjusts 7TV CDN request concurrency using recent image fetch outcomes. */
@@ -33,10 +34,11 @@ class StvCdnHealth(
         pacingDispatcher?.maxRequestsPerHost = requestLimit()
     }
 
-    internal fun createDispatcher(): Dispatcher = synchronized(this) {
+    internal fun createDispatcher(executorService: ExecutorService? = null): Dispatcher = synchronized(this) {
         expireSamples(nowMs())
-        Dispatcher().apply { maxRequestsPerHost = requestLimit() }
-            .also { pacingDispatcher = it }
+        (executorService?.let { Dispatcher(it) } ?: Dispatcher()).apply {
+            maxRequestsPerHost = requestLimit()
+        }.also { pacingDispatcher = it }
     }
 
     private fun expireSamples(now: Long) {

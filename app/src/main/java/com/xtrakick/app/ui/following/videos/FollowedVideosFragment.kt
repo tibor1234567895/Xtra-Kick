@@ -55,6 +55,7 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
                 channelId = video.channelId, channelLogin = video.channelLogin, channelName = video.channelName,
                 channelLogo = video.channelLogo, thumbnail = video.thumbnail,
                 gameId = video.gameId, gameSlug = video.gameSlug, gameName = video.gameName,
+                vodId = video.vodId, videoUuid = video.uuid,
             ).show(childFragmentManager, null)
         }, viewModel::saveBookmark)
         setAdapter(binding.recyclerView, videosAdapter)

@@ -19,6 +19,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.util.Locale
 
 object DownloadStorage {
 
@@ -184,7 +185,7 @@ object DownloadStorage {
                 // file was deleted via raw path (stale msd: entries), so prove
                 // readability instead. Playlists require the first media asset
                 // and any declared initialization asset to be openable.
-                if (urlStr.endsWith(".m3u8")) {
+                if (isPlaylist(context, urlStr)) {
                     existsPlaylistSAF(context, uri)
                 } else {
                     context.contentResolver.openInputStream(uri)?.use { it.read() != -1 } == true
@@ -193,8 +194,8 @@ object DownloadStorage {
         } else {
             runCatching {
                 val file = File(urlStr)
-                if (!file.exists()) return@runCatching false
-                if (urlStr.endsWith(".m3u8")) existsPlaylistFile(file) else true
+                if (!file.isFile || file.length() <= 0L) return@runCatching false
+                if (isPlaylist(context, urlStr)) existsPlaylistFile(file) else true
             }.getOrDefault(false)
         }
     }
@@ -203,7 +204,7 @@ object DownloadStorage {
         if (url.endsWith(".m3u8", ignoreCase = true)) return true
         if (!isContentUri(url)) return false
         val uri = url.toUri()
-        val type = runCatching { context.contentResolver.getType(uri)?.lowercase() }.getOrNull()
+        val type = runCatching { context.contentResolver.getType(uri)?.lowercase(Locale.ROOT) }.getOrNull()
         if (type == "application/x-mpegurl" || type == "application/vnd.apple.mpegurl" ||
             type == "audio/mpegurl" || type == "audio/x-mpegurl") return true
         return runCatching {

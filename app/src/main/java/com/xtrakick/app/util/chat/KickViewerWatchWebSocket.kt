@@ -65,7 +65,7 @@ class KickViewerWatchWebSocket(
         }
         parentScope = scope
         val job = scope.launch(Dispatchers.IO) {
-            if (!kickRepository.isDailyRewardsEnabled()) {
+            if (!kickRepository.isWatchTrackingEnabled()) {
                 if (debugLogging) {
                     Log.d(tag, "Kick daily rewards & watch telemetry disabled by user setting")
                 }
@@ -191,7 +191,7 @@ class KickViewerWatchWebSocket(
         return job
     }
 
-    suspend fun stop() = withContext(Dispatchers.IO) {
+    fun stopReporting() {
         synchronized(rewardsPollLock) {
             stopped = true
             started = false
@@ -202,6 +202,10 @@ class KickViewerWatchWebSocket(
         currentViewersHeartbeatJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+    }
+
+    suspend fun stop() = withContext(Dispatchers.IO) {
+        stopReporting()
         val socket = webSocket
         val channel = resolvedChannelId
         val runningJob = socketJob
@@ -286,6 +290,7 @@ class KickViewerWatchWebSocket(
 
     private suspend fun send(socket: WebSocket, payload: String) {
         writeMutex.withLock {
+            if (stopped || !kickRepository.isWatchTrackingEnabled()) return
             runCatching { socket.write(payload) }
                 .onFailure {
                     if (it is CancellationException) throw it

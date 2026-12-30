@@ -94,8 +94,10 @@ import com.xtrakick.app.model.ui.KickMutedUser
 import com.xtrakick.app.model.ui.Stream
 import com.xtrakick.app.model.ui.User
 import com.xtrakick.app.model.ui.Video
+import com.xtrakick.app.model.ui.findVod
 import com.xtrakick.app.util.AuthStateHelper
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.IncognitoMode
 import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.KickOAuthConfig
 import com.xtrakick.app.util.KickApiHelper
@@ -108,6 +110,8 @@ import com.xtrakick.app.util.tokenPrefs
 import dagger.Lazy
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -175,6 +179,8 @@ class KickRepository @Inject constructor(
     private val authRepository: AuthRepository,
     private val kickOfficialApiClient: KickOfficialApiClient,
     private val kickFollowWebView: KickFollowWebView = KickFollowWebView(context),
+    private val subVodStore: SubVodStore? = null,
+    private val subVodBackendClient: SubVodBackendClient? = null,
 ) {
     data class KickEmoteGroup(
         val id: String,
@@ -2775,22 +2781,21 @@ class KickRepository @Inject constructor(
         videoUuid: String?,
         videoId: String?,
         channelLogin: String?,
+        preloadedListedVideo: Video? = null,
     ): String? = withContext(Dispatchers.IO) {
         videoUuid.takeIngestionVodId()?.let { return@withContext it }
         videoId.takeIngestionVodId()?.let { return@withContext it }
+        preloadedListedVideo?.vodId.takeIngestionVodId()?.let { return@withContext it }
         val targetUuid = videoUuid?.trim()?.takeIf { it.isNotBlank() }
         val targetId = videoId?.trim()?.takeIf { it.isNotBlank() }
         val needles = listOfNotNull(targetId, targetUuid)
         val login = channelLogin?.trim()?.takeIf { it.isNotBlank() }
         if (needles.isEmpty() || login == null) return@withContext null
 
-        val listed = runCatching { getChannelVideos(login, limit = 50) }
+        val listed = preloadedListedVideo ?: runCatching { getChannelVideos(login, limit = 50) }
             .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
-            .firstOrNull { video ->
-                video.id in needles || video.uuid in needles || video.vodId in needles ||
-                    video.videoRecordId in needles || video.slug in needles
-            }
+            .findVod(videoId = targetId, videoUuid = targetUuid)
         listed?.vodId.takeIngestionVodId()?.let { return@withContext it }
         val channelId = listed?.channelId?.trim()?.takeIf { it.isNotBlank() && it.all(Char::isDigit) }
             ?: runCatching { getChannel(login, prefetchBadgeCatalog = false).id?.toString() }
@@ -2798,7 +2803,7 @@ class KickRepository @Inject constructor(
                 .getOrNull()
             ?: return@withContext null
         val webVideos = getWebChannelVideos(channelId)
-        val matched = webVideos.firstOrNull { it.id in needles }
+        val matched = webVideos.firstOrNull { web -> needles.any { it.equals(web.id, ignoreCase = true) } }
             ?: listed?.let { webVideos.matchWebVideo(it.startedAt ?: it.uploadDate, it.title, it.duration) }
         val resolved = matched?.id?.takeIf { it.isNotBlank() }
             ?: if (listed?.isLive == true) {
@@ -4752,17 +4757,63 @@ class KickRepository @Inject constructor(
         return null
     }
 
-    internal suspend fun getVodDownloadUrl(videoId: String?, channelLogin: String?, channelId: String?): String? {
-        if (videoId.isNullOrBlank()) return null
-        val playbackUrl = try {
-            getVideoById(videoId, channelLogin ?: channelId, channelId)?.url
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: IOException) {
+    internal suspend fun getVodDownloadUrl(
+        videoId: String?,
+        channelLogin: String?,
+        channelId: String?,
+        vodId: String? = null,
+        videoUuid: String? = null,
+    ): String? {
+        if (videoId.isNullOrBlank() && vodId.isNullOrBlank() && videoUuid.isNullOrBlank()) return null
+        val lookupId = vodId?.takeIf { it.isNotBlank() } ?: videoId?.takeIf { it.isNotBlank() } ?: videoUuid!!
+        val canonicalLookupId = vodId.takeIngestionVodId()
+            ?: videoId.takeIngestionVodId()
+            ?: videoUuid.takeIngestionVodId()
+        if (canonicalLookupId != null) {
+            requestDirectVodPlaybackUrl(canonicalLookupId)?.let { return it }
+            (resolveSubOnlyVod(
+                videoId = canonicalLookupId,
+                channelLogin = channelLogin,
+                videoUuid = videoUuid,
+            ) as? VodResolution.Hit)?.url?.let { return it }
+        }
+        val listedVideo = if (!channelLogin.isNullOrBlank()) {
+            runCatching {
+                getChannelVideos(channelLogin, channelId, 100).findVod(videoId, vodId, videoUuid)
+            }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+        } else {
             null
         }
-        if (!playbackUrl.isNullOrBlank() || channelLogin.isNullOrBlank()) return playbackUrl
-        return getChannelVideos(channelLogin, channelId, 100).firstOrNull { it.id == videoId }?.url
+        if (!listedVideo?.url.isNullOrBlank()) return listedVideo.url
+        val listedCanonicalId = listedVideo?.vodId?.takeIngestionVodId()
+        if (listedCanonicalId != null && listedCanonicalId != canonicalLookupId) {
+            requestDirectVodPlaybackUrl(listedCanonicalId)?.let { return it }
+        }
+        if (canonicalLookupId == null && listedCanonicalId == null) {
+            val playbackUrl = try {
+                getVideoById(
+                    videoId = lookupId,
+                    channelSlugOrId = channelLogin ?: channelId,
+                    channelId = channelId,
+                    allowChannelListScan = channelLogin.isNullOrBlank(),
+                    preloadedListedVideo = listedVideo,
+                )?.url
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: IOException) {
+                null
+            }
+            if (!playbackUrl.isNullOrBlank()) return playbackUrl
+        }
+        if (canonicalLookupId != null && (listedCanonicalId == null || listedCanonicalId == canonicalLookupId)) {
+            return null
+        }
+        return (resolveSubOnlyVod(
+            videoId = listedCanonicalId ?: lookupId,
+            channelLogin = channelLogin ?: listedVideo?.channelLogin,
+            listedVideo = listedVideo,
+            videoUuid = videoUuid,
+        ) as? VodResolution.Hit)?.url
     }
 
     /**
@@ -4772,6 +4823,8 @@ class KickRepository @Inject constructor(
         videoId: String,
         channelSlugOrId: String? = null,
         channelId: String? = null,
+        allowChannelListScan: Boolean = true,
+        preloadedListedVideo: Video? = null,
     ): Video? = withContext(Dispatchers.IO) {
         val id = videoId.trim().takeIf { it.isNotBlank() } ?: return@withContext null
         val encoded = urlEncode(id)
@@ -4787,7 +4840,7 @@ class KickRepository @Inject constructor(
             else -> null
         }
         val currentVideo = try {
-            resolveWebVideo(id, channelLoginFallback, resolvedChannelId)
+            resolveWebVideo(id, channelLoginFallback, resolvedChannelId, allowChannelListScan, preloadedListedVideo)
         } catch (error: CancellationException) {
             throw error
         } catch (_: IOException) {
@@ -4903,9 +4956,32 @@ class KickRepository @Inject constructor(
     ): String? = withContext(Dispatchers.IO) {
         // The playback endpoint takes the ingestion ID, not the legacy video UUID.
         val ingestionId = vodId.takeIngestionVodId() ?: videoId.takeIngestionVodId() ?: videoUuid.takeIngestionVodId()
-        if (ingestionId != null) return@withContext requestVodPlayback(ingestionId)?.url
-        val id = videoId ?: videoUuid ?: return@withContext null
-        getVideoById(id, channelLogin ?: channelId, channelId)?.url
+        if (ingestionId != null) {
+            requestVodPlayback(ingestionId)?.url?.let { return@withContext it }
+        } else {
+            val id = videoId ?: videoUuid ?: return@withContext null
+            getVideoById(id, channelLogin ?: channelId, channelId)?.url?.let { return@withContext it }
+        }
+        val canonicalId = ingestionId
+            ?: getVodIngestionId(videoUuid = videoUuid, videoId = videoId ?: videoUuid, channelLogin = channelLogin)
+                ?.takeIngestionVodId()
+            ?: return@withContext null
+        subVodStore?.invalidate(canonicalId)
+        val reResolved = (resolveSubOnlyVod(
+            videoId = canonicalId,
+            channelLogin = channelLogin,
+            videoUuid = videoUuid,
+            bypassNegativeCache = true,
+        ) as? VodResolution.Hit)?.url
+        if (reResolved == null) {
+            subVodStore?.pruneExpired()
+        }
+        reResolved
+    }
+
+    internal suspend fun requestDirectVodPlaybackUrl(vodId: String): String? = withContext(Dispatchers.IO) {
+        val canonical = vodId.takeIngestionVodId() ?: return@withContext null
+        requestVodPlayback(canonical)?.url
     }
 
     private suspend fun requestVodPlayback(id: String): VodPlayback? {
@@ -4932,15 +5008,23 @@ class KickRepository @Inject constructor(
         return VodPlayback(url, root.objOrNull("video_session")?.primitiveOrNull("creator_id"))
     }
 
-    private suspend fun resolveWebVideo(id: String, channelLogin: String?, channelId: String?): Video? {
-        val legacyVideos = channelLogin?.let { getChannelVideos(it, channelId, limit = 50) }.orEmpty()
-        val listed = legacyVideos.firstOrNull {
-            id == it.id || id == it.uuid || id == it.vodId || id == it.videoRecordId || id == it.slug
+    private suspend fun resolveWebVideo(
+        id: String,
+        channelLogin: String?,
+        channelId: String?,
+        allowChannelListScan: Boolean = true,
+        preloadedListedVideo: Video? = null,
+    ): Video? {
+        val legacyVideos = if (preloadedListedVideo == null && allowChannelListScan) {
+            channelLogin?.let { getChannelVideos(it, channelId, limit = 50) }.orEmpty()
+        } else {
+            emptyList()
         }
+        val listed = preloadedListedVideo ?: legacyVideos.findVod(id)
         val directPlayback = if (listed == null && channelId == null) requestVodPlayback(id) else null
         val actualChannelId = listed?.channelId ?: channelId ?: directPlayback?.channelId ?: return null
         val videos = getWebChannelVideos(actualChannelId)
-        val metadata = videos.firstOrNull { it.id == id } ?: listed?.let {
+        val metadata = videos.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: listed?.let {
             videos.matchWebVideo(it.startedAt ?: it.uploadDate, it.title, it.duration)
         } ?: getWebChannelVideo(actualChannelId, id) ?: return null
         val playback = directPlayback ?: requestVodPlayback(metadata.id) ?: return null
@@ -4981,19 +5065,10 @@ class KickRepository @Inject constructor(
     }
 
     // Subscriber-only replays withhold playback_url on every web API, but the IVS
-    // recording behind them is unauthenticated (see KickSubOnlyVodUtils). Resolution
-    // is cached per video: a hit for a day, a miss for 10 minutes so a later retry
-    // can still recover (e.g. after a Kick CDN change) without re-probing on every
-    // player reopen.
+    // recording behind them is unauthenticated (see KickSubOnlyVodUtils).
     private val vodFallbackDebugTag = "KickVodFallback"
-    private val subOnlyVodResolveCache = ConcurrentHashMap<String, Pair<Long, String?>>()
-    private val subOnlyVodResolvedTtlMs = 24L * 60L * 60L * 1000L
-    private val subOnlyVodMissedTtlMs = 10L * 60L * 1000L
-    private val subOnlyVodProbeClient by lazy {
-        okHttpClient.newBuilder()
-            .callTimeout(6L, TimeUnit.SECONDS)
-            .build()
-    }
+    private val reportedLiveStreamKeys = ConcurrentHashMap<String, Long>()
+    private val inFlightSubVodLookups = ConcurrentHashMap<String, Deferred<VodResolution>>()
 
     private fun logVodFallback(stage: String, detail: String) {
         if (isKickFeatureDebugEnabled()) {
@@ -5001,174 +5076,167 @@ class KickRepository @Inject constructor(
         }
     }
 
+    internal fun isCanonicalIngestionVodId(value: String?): Boolean = value.takeIngestionVodId() != null
+
+    internal fun inFlightSubVodLookupCount(): Int = inFlightSubVodLookups.size
+
     /**
-     * Best-effort playback source for subscriber-only Kick replays: reconstructs the
-     * unauthenticated IVS HLS master playlist URL from the VOD's thumbnail path and
-     * probes the known IVS minute buckets around the stream start. Returns null when
-     * the recording cannot be located.
+     * Shared sub-only VOD resolver used by player, deep links, downloads, and 403/404 refresh.
+     * Enforces canonical UUIDv7 ingestion IDs, checks LRU -> Room (relative TTL) -> signed backend,
+     * and returns a typed [VodResolution].
      */
-    suspend fun resolveSubOnlyVodPlaybackUrl(
+    suspend fun resolveSubOnlyVod(
         videoId: String,
-        channelId: String? = null,
         channelLogin: String? = null,
         listedVideo: Video? = null,
-    ): String? = withContext(Dispatchers.IO) {
-        val id = videoId.trim().takeIf { it.isNotBlank() } ?: return@withContext null
-        val now = System.currentTimeMillis()
-        subOnlyVodResolveCache[id]?.let { (cachedAt, cachedUrl) ->
-            val ttl = if (cachedUrl != null) subOnlyVodResolvedTtlMs else subOnlyVodMissedTtlMs
-            if (now - cachedAt < ttl) {
-                logVodFallback("cache", "videoId=$id resolved=${cachedUrl != null}")
-                return@withContext cachedUrl
-            }
+        videoUuid: String? = null,
+        bypassNegativeCache: Boolean = false,
+    ): VodResolution = withContext(Dispatchers.IO) {
+        val client = subVodBackendClient
+        if (client == null || !client.isConfigured() || !communityVodsEnabled()) {
+            return@withContext VodResolution.Miss(VodPlaybackFailure.Generic)
         }
-        val resolved = runCatching { resolveSubOnlyVodSourceInternal(id, channelId, channelLogin, listedVideo) }
-            .getOrElse { error ->
-                if (error is CancellationException) throw error
-                logVodFallback("error", "videoId=$id message=${error.message}")
-                null
-            }
-        subOnlyVodResolveCache[id] = now to resolved
-        resolved
-    }
+        val canonicalId = videoId.takeIngestionVodId()
+            ?: listedVideo?.vodId?.takeIngestionVodId()
+            ?: videoUuid?.takeIngestionVodId()
+            ?: getVodIngestionId(
+                videoUuid = videoUuid ?: listedVideo?.uuid,
+                videoId = videoId,
+                channelLogin = channelLogin ?: listedVideo?.channelLogin,
+                preloadedListedVideo = listedVideo,
+            )?.takeIngestionVodId()
+            ?: return@withContext VodResolution.Miss(VodPlaybackFailure.Generic)
 
-    private suspend fun resolveSubOnlyVodSourceInternal(
-        videoId: String,
-        channelId: String?,
-        channelLogin: String?,
-        listedVideo: Video?,
-    ): String? {
-        var thumbnailUrl = listedVideo?.thumbnailUrl
-        var startMillis = KickSubOnlyVodUtils.parseStartMillis(listedVideo?.uploadDate)
-        var resolvedChannelId = channelId?.trim()?.takeIf { it.isNotBlank() }
-        val recordingIds = mutableListOf<String?>(videoId)
-
-        if (resolvedChannelId == null && !channelLogin.isNullOrBlank()) {
-            resolvedChannelId = runCatching { getChannel(channelLogin, prefetchBadgeCatalog = false).id?.toString() }.getOrNull()
+        val normalizedId = canonicalId.lowercase(Locale.ROOT)
+        if (bypassNegativeCache) {
+            subVodStore?.clearNegative(normalizedId)
         }
 
-        // The metadata endpoints key off the VOD slug and stay reachable for
-        // subscriber-only replays; they only run when the channel listing could not
-        // supply a usable thumbnail or start time.
-        if (thumbnailUrl.isNullOrBlank() || startMillis == null) {
-            val endpoints = listOfNotNull(
-                resolvedChannelId?.let { "https://web.kick.com/api/v1/channels/${urlEncode(it)}/videos/${urlEncode(videoId)}" },
-            )
-            for (endpoint in endpoints) {
-                val data = runCatching {
-                    val root = json.parseToJsonElement(getRaw(endpoint, isKickWeb = true))
-                    (root as? JsonObject)?.objOrNull("data") ?: root as? JsonObject
-                }.getOrNull() ?: continue
-                if (thumbnailUrl.isNullOrBlank()) {
-                    thumbnailUrl = data.objOrNull("thumbnail")?.let(::extractImageUrl)
-                        ?: data.primitiveOrNull("thumbnail_url")
-                        ?: data.primitiveOrNull("preview_thumbnail_url")
-                        ?: thumbnailUrl
-                }
-                if (startMillis == null) {
-                    startMillis = KickSubOnlyVodUtils.parseStartMillis(
-                        data.primitiveOrNull("start_time") ?: data.primitiveOrNull("created_at")
-                    )
-                }
-                recordingIds.add(data.primitiveOrNull("uuid"))
-                recordingIds.add(data.primitiveOrNull("id"))
-                data.objOrNull("channel")?.primitiveOrNull("id")?.let { resolvedChannelId = it }
-                if (!thumbnailUrl.isNullOrBlank() && startMillis != null) break
-            }
+        if (subVodStore?.isExpired(normalizedId) == true) {
+            return@withContext VodResolution.Miss(VodPlaybackFailure.Expired)
         }
-        logVodFallback(
-            "metadata",
-            "videoId=$videoId channelId=$resolvedChannelId thumbnail=${!thumbnailUrl.isNullOrBlank()} startMillis=$startMillis"
-        )
 
-        val start = startMillis ?: run {
-            logVodFallback("no_start_time", "videoId=$videoId")
-            return null
+        subVodStore?.getPositive(normalizedId)?.let { cached ->
+            logVodFallback("cache_hit", "id=$normalizedId source=${cached.source}")
+            return@withContext VodResolution.Hit(cached.url, cached.source, normalizedId)
         }
-        val paths = KickSubOnlyVodUtils.extractIvsPaths(thumbnailUrl, resolvedChannelId, recordingIds)
-        if (paths.isEmpty()) {
-            logVodFallback("no_candidates", "videoId=$videoId")
-            return null
-        }
-        for (offsetMinutes in KickSubOnlyVodUtils.minuteOffsets) {
-            val urls = paths.flatMap { path ->
-                KickSubOnlyVodUtils.buildMasterPlaylistUrls(KickSubOnlyVodUtils.ivsBaseUrls, path, start, offsetMinutes)
-            }
-            val hit = probeIvsMasterPlaylists(urls)
-            if (hit != null) {
-                logVodFallback("resolved", "videoId=$videoId offset=$offsetMinutes url=$hit")
-                return hit
-            }
-        }
-        logVodFallback("miss", "videoId=$videoId pathCount=${paths.size}")
-        return null
-    }
 
-    private suspend fun probeIvsMasterPlaylists(urls: List<String>): String? = coroutineScope {
-        val jobs = urls.map { url ->
-            async {
-                runCatching {
-                    subOnlyVodProbeClient.newCall(
-                        Request.Builder()
-                            .url(url)
-                            .header("User-Agent", kickWebUserAgent)
-                            .get()
-                            .build()
-                    ).execute().use { response ->
-                        if (response.isSuccessful) {
-                            val body = response.body.boundedString()
-                            if (body.startsWith("#EXTM3U", ignoreCase = true)) {
-                                val variant = body.lineSequence()
-                                    .map { it.trim() }
-                                    .firstOrNull { it.isNotBlank() && !it.startsWith("#") && it.substringBefore('?').endsWith(".m3u8", ignoreCase = true) }
-                                if (variant != null) {
-                                    val variantUrl = resolvePlaylistUrl(url, variant)
-                                    subOnlyVodProbeClient.newCall(
-                                        Request.Builder()
-                                            .url(variantUrl)
-                                            .header("User-Agent", kickWebUserAgent)
-                                            .get()
-                                            .build()
-                                    ).execute().use { variantResp ->
-                                        if (variantResp.isSuccessful && variantResp.body.boundedString().startsWith("#EXTM3U", ignoreCase = true)) {
-                                            url
-                                        } else {
-                                            logVodFallback("probe", "variant rejected code=${variantResp.code} url=$variantUrl")
-                                            null
-                                        }
-                                    }
-                                } else {
-                                    url
-                                }
-                            } else {
-                                null
-                            }
-                        } else {
-                            if (response.code != 404) {
-                                logVodFallback("probe", "unexpected code=${response.code} url=$url")
-                            }
-                            null
-                        }
+        subVodStore?.getNegative(normalizedId)?.let { neg ->
+            logVodFallback("neg_cache", "id=$normalizedId retryable=${neg.retryable}")
+            return@withContext VodResolution.Miss(VodPlaybackFailure.NotCaptured(neg.retryable))
+        }
+
+        // Single-flight on a repo-owned SupervisorJob scope so one caller's cancellation
+        // cannot cancel sibling waiters sharing the same in-flight lookup. LAZY + putIfAbsent
+        // + invokeOnCompletion guarantees the map entry is inserted before start and always
+        // cleaned up without re-entrant ConcurrentHashMap mutation.
+        val created = badgeCacheScope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+            try {
+                when (val result = client.lookup(normalizedId)) {
+                    is SubVodBackendClient.LookupResult.Hit -> {
+                        subVodStore?.putPositive(
+                            videoId = normalizedId,
+                            url = result.url,
+                            expiresAt = result.expiresAt,
+                            expiresInSec = result.expiresInSec,
+                            source = result.source,
+                        )
+                        logVodFallback("backend_hit", "id=$normalizedId source=${result.source}")
+                        VodResolution.Hit(result.url, result.source, normalizedId)
                     }
-                }.getOrElse { error ->
-                    if (error is CancellationException) throw error
-                    logVodFallback("probe", "failed message=${error.message} url=$url")
-                    null
+                    is SubVodBackendClient.LookupResult.NotCaptured -> {
+                        val ttlMs = if (result.retryAfterSec != null) {
+                            ((result.retryAfterSec + 2L) * 1000L).coerceAtMost(SubVodStore.MAX_NEGATIVE_TTL_MS)
+                        } else {
+                            SubVodStore.MAX_NEGATIVE_TTL_MS
+                        }
+                        val retryable = result.retryAfterSec != null
+                        subVodStore?.putNegative(normalizedId, ttlMs, retryable)
+                        VodResolution.Miss(VodPlaybackFailure.NotCaptured(retryable))
+                    }
+                    SubVodBackendClient.LookupResult.Expired -> {
+                        subVodStore?.markExpired(normalizedId)
+                        VodResolution.Miss(VodPlaybackFailure.Expired)
+                    }
+                    SubVodBackendClient.LookupResult.Invalid -> {
+                        VodResolution.Miss(VodPlaybackFailure.Generic)
+                    }
+                    SubVodBackendClient.LookupResult.Timeout,
+                    SubVodBackendClient.LookupResult.Offline -> {
+                        VodResolution.Miss(VodPlaybackFailure.Offline)
+                    }
+                    SubVodBackendClient.LookupResult.Unavailable -> {
+                        VodResolution.Miss(VodPlaybackFailure.BackendUnavailable)
+                    }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                VodResolution.Miss(VodPlaybackFailure.Generic)
+            }
+        }
+        val existing = inFlightSubVodLookups.putIfAbsent(normalizedId, created)
+        val deferred = if (existing == null) {
+            created.invokeOnCompletion {
+                inFlightSubVodLookups.remove(normalizedId, created)
+            }
+            created.start()
+            created
+        } else {
+            created.cancel()
+            existing
+        }
+        val resolution = deferred.await()
+        if (communityVodsEnabled()) resolution else VodResolution.Miss(VodPlaybackFailure.Generic)
+    }
+
+    private fun communityVodsEnabled() = context.prefs().getBoolean(AppConstants.COMMUNITY_VODS, true)
+
+    /**
+     * Opt-in, fire-and-forget live stream report triggered ONLY at player commit
+     * (`PlayerViewModel.loadStreamResult` / `PlayerFragment.loadStream`). Debounced once per broadcast per process.
+     */
+    fun reportLiveStreamForSubVod(
+        channelSlug: String,
+        livestreamId: String?,
+        vodId: String?,
+    ) {
+        val client = subVodBackendClient ?: return
+        if (!client.isConfigured() || client.isPaused()) return
+        if (!communityVodsEnabled() || IncognitoMode.isActive(context)) return
+        val normalizedSlug = channelSlug.trim().lowercase(Locale.ROOT)
+        if (normalizedSlug.isBlank()) return
+        val canonicalVodId = vodId.takeIngestionVodId()?.lowercase(Locale.ROOT)
+        val broadcastId = livestreamId?.trim()?.takeIf { it.isNotBlank() } ?: canonicalVodId
+        val debounceKey = broadcastId ?: "slug:$normalizedSlug"
+        val nowMs = System.nanoTime() / 1_000_000L
+        val untilMs = if (broadcastId != null) Long.MAX_VALUE else nowMs + 60_000L
+        if (reportedLiveStreamKeys.size > 500) {
+            reportedLiveStreamKeys.clear()
+        }
+        val existingUntil = reportedLiveStreamKeys[debounceKey]
+        if (existingUntil != null && nowMs < existingUntil) return
+        val replaced = if (existingUntil == null) {
+            reportedLiveStreamKeys.putIfAbsent(debounceKey, untilMs) == null
+        } else {
+            reportedLiveStreamKeys.replace(debounceKey, existingUntil, untilMs)
+        }
+        if (!replaced) return
+        badgeCacheScope.launch {
+            var reported = false
+            try {
+                if (communityVodsEnabled() && !IncognitoMode.isActive(context)) {
+                    reported = client.reportLiveStream(normalizedSlug, canonicalVodId)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+            } finally {
+                if (!reported) {
+                    reportedLiveStreamKeys.remove(debounceKey, untilMs)
                 }
             }
         }
-        var found: String? = null
-        for (job in jobs) {
-            val result = job.await()
-            if (result != null) {
-                found = result
-                break
-            }
-        }
-        if (found != null) {
-            jobs.forEach { if (it.isActive) it.cancel() }
-        }
-        found
     }
 
     internal suspend fun getVodReplayTimeline(url: String): ReplayTimeline? = withContext(Dispatchers.IO) {
@@ -5396,6 +5464,7 @@ class KickRepository @Inject constructor(
             profileImageUrl = channel.user?.profileImage,
             tags = combinedTags,
             eventTitle = eventTitle,
+            vodId = (livestream?.vodId ?: fallback?.vodId).takeIngestionVodId(),
         )
     }
 
@@ -6326,28 +6395,31 @@ class KickRepository @Inject constructor(
         val normalizedSlug = channelSlug.trim().lowercase(Locale.ROOT)
         if (normalizedSlug.isBlank()) return null
         val url = "https://kick.com/api/v2/channels/${urlEncode(normalizedSlug)}/playback-url"
-        val raw = try {
-            executeKickWebSessionRequest(url)
-        } catch (t: Throwable) {
-            runCatching {
-                getRaw(url, isKickWeb = true)
-            }.getOrNull()
-        } ?: return null
+        val raw = requestWatchData(url) ?: return null
         return parsePlaybackUrlResponse(raw)
     }
 
-    fun isDailyRewardsEnabled(): Boolean {
-        return context.prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true)
+    fun isWatchTrackingEnabled(): Boolean {
+        val prefs = context.prefs()
+        return IncognitoMode.trackingEnabled(
+            prefs.getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true),
+            IncognitoMode.storage(context).getLong(IncognitoMode.KEY, 0L),
+        )
     }
 
-    private fun playbackCacheKey(channelSlug: String): String =
-        accountCacheKey() + "|" + channelSlug.trim().lowercase(Locale.ROOT)
+    private fun playbackCacheKey(channelSlug: String, tracking: Boolean): String =
+        accountCacheKey() + "|" + tracking + "|" + channelSlug.trim().lowercase(Locale.ROOT)
 
-    data class LivePlaybackSource(val url: String, val livestreamId: String?, val startedAt: String?)
+    data class LivePlaybackSource(
+        val url: String,
+        val livestreamId: String?,
+        val startedAt: String?,
+        val vodId: String? = null,
+    )
 
-    private fun getCachedLivePlayback(channelSlug: String): LivePlaybackSource? {
+    private fun getCachedLivePlayback(channelSlug: String, tracking: Boolean = isWatchTrackingEnabled()): LivePlaybackSource? {
         if (channelSlug.isBlank()) return null
-        val key = playbackCacheKey(channelSlug)
+        val key = playbackCacheKey(channelSlug, tracking)
         val cached = playbackUrlCache[key] ?: return null
         if (System.currentTimeMillis() - cached.first < PLAYBACK_URL_CACHE_TTL_MS) {
             return cached.second
@@ -6356,17 +6428,22 @@ class KickRepository @Inject constructor(
         return null
     }
 
-    private fun cacheLivePlayback(channelSlug: String, url: String, livestream: KickChannelLivestream?): LivePlaybackSource {
-        val key = playbackCacheKey(channelSlug)
-        val source = LivePlaybackSource(url, livestream?.id?.toString(), livestream?.createdAt)
-        playbackUrlCache[key] = System.currentTimeMillis() to source
+    private fun cacheLivePlayback(channelSlug: String, url: String, livestream: KickChannelLivestream?, tracking: Boolean): LivePlaybackSource {
+        val key = playbackCacheKey(channelSlug, tracking)
+        val source = LivePlaybackSource(
+            url = url,
+            livestreamId = livestream?.id?.toString(),
+            startedAt = livestream?.createdAt,
+            vodId = livestream?.vodId?.takeIngestionVodId(),
+        )
+        if (tracking == isWatchTrackingEnabled()) playbackUrlCache[key] = System.currentTimeMillis() to source
         return source
     }
 
     fun evictPlaybackUrl(channelSlug: String) {
         if (channelSlug.isBlank()) return
-        val key = playbackCacheKey(channelSlug)
-        playbackUrlCache.remove(key)
+        playbackUrlCache.remove(playbackCacheKey(channelSlug, true))
+        playbackUrlCache.remove(playbackCacheKey(channelSlug, false))
     }
 
     fun prefetchPlaybackUrl(channelSlug: String) {
@@ -6393,24 +6470,31 @@ class KickRepository @Inject constructor(
 
         val expectedStart = expectedStartedAt?.let(KickApiHelper::parseIso8601DateUTC)
         val expectsBroadcast = !expectedLivestreamId.isNullOrBlank() || expectedStart != null
+        val tracking = isWatchTrackingEnabled()
         if (!forceRefresh) {
-            val cached = getCachedLivePlayback(normalizedSlug)
+            val cached = getCachedLivePlayback(normalizedSlug, tracking)
             if (cached != null) {
                 val matchesExpected = when {
                     !expectsBroadcast -> true
                     !expectedLivestreamId.isNullOrBlank() && cached.livestreamId != null -> expectedLivestreamId == cached.livestreamId
                     else -> expectedStart != null && expectedStart == cached.startedAt?.let(KickApiHelper::parseIso8601DateUTC)
                 }
-                if (matchesExpected) return@coroutineScope cached
+                if (matchesExpected && (!tracking || isWatchTrackingEnabled())) return@coroutineScope cached
             }
         }
 
-        val isRewardsEligible = isDailyRewardsEnabled() && hasUsableKickWebsiteSession()
+        val isRewardsEligible = tracking && hasUsableKickWebsiteSession()
         val refreshMetadata = forceRefresh || expectsBroadcast || isRewardsEligible
 
         val authenticatedUrlDeferred = if (isRewardsEligible) {
             async {
-                runCatching { getChannelPlaybackUrl(normalizedSlug) }.getOrNull()
+                try {
+                    getChannelPlaybackUrl(normalizedSlug)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
             }
         } else null
 
@@ -6424,12 +6508,12 @@ class KickRepository @Inject constructor(
         if (livestream != null) {
             if (authenticatedUrlDeferred != null) {
                 val authenticatedUrl = authenticatedUrlDeferred.await()
-                if (!authenticatedUrl.isNullOrBlank()) {
-                    return@coroutineScope cacheLivePlayback(normalizedSlug, authenticatedUrl, livestream)
+                if (!authenticatedUrl.isNullOrBlank() && isWatchTrackingEnabled()) {
+                    return@coroutineScope cacheLivePlayback(normalizedSlug, authenticatedUrl, livestream, tracking)
                 }
             }
             val fallbackUrl = livestream.playbackUrl?.takeIf { it.isNotBlank() }
-            return@coroutineScope fallbackUrl?.let { cacheLivePlayback(normalizedSlug, it, livestream) }
+            return@coroutineScope fallbackUrl?.let { cacheLivePlayback(normalizedSlug, it, livestream, tracking) }
         }
 
         authenticatedUrlDeferred?.cancel()
@@ -6452,7 +6536,7 @@ class KickRepository @Inject constructor(
         val channel = channelResult.getOrNull()
         val playableUrl = channel?.let(::getPlayableUrl)?.takeIf { it.isNotBlank() }
         if (playableUrl != null) {
-            return@coroutineScope cacheLivePlayback(normalizedSlug, playableUrl, channel.livestream)
+            return@coroutineScope cacheLivePlayback(normalizedSlug, playableUrl, channel.livestream, tracking)
         }
 
         // If both resolution attempts failed due to network / IO exceptions, propagate the
@@ -6469,14 +6553,28 @@ class KickRepository @Inject constructor(
     suspend fun pingCurrentViewers(livestreamId: String): String? {
         val normalizedId = livestreamId.trim()
         if (normalizedId.isBlank()) return null
-        val url = "https://kick.com/current-viewers?ids[]=${urlEncode(normalizedId)}"
-        return runCatching {
-            executeKickWebSessionRequest(url)
-        }.getOrElse {
-            runCatching {
-                getRaw(url, isKickWeb = true)
-            }.getOrNull()
+        return requestWatchData("https://kick.com/current-viewers?ids[]=${urlEncode(normalizedId)}")
+    }
+
+    private suspend fun requestWatchData(url: String): String? {
+        currentCoroutineContext().ensureActive()
+        if (!isWatchTrackingEnabled()) return null
+        val response = try {
+            executeKickWebSessionRequest(url, watchRequest = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (!isWatchTrackingEnabled()) return null
+            try {
+                getRaw(url, isKickWeb = true, watchRequest = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
         }
+        return response?.takeIf { isWatchTrackingEnabled() }
     }
 
     companion object {
@@ -7184,6 +7282,7 @@ class KickRepository @Inject constructor(
             tags = payload.readTags(),
             language = payload.firstPrimitiveOrNull("language", "language_code"),
             isMature = payload.firstBooleanOrNull("is_mature"),
+            vodId = payload.firstPrimitiveOrNull("vod_id"),
         )
     }
 
@@ -7466,10 +7565,10 @@ class KickRepository @Inject constructor(
         }
     }
 
-    private suspend fun getRaw(url: String, isKickWeb: Boolean = false): String = withContext(Dispatchers.IO) {
-        okHttpClient.newCall(
-            createRequestBuilder(url, isKickWeb).build()
-        ).useCancellable { response ->
+    private suspend fun getRaw(url: String, isKickWeb: Boolean = false, watchRequest: Boolean = false): String = withContext(Dispatchers.IO) {
+        val request = createRequestBuilder(url, isKickWeb).build()
+        if (watchRequest && !isWatchTrackingEnabled()) return@withContext ""
+        okHttpClient.newCall(request).useCancellable { response ->
             if (!response.isSuccessful) {
                 throw IOException("Kick request failed (${response.code}) for $url")
             }
@@ -7501,6 +7600,7 @@ class KickRepository @Inject constructor(
         extraHeaders: Map<String, String> = emptyMap(),
         method: String = if (post) "POST" else "GET",
         requireAuth: Boolean = true,
+        watchRequest: Boolean = false,
     ): String {
         val cookies = getKickCookieHeader()
         val bearer = resolveKickWebSessionBearer(cookies, AuthStateHelper.getKickBearerToken(context))
@@ -7513,11 +7613,38 @@ class KickRepository @Inject constructor(
         } catch (t: Throwable) {
             DiagnosticLogger.w(tag, "Failed to resolve CronetEngine, falling back to OkHttp", t)
             null
-        } ?: return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method)
+        } ?: return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest)
+        if (watchRequest && !isWatchTrackingEnabled()) return ""
+        return executeKickWebSessionRequestWithCronet(
+            engine = engine,
+            url = url,
+            body = body,
+            post = post,
+            extraHeaders = extraHeaders,
+            method = method,
+            watchRequest = watchRequest,
+            cookies = cookies,
+            bearer = bearer,
+            explicitAuth = explicitAuth,
+        )
+    }
+
+    private suspend fun executeKickWebSessionRequestWithCronet(
+        engine: CronetEngine,
+        url: String,
+        body: String?,
+        post: Boolean,
+        extraHeaders: Map<String, String>,
+        method: String,
+        watchRequest: Boolean,
+        cookies: String?,
+        bearer: String?,
+        explicitAuth: Boolean,
+    ): String {
         DiagnosticLogger.i(tag, "executeKickWebSessionRequest [Cronet] $method $url")
-        return try {
-            val response = withTimeout(15_000L) {
-                suspendCancellableCoroutine { continuation ->
+        val response = try {
+            withTimeout(15_000L) {
+                suspendCancellableCoroutine<Pair<org.chromium.net.UrlResponseInfo, ByteArray>> { continuation ->
                     val builder = engine.newUrlRequestBuilder(
                         url,
                         getByteArrayCronetCallback(continuation),
@@ -7549,34 +7676,31 @@ class KickRepository @Inject constructor(
                     request.start()
                 }
             }
-            val raw = String(response.second, Charsets.UTF_8)
-            DiagnosticLogger.i(tag, "executeKickWebSessionRequest [Cronet] $method $url status=${response.first.httpStatusCode}")
-            if (response.first.httpStatusCode !in 200..299) {
-                throw KickWebResponseException(response.first.httpStatusCode, raw, "Kick request failed (${response.first.httpStatusCode}) for $url")
-            }
-            raw
         } catch (e: TimeoutCancellationException) {
             // withTimeout's own timeout surfaces as TimeoutCancellationException, which is a
             // stalled Cronet request rather than a caller cancellation: fall back to OkHttp
             // instead of rethrowing it as if the download had been cancelled.
             Log.w(tag, "Cronet web session request timed out for $url, falling back to OkHttp: ${e.message}")
-            executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method)
+            return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest)
         } catch (e: CancellationException) {
             // A real caller cancellation must propagate untouched so the scope stays cancelled.
             throw e
-        } catch (e: KickWebResponseException) {
-            // A 4xx is the server's final answer for these credentials and headers —
-            // OkHttp would send the same request and get the same error, so rethrow
-            // instead of doubling every client failure (e.g. 401s) across transports.
-            if (e.statusCode in 400..499) {
-                throw e
-            }
-            Log.w(tag, "Cronet web session request failed for $url (${e.statusCode}), falling back to OkHttp: ${e.message}")
-            executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method)
         } catch (e: Exception) {
             Log.w(tag, "Cronet web session request failed for $url, falling back to OkHttp: ${e.message}")
-            executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method)
+            return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest)
         }
+        val statusCode = response.first.httpStatusCode
+        val raw = String(response.second, Charsets.UTF_8)
+        DiagnosticLogger.i(tag, "executeKickWebSessionRequest [Cronet] $method $url status=$statusCode")
+        if (statusCode in 200..299) return raw
+        if (statusCode in 400..499) {
+            // A 4xx is the server's final answer for these credentials and headers —
+            // OkHttp would send the same request and get the same error, so throw
+            // instead of doubling every client failure (e.g. 401s) across transports.
+            throw KickWebResponseException(statusCode, raw, "Kick request failed ($statusCode) for $url")
+        }
+        Log.w(tag, "Cronet web session request failed for $url ($statusCode), falling back to OkHttp")
+        return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest)
     }
 
     private suspend fun executeKickWebSessionRequestWithOkHttp(
@@ -7585,6 +7709,7 @@ class KickRepository @Inject constructor(
         post: Boolean,
         extraHeaders: Map<String, String> = emptyMap(),
         method: String = if (post) "POST" else "GET",
+        watchRequest: Boolean,
     ): String {
         DiagnosticLogger.i(tag, "executeKickWebSessionRequestWithOkHttp $method $url")
         return withContext(Dispatchers.IO) {
@@ -7597,6 +7722,7 @@ class KickRepository @Inject constructor(
                 }
                 method != "GET" -> builder.method(method, null)
             }
+            if (watchRequest && !isWatchTrackingEnabled()) return@withContext ""
             okHttpClient.newCall(builder.build()).useCancellable { response ->
                 DiagnosticLogger.i(tag, "executeKickWebSessionRequestWithOkHttp $method $url status=${response.code}")
                 val bodyString = response.body.boundedString()

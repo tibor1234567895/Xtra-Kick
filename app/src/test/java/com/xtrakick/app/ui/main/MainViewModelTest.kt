@@ -56,12 +56,19 @@ class MainViewModelTest {
         val code = when {
             path == "/api/v1/user" -> mobileUserStatusCode
             path.startsWith("/repos/") || path.endsWith("release-version.json") -> updateFeedStatusCode
+            path == "/api/v1/channels/42/videos" -> webChannelVideosStatusCode
+            path.startsWith("/api/v1/channels/42/videos/") -> 404
             else -> 200
         }
         val body = when {
             path == "/api/v1/user" -> mobileUserResponseBody
             path == "/api/v1/clips/working" ->
                 """{"data":{"id":"working","playback_url":"https://clips.kick.com/working/playlist.m3u8"}}"""
+            path == "/api/v1/stream/$DEEP_LINK_VOD_ID/playback" ->
+                """{"playback_url":{"vod":"$DEEP_LINK_VOD_URL"},"video_session":{"creator_id":"42"}}"""
+            path == "/api/v1/channels/42/videos" -> webChannelVideosResponseBody
+            path == "/api/v2/channels/streamer" -> """{"id":42,"slug":"streamer","user":{"username":"Streamer"}}"""
+            path == "/api/v2/channels/streamer/videos" -> """[]"""
             path.startsWith("/repos/") ->
                 """{"published_at":"2026-11-18T12:00:00Z","assets":[
                     {"name":"app-release.apk","browser_download_url":"https://github.com/tibor1234567895/Xtra-Kick/releases/download/latest/app-release.apk"},
@@ -79,6 +86,8 @@ class MainViewModelTest {
     }.build()
     @Volatile private var mobileUserStatusCode = 200
     @Volatile private var mobileUserResponseBody = """{"id":42,"username":"streamer"}"""
+    @Volatile private var webChannelVideosStatusCode = 200
+    @Volatile private var webChannelVideosResponseBody = """{"data":[]}"""
     private var updateFeedStatusCode = 200
     private var updateFeedRequests = 0
     private var updateVersionRequests = 0
@@ -265,6 +274,47 @@ class MainViewModelTest {
         }
     }
 
+    @Test fun loadVideoPreservesMetadataOnChannelLessUuidV7DeepLink() = runBlocking {
+        webChannelVideosStatusCode = 200
+        webChannelVideosResponseBody = """{"data":[{"id":"$DEEP_LINK_VOD_ID","title":"Deep Link Stream","start_time":"2026-12-27T12:00:00Z","duration_seconds":3600,"channel":{"slug":"streamer","username":"Streamer"}}]}"""
+
+        val vm = createViewModel()
+        vm.loadVideo(
+            videoId = DEEP_LINK_VOD_ID,
+            offset = 12_000L,
+            channelLogin = null,
+        )
+        awaitViewModelChildren(vm)
+
+        val resolved = vm.video.value?.first
+        assertEquals(DEEP_LINK_VOD_URL, resolved?.url)
+        assertEquals("Deep Link Stream", resolved?.title)
+        assertEquals("streamer", resolved?.channelLogin)
+        assertEquals("Streamer", resolved?.channelName)
+        assertEquals(12_000L, vm.video.value?.second)
+        assertNull(vm.videoLoadFailed.value)
+    }
+
+    @Test fun loadVideoFallsBackToDirectPlaybackForOlderPublicUuidV7WhenMetadataMissing() = runBlocking {
+        webChannelVideosStatusCode = 200
+        webChannelVideosResponseBody = """{"data":[]}"""
+
+        val vm = createViewModel()
+        vm.loadVideo(
+            videoId = DEEP_LINK_VOD_ID,
+            offset = 5_000L,
+            channelLogin = "streamer",
+        )
+        awaitViewModelChildren(vm)
+
+        val resolved = vm.video.value?.first
+        assertEquals(DEEP_LINK_VOD_URL, resolved?.url)
+        assertEquals(DEEP_LINK_VOD_ID, resolved?.vodId)
+        assertEquals("streamer", resolved?.channelLogin)
+        assertEquals(5_000L, vm.video.value?.second)
+        assertNull(vm.videoLoadFailed.value)
+    }
+
     private suspend fun loadClip(id: String) {
         viewModel.loadClip(id)
         awaitViewModelChildren()
@@ -277,5 +327,11 @@ class MainViewModelTest {
                 delay(5)
             }
         }
+    }
+
+    companion object {
+        private const val DEEP_LINK_VOD_ID = "019d2f3a-4b5c-7def-8901-23456789abcd"
+        private const val DEEP_LINK_VOD_URL =
+            "https://stream.kick.com/abc123/ivs/v1/1/ch/2026/12/27/12/00/rec/media/hls/master.m3u8"
     }
 }

@@ -89,6 +89,7 @@ import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.model.ui.Stream
 import com.xtrakick.app.model.ui.Video
 import com.xtrakick.app.repository.KickRepository
+import com.xtrakick.app.repository.VodPlaybackFailure
 import com.xtrakick.app.ui.channel.ChannelPagerFragmentDirections
 import com.xtrakick.app.ui.channel.FollowChannelBottomSheet
 import com.xtrakick.app.ui.chat.ChatAdapter
@@ -625,6 +626,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         args.putString(KEY_STREAM_ID, streamId)
         args.putString(KEY_STARTED_AT, source.startedAt ?: previousStart.takeIf { isSameBroadcast || !sourceHasIdentity })
         args.putString(KEY_RESOLVED_STREAM_URL, source.url)
+        args.putString(KEY_VOD_ID, source.vodId ?: args.getString(KEY_VOD_ID).takeIf { isSameBroadcast || !sourceHasIdentity })
         streamId?.let { chatFragment?.updateStreamId(it) }
         startStream(source.url)
     }
@@ -1843,27 +1845,27 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                         showClipCreator()
                     }
                 }
+                offlineChannelButton.setOnClickListener {
+                    val channelId = requireArguments().getString(KEY_CHANNEL_ID)
+                    val channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN)
+                    if (!channelId.isNullOrBlank() || !channelLogin.isNullOrBlank()) {
+                        minimize()
+                        (activity as? MainActivity)?.closePlayer()
+                        findNavController().navigate(
+                            ChannelPagerFragmentDirections.actionGlobalChannelPagerFragment(
+                                channelId = channelId,
+                                channelLogin = channelLogin,
+                                channelName = requireArguments().getString(KEY_CHANNEL_NAME),
+                                channelLogo = requireArguments().getString(KEY_CHANNEL_LOGO),
+                            )
+                        )
+                    }
+                }
                 if (videoType == STREAM) {
                     offlineRetryButton.setOnClickListener {
                         hideOfflineOverlay()
                         playerLoading.buffering = true
                         loadStream(forceRefresh = true)
-                    }
-                    offlineChannelButton.setOnClickListener {
-                        val channelId = requireArguments().getString(KEY_CHANNEL_ID)
-                        val channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN)
-                        if (!channelId.isNullOrBlank() || !channelLogin.isNullOrBlank()) {
-                            minimize()
-                            (activity as? MainActivity)?.closePlayer()
-                            findNavController().navigate(
-                                ChannelPagerFragmentDirections.actionGlobalChannelPagerFragment(
-                                    channelId = channelId,
-                                    channelLogin = channelLogin,
-                                    channelName = requireArguments().getString(KEY_CHANNEL_NAME),
-                                    channelLogo = requireArguments().getString(KEY_CHANNEL_LOGO),
-                                )
-                            )
-                        }
                     }
                     viewLifecycleOwner.lifecycleScope.launch {
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -2048,6 +2050,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.videoResult.collectLatest {
                                 if (it != null) {
+                                    hideOfflineOverlay()
                                     viewModel.qualities = emptyMap()
                                     viewModel.quality = null
                                     viewModel.updateQualities = true
@@ -2070,8 +2073,49 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                         repeatOnLifecycle(Lifecycle.State.STARTED) {
                             viewModel.videoError.collectLatest {
                                 if (it != null) {
+                                    playerLoading.buffering = false
                                     Toast.makeText(requireContext(), it, Toast.LENGTH_LONG).show()
                                     viewModel.videoError.value = null
+                                }
+                            }
+                        }
+                    }
+                    offlineRetryButton.setOnClickListener {
+                        hideOfflineOverlay()
+                        playerLoading.buffering = true
+                        viewModel.loadVideo(
+                            networkLibrary = requireContext().prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp"),
+                            kickWebHeaders = KickApiHelper.getKickWebHeaders(requireContext()),
+                            videoId = requireArguments().getString(KEY_VIDEO_ID),
+                            videoSource = requireArguments().getString(KEY_VIDEO_SOURCE),
+                            channelId = requireArguments().getString(KEY_CHANNEL_ID),
+                            channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
+                            playerType = prefs.getString(AppConstants.TOKEN_PLAYERTYPE_VIDEO, "channel_home_live"),
+                            supportedCodecs = prefs.getString(AppConstants.TOKEN_SUPPORTED_CODECS, "av1,h265,h264"),
+                            enableIntegrity = prefs.getBoolean(AppConstants.ENABLE_INTEGRITY, false),
+                            videoUuid = requireArguments().getString(KEY_VIDEO_UUID),
+                            vodId = requireArguments().getString(KEY_VOD_ID),
+                            bypassNegativeCache = true,
+                        )
+                    }
+                    viewLifecycleOwner.lifecycleScope.launch {
+                        repeatOnLifecycle(Lifecycle.State.STARTED) {
+                            viewModel.vodPlaybackFailure.collectLatest { failure ->
+                                if (failure != null) {
+                                    val msgRes = when (failure) {
+                                        is VodPlaybackFailure.NotCaptured,
+                                        VodPlaybackFailure.Expired -> R.string.sub_vod_unavailable
+                                        VodPlaybackFailure.Offline -> R.string.no_connection
+                                        VodPlaybackFailure.BackendUnavailable,
+                                        VodPlaybackFailure.Generic -> R.string.video_source_unavailable
+                                    }
+                                    val hasChannel = !requireArguments().getString(KEY_CHANNEL_ID).isNullOrBlank() ||
+                                        !requireArguments().getString(KEY_CHANNEL_LOGIN).isNullOrBlank()
+                                    showOfflineOverlay(
+                                        messageResId = msgRes,
+                                        showRetry = failure.canRetry,
+                                        showChannel = hasChannel,
+                                    )
                                 }
                             }
                         }
@@ -3416,7 +3460,11 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         )
     }
 
-    open fun showOfflineOverlay(messageResId: Int = R.string.stream_ended) {
+    open fun showOfflineOverlay(
+        messageResId: Int = R.string.stream_ended,
+        showRetry: Boolean = true,
+        showChannel: Boolean = true,
+    ) {
         clearScrollingChat()
         if (_binding == null) return
         if (isVideoZoomActive()) {
@@ -3428,12 +3476,17 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         playerLoading.buffering = false
         binding.offlineText.setText(effectiveResId)
         binding.offlineIcon.contentDescription = getString(effectiveResId)
+        binding.offlineRetryButton.visibility = if (showRetry) View.VISIBLE else View.GONE
+        binding.offlineChannelButton.visibility = if (showChannel) View.VISIBLE else View.GONE
         binding.offlineOverlay.visibility = View.VISIBLE
         hideController(force = true)
         binding.playerControls.root.visibility = View.GONE
         binding.playerControls.root.alpha = 0f
         if (isTvDevice()) {
-            binding.offlineRetryButton.requestFocus()
+            when {
+                showRetry -> binding.offlineRetryButton.requestFocus()
+                showChannel -> binding.offlineChannelButton.requestFocus()
+            }
         }
     }
 
@@ -4472,6 +4525,11 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
             requireArguments().getString(KEY_RESOLVED_STREAM_URL)?.takeIf { it.isNotBlank() }?.let { resolvedUrl ->
                 hideOfflineOverlay()
                 startStream(resolvedUrl)
+                viewModel.reportLiveStreamForSubVod(
+                    channelLogin = requireArguments().getString(KEY_CHANNEL_LOGIN),
+                    livestreamId = requireArguments().getString(KEY_STREAM_ID),
+                    vodId = requireArguments().getString(KEY_VOD_ID),
+                )
                 return
             }
         }
@@ -4574,6 +4632,8 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
                 playerType = prefs.getString(AppConstants.TOKEN_PLAYERTYPE_VIDEO, "channel_home_live"),
                 supportedCodecs = prefs.getString(AppConstants.TOKEN_SUPPORTED_CODECS, "av1,h265,h264"),
                 enableIntegrity = prefs.getBoolean(AppConstants.ENABLE_INTEGRITY, false),
+                videoUuid = requireArguments().getString(KEY_VIDEO_UUID),
+                vodId = requireArguments().getString(KEY_VOD_ID),
             )
         }
     }
@@ -5361,6 +5421,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         return bundleOf(
             KEY_TYPE to STREAM,
             KEY_STREAM_ID to item.id,
+            KEY_VOD_ID to item.vodId,
             KEY_STREAM_SOURCE to item.source,
             KEY_TITLE to item.title,
             KEY_VIEWER_COUNT to (item.viewerCount ?: -1),
@@ -5397,6 +5458,7 @@ abstract class PlayerFragment : BaseNetworkFragment(), RadioButtonDialogFragment
         startedAt = requireArguments().getString(KEY_STARTED_AT),
         thumbnailUrl = requireArguments().getString(KEY_THUMBNAIL),
         profileImageUrl = requireArguments().getString(KEY_CHANNEL_LOGO),
+        vodId = requireArguments().getString(KEY_VOD_ID),
     )
 
     protected fun getVideoArguments(item: Video, offset: Long?, ignoreSavedPosition: Boolean): Bundle {

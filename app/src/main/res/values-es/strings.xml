@@ -1450,4 +1450,20 @@ Son descargas que eliminaste conservando los archivos. Android oculta esta carpe
     <string name="scrolling_play">¡Qué jugada!</string>
     <string name="scrolling_hello">¡Hola a todos!</string>
     <string name="scrolling_go">¡Vamos allá!</string>
+    <string name="sub_vod_unavailable">Este VOD no está disponible.</string>
+    <string name="subvod_title">VOD solo para suscriptores</string>
+    <string name="subvod_toggle">Activar reproducción</string>
+    <string name="subvod_summary">Reproduce VOD solo para suscriptores cuando haya una repetición guardada disponible.</string>
+    <string name="subvod_help">Cómo funciona</string>
+    <string name="subvod_explanation">Reproduce VOD solo para suscriptores siempre que haya una repetición disponible.\n\n• <b>Cobertura automática:</b> Algunos canales se guardan automáticamente.\n\n• <b>Cobertura en directo:</b> Otros directos están disponibles cuando alguien los ve en directo con este ajuste activado.\n\n• <b>Sin necesidad de cuenta:</b> Tu cuenta de Kick nunca se utiliza y el Modo incógnito pausa la cobertura en directo.\n\n• <b>Disponibilidad:</b> Un VOD no se reproducirá si no se guardó en directo, si ha caducado o si el streamer lo eliminó.</string>
+    <string name="incognito_mode">Modo incógnito</string>
+    <string name="incognito_hint">Pausa el envío de tu actividad de visualización a Kick.</string>
+    <string name="incognito_paused">Seguimiento en pausa.</string>
+    <string name="incognito_off">Desactivado</string>
+    <string name="incognito_half_hour">30 minutos</string>
+    <string name="incognito_hour">1 hora</string>
+    <string name="incognito_four_hours">4 horas</string>
+    <string name="incognito_manual">Hasta desactivarlo</string>
+    <string name="incognito_remaining">%d min</string>
+    <string name="incognito_ended">El modo incógnito ha finalizado</string>
 </resources>

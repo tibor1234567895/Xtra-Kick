@@ -64,6 +64,29 @@ class LiveLatencySettingsTest {
     }
 
     @Test
+    fun resolveSanitizesInvalidStoredSpeedsAndClampsBuffers() {
+        val defaults = LiveLatencySettings.preset(LiveLatencySettings.PROFILE_BALANCED)
+        val prefs = FakeSharedPreferences(
+            mutableMapOf(
+                AppConstants.PLAYER_LATENCY_PROFILE to LiveLatencySettings.PROFILE_BALANCED,
+                AppConstants.PLAYER_LIVE_MIN_SPEED to "0",
+                AppConstants.PLAYER_LIVE_MAX_SPEED to "NaN",
+                AppConstants.PLAYER_BUFFER_MIN to "9999999",
+                AppConstants.PLAYER_BUFFER_MAX to "9999999",
+                AppConstants.PLAYER_LIVE_TARGET_OFFSET to "9999999"
+            )
+        )
+
+        val config = LiveLatencySettings.resolve(prefs)
+
+        assertEquals(defaults.minPlaybackSpeed, config.minPlaybackSpeed)
+        assertEquals(defaults.maxPlaybackSpeed, config.maxPlaybackSpeed)
+        assertEquals(600_000, config.minBufferMs)
+        assertEquals(600_000, config.maxBufferMs)
+        assertEquals(600_000L, config.targetOffsetMs)
+    }
+
+    @Test
     fun shouldForceLiveEdgeSyncOnlyWhenOffsetIsMateriallyHigh() {
         val config = LiveLatencySettings.preset(LiveLatencySettings.PROFILE_LOWEST)
 
@@ -131,6 +154,29 @@ class LiveLatencySettingsTest {
         assertEquals(1.0f, liveConfig.minPlaybackSpeed, 0.001f)
         assertEquals(1.0f, liveConfig.maxPlaybackSpeed, 0.001f)
         assertEquals(1750L, liveConfig.targetOffsetMs)
+    }
+
+    @Test
+    fun resolveAndToLoadControlClampInvalidBufferCombinations() {
+        val prefs = FakeSharedPreferences(
+            mutableMapOf(
+                AppConstants.PLAYER_LATENCY_PROFILE to LiveLatencySettings.PROFILE_BALANCED,
+                AppConstants.PLAYER_BUFFER_MIN to "500",
+                AppConstants.PLAYER_BUFFER_MAX to "400",
+                AppConstants.PLAYER_BUFFER_PLAYBACK to "2100",
+                AppConstants.PLAYER_BUFFER_REBUFFER to "3000"
+            )
+        )
+        val config = LiveLatencySettings.resolve(prefs)
+        assertEquals(3000, config.minBufferMs)
+        assertEquals(3000, config.maxBufferMs)
+        LiveLatencySettings.toLoadControl(config)
+        LiveLatencySettings.toLoadControl(
+            LiveLatencyConfig(100, 50, 1500, 2500, 1000L, 1.0f, 1.1f)
+        )
+        assertFalse(LiveLatencySettings.isValidPreferenceValue(AppConstants.PLAYER_BUFFER_MIN, "-1"))
+        assertFalse(LiveLatencySettings.isValidPreferenceValue(AppConstants.PLAYER_BUFFER_MIN, "600001"))
+        assertFalse(LiveLatencySettings.isValidPreferenceValue(AppConstants.PLAYER_LIVE_MAX_SPEED, "0"))
     }
 }
 

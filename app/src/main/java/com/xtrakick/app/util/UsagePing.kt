@@ -53,6 +53,16 @@ object UsagePing {
         val runnable: Runnable,
     )
 
+    private data class PingCountersSnapshot(
+        val sessions: Int,
+        val crashes: Int,
+        val crashBuilds: List<String>,
+        val playbackStartsIvs: Int,
+        val playbackStartsExo: Int,
+        val storedWatchMinutes: Int,
+        val activeWatchMinutes: Int,
+    )
+
     private val dayFormat = DateTimeFormatter.ofPattern("yyyy-MM-dd").withZone(ZoneOffset.UTC)
     private val stateLock = Any()
     private val mainHandler: Handler by lazy { Handler(Looper.getMainLooper()) }
@@ -169,19 +179,25 @@ object UsagePing {
                 val _ = runCatching { prefs.edit().putString(AppConstants.USAGE_PING_SEED, generated).apply() }
                 generated
             }
-            val sessions = prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0).coerceIn(0, 100_000)
-            val crashes = prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0).coerceIn(0, 10_000)
-            val crashBuilds = recentCrashBuilds(prefs.getStringSet(AppConstants.USAGE_RECENT_CRASH_BUILDS, null), today)
+            val (sessions, crashes, crashBuilds, playbackStartsIvs, playbackStartsExo, storedWatchMinutes, activeWatchMinutes) =
+                synchronized(stateLock) {
+                    val start = watchStartElapsedRealtime
+                    val active = if (start != null) {
+                        ((SystemClock.elapsedRealtime() - start) / 60_000L).toInt().coerceAtLeast(0)
+                    } else {
+                        0
+                    }
+                    PingCountersSnapshot(
+                        sessions = prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0).coerceIn(0, 100_000),
+                        crashes = prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0).coerceIn(0, 10_000),
+                        crashBuilds = recentCrashBuilds(prefs.getStringSet(AppConstants.USAGE_RECENT_CRASH_BUILDS, null), today),
+                        playbackStartsIvs = prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_IVS, 0).coerceIn(0, 100_000),
+                        playbackStartsExo = prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_EXO, 0).coerceIn(0, 100_000),
+                        storedWatchMinutes = prefs.getInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, 0).coerceIn(0, 100_000),
+                        activeWatchMinutes = active,
+                    )
+                }
             val playbackErrorBatch = pendingPlaybackErrorBatch(prefs, today)
-            val (playbackStartsIvs, playbackStartsExo) = synchronized(stateLock) {
-                prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_IVS, 0).coerceIn(0, 100_000) to
-                    prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_EXO, 0).coerceIn(0, 100_000)
-            }
-            val storedWatchMinutes = prefs.getInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, 0).coerceIn(0, 100_000)
-            val activeWatchMinutes = synchronized(stateLock) {
-                val start = watchStartElapsedRealtime
-                if (start != null) ((SystemClock.elapsedRealtime() - start) / 60_000L).toInt().coerceAtLeast(0) else 0
-            }
             val totalWatchMinutes = (storedWatchMinutes + activeWatchMinutes).coerceIn(0, 100_000)
             val watchTimeBucket = when {
                 totalWatchMinutes < 15 -> "0"
@@ -227,21 +243,23 @@ object UsagePing {
                 append("}")
             }
             val url = "$baseUrl/v1/metrics/ping"
+            val bodyBytes = body.toByteArray(Charsets.UTF_8)
             val headers = BackendRequestSigner.sign(
                 secret = BuildConfig.KICK_OAUTH_BACKEND_HMAC_SECRET,
                 method = "POST",
                 url = url,
-                body = body.toByteArray(Charsets.UTF_8),
+                body = bodyBytes,
             )
             val connection = openConnection(URL(url))
             try {
                 connection.requestMethod = "POST"
+                connection.instanceFollowRedirects = false
                 connection.connectTimeout = REQUEST_TIMEOUT_MS.toInt()
                 connection.readTimeout = REQUEST_TIMEOUT_MS.toInt()
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", "application/json")
                 headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }
-                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                connection.outputStream.use { it.write(bodyBytes) }
                 val code = connection.responseCode
                 if (code == 429) {
                     connection.getHeaderField("Retry-After")?.toLongOrNull()?.takeIf { it in 1..3600 }?.let { seconds ->
@@ -252,43 +270,40 @@ object UsagePing {
                     return
                 }
                 if (code in 200..299) {
-                    prefs.edit().putString(AppConstants.USAGE_PING_LAST_DAY, today).apply()
-                    // Keep sessions/crashes/watch time accumulated while the ping was in flight;
-                    // only subtract what was actually reported.
-                    val reportedSessions = (prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0) - sessions).coerceAtLeast(0)
-                    val reportedCrashes = (prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0) - crashes).coerceAtLeast(0)
-                    if (connection.getHeaderField("X-Playback-Starts-Accepted") == "1") {
-                        synchronized(stateLock) {
+                    val startsAccepted = connection.getHeaderField("X-Playback-Starts-Accepted") == "1"
+                    val errorsAccepted = playbackErrorBatch != null &&
+                        connection.getHeaderField("X-Playback-Errors-Accepted") == playbackErrorBatch.id
+                    synchronized(stateLock) {
+                        // Keep sessions/crashes/watch time accumulated while the ping was in flight;
+                        // only subtract what was actually reported.
+                        val reportedSessions = (prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0) - sessions).coerceAtLeast(0)
+                        val reportedCrashes = (prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0) - crashes).coerceAtLeast(0)
+                        val reportedMinutes = (prefs.getInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, 0) - storedWatchMinutes).coerceAtLeast(0)
+                        val editor = prefs.edit()
+                            .putString(AppConstants.USAGE_PING_LAST_DAY, today)
+                            .putInt(AppConstants.USAGE_SESSIONS_UNREPORTED, reportedSessions)
+                            .putInt(AppConstants.USAGE_UNREPORTED_CRASHES, reportedCrashes)
+                            .putInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, reportedMinutes)
+                        if (startsAccepted) {
                             val remainingIvs = (prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_IVS, 0) - playbackStartsIvs).coerceAtLeast(0)
                             val remainingExo = (prefs.getInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_EXO, 0) - playbackStartsExo).coerceAtLeast(0)
-                            prefs.edit()
+                            editor
                                 .putInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_IVS, remainingIvs)
                                 .putInt(AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_EXO, remainingExo)
-                                .apply()
                         }
-                    }
-                    val reportedMinutes = (prefs.getInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, 0) - storedWatchMinutes).coerceAtLeast(0)
-                    prefs.edit()
-                        .putInt(AppConstants.USAGE_SESSIONS_UNREPORTED, reportedSessions)
-                        .putInt(AppConstants.USAGE_UNREPORTED_CRASHES, reportedCrashes)
-                        .putInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, reportedMinutes)
-                        .apply()
-                    if (playbackErrorBatch != null && connection.getHeaderField("X-Playback-Errors-Accepted") == playbackErrorBatch.id) {
-                        synchronized(stateLock) {
+                        if (errorsAccepted) {
                             val remaining = (prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, 0) - playbackErrorBatch.count).coerceAtLeast(0)
                             val remainingIvs = (prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, 0) - playbackErrorBatch.ivs).coerceIn(0, remaining)
                             val remainingExo = (prefs.getInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, 0) - playbackErrorBatch.exo)
                                 .coerceIn(0, (remaining - remainingIvs).coerceAtLeast(0))
-                            prefs.edit()
+                            editor
                                 .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED, remaining)
                                 .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS, remainingIvs)
                                 .putInt(AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO, remainingExo)
                                 .remove(AppConstants.USAGE_PLAYBACK_ERROR_BATCH)
-                                .apply()
                         }
-                    }
-                    // Advance active watch start anchor if playback was ongoing during ping
-                    synchronized(stateLock) {
+                        editor.apply()
+                        // Advance active watch start anchor if playback was ongoing during ping
                         if (watchStartElapsedRealtime != null) {
                             watchStartElapsedRealtime = SystemClock.elapsedRealtime()
                         }
@@ -307,9 +322,11 @@ object UsagePing {
     fun noteSessionStarted(context: Context) {
         val _ = runCatching {
             val prefs = context.applicationContext.prefs()
-            prefs.edit()
-                .putInt(AppConstants.USAGE_SESSIONS_UNREPORTED, (prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0) + 1).coerceAtMost(100_000))
-                .apply()
+            synchronized(stateLock) {
+                prefs.edit()
+                    .putInt(AppConstants.USAGE_SESSIONS_UNREPORTED, (prefs.getInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 0) + 1).coerceAtMost(100_000))
+                    .apply()
+            }
         }
     }
 
@@ -507,16 +524,18 @@ object UsagePing {
     internal fun noteCrash(context: Context, now: Instant = Instant.now()) {
         val _ = runCatching {
             val prefs = context.applicationContext.prefs()
-            val current = prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0)
-            val edit = prefs.edit()
-                .putInt(AppConstants.USAGE_UNREPORTED_CRASHES, (current + 1).coerceAtMost(10_000))
-            if (prefs.getBoolean(AppConstants.USAGE_STATS_ENABLED, true)) {
-                val today = dayFormat.format(now)
-                val event = "$today|${BuildConfig.VERSION_NAME}|${BuildConfig.VERSION_CODE}"
-                val stored = prefs.getStringSet(AppConstants.USAGE_RECENT_CRASH_BUILDS, null).orEmpty()
-                edit.putStringSet(AppConstants.USAGE_RECENT_CRASH_BUILDS, recentCrashBuilds(stored + event, today).toSet())
+            synchronized(stateLock) {
+                val current = prefs.getInt(AppConstants.USAGE_UNREPORTED_CRASHES, 0)
+                val edit = prefs.edit()
+                    .putInt(AppConstants.USAGE_UNREPORTED_CRASHES, (current + 1).coerceAtMost(10_000))
+                if (prefs.getBoolean(AppConstants.USAGE_STATS_ENABLED, true)) {
+                    val today = dayFormat.format(now)
+                    val event = "$today|${BuildConfig.VERSION_NAME}|${BuildConfig.VERSION_CODE}"
+                    val stored = prefs.getStringSet(AppConstants.USAGE_RECENT_CRASH_BUILDS, null).orEmpty()
+                    edit.putStringSet(AppConstants.USAGE_RECENT_CRASH_BUILDS, recentCrashBuilds(stored + event, today).toSet())
+                }
+                edit.commit() // Must flush synchronously before unhandled exception terminates process
             }
-            edit.commit() // Must flush synchronously before unhandled exception terminates process
         }
     }
 
@@ -537,19 +556,20 @@ object UsagePing {
     }
 
     fun noteWatchStopped(context: Context) {
-        val durationMs = synchronized(stateLock) {
-            val start = watchStartElapsedRealtime ?: return
-            watchStartElapsedRealtime = null
-            (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
-        }
-        if (durationMs >= 30_000L) { // Only track meaningful viewing (at least 30 seconds)
-            val _ = runCatching {
-                val prefs = context.applicationContext.prefs()
-                val currentMinutes = prefs.getInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, 0)
-                val addedMinutes = (durationMs / 60_000L).toInt().coerceAtLeast(1)
-                prefs.edit()
-                    .putInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, (currentMinutes + addedMinutes).coerceAtMost(100_000))
-                    .apply()
+        val appContext = context.applicationContext
+        val _ = runCatching {
+            synchronized(stateLock) {
+                val start = watchStartElapsedRealtime ?: return
+                watchStartElapsedRealtime = null
+                val durationMs = (SystemClock.elapsedRealtime() - start).coerceAtLeast(0L)
+                if (durationMs >= 30_000L) { // Only track meaningful viewing (at least 30 seconds)
+                    val prefs = appContext.prefs()
+                    val currentMinutes = prefs.getInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, 0)
+                    val addedMinutes = (durationMs / 60_000L).toInt().coerceAtLeast(1)
+                    prefs.edit()
+                        .putInt(AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES, (currentMinutes + addedMinutes).coerceAtMost(100_000))
+                        .apply()
+                }
             }
         }
     }
@@ -557,12 +577,12 @@ object UsagePing {
     private fun randomHex(byteCount: Int): String {
         val bytes = ByteArray(byteCount)
         random.nextBytes(bytes)
-        return bytes.joinToString("") { "%02x".format(it) }
+        return bytes.joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
     }
 
     private fun sha256Hex(input: String): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        return digest.digest(input.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        return digest.digest(input.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(java.util.Locale.ROOT, it) }
     }
 
     private fun escapeJson(value: String): String =

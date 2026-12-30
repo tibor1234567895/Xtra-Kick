@@ -30,6 +30,7 @@ import coil3.video.VideoFrameDecoder
 import coil3.disk.directory
 import com.xtrakick.app.ui.common.clearMissingThumbnailsCache
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.IncognitoMode
 import com.xtrakick.app.util.AuthStateHelper
 import com.xtrakick.app.util.DiagnosticCoilLogger
 import com.xtrakick.app.util.DiagnosticLogger
@@ -46,10 +47,12 @@ import com.xtrakick.app.util.chat.ChatAdapterUtils
 import com.xtrakick.app.util.chat.StvCdnHealth
 import com.xtrakick.app.repository.NotificationUsersRepository
 import com.xtrakick.app.repository.KickFollowActions
+import com.xtrakick.app.repository.SubVodStore
 import dagger.Lazy
 import dagger.hilt.android.HiltAndroidApp
 import okhttp3.Call
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Interceptor
@@ -91,7 +94,14 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         private const val IMAGE_REQUEST_TIMEOUT_MS = 30_000L
         private const val THUMBNAIL_HEADER_CACHE_TTL_MS = 15_000L
         internal const val IMAGE_NETWORK_MAX_CONCURRENCY = 12
+        internal const val IMAGE_NETWORK_MAX_CONCURRENCY_PER_HOST = 6
         internal const val IMAGE_MAX_IN_MEMORY_BYTES = 8 * 1024 * 1024
+
+        internal fun createImageOkHttpDispatcher(executorService: ExecutorService? = null): Dispatcher =
+            (executorService?.let { Dispatcher(it) } ?: Dispatcher()).apply {
+                maxRequests = IMAGE_NETWORK_MAX_CONCURRENCY
+                maxRequestsPerHost = IMAGE_NETWORK_MAX_CONCURRENCY_PER_HOST
+            }
 
         internal fun invalidateKickImageHeaderCacheIfInitialized() {
             if (::INSTANCE.isInitialized) {
@@ -215,8 +225,10 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { notificationUsersRepository.get().migrateLegacyKeys() }
                 .onFailure { android.util.Log.w("KickApp", "notification key migration failed", it) }
+            val _ = runCatching { subVodStore.get().pruneExpired() }
         }
         CrashReports.maybeSend(this, delayMillis = 15_000L)
+        IncognitoMode.restore(this)
         var startedActivities = 0
         registerActivityLifecycleCallbacks(
             object : ActivityLifecycleCallbacks {
@@ -225,6 +237,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                     WebSocketRuntime.isAppInForeground = startedActivities > 0
                     DiagnosticLogger.updateAppState(WebSocketRuntime.isAppInForeground)
                     if (startedActivities == 1) {
+                        IncognitoMode.restore(activity)
                         UsagePing.noteSessionStarted(activity)
                         CrashReports.maybeSend(activity.applicationContext, delayMillis = 3_000L)
                         UsagePing.maybeSend(activity.applicationContext, delayMillis = 3_000L)
@@ -256,6 +269,9 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
 
     @Inject
     lateinit var followActions: Lazy<KickFollowActions>
+
+    @Inject
+    lateinit var subVodStore: Lazy<SubVodStore>
 
     override val workManagerConfiguration: Configuration
         get() = Configuration.Builder()
@@ -555,7 +571,9 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                         ))
                     }
                     else -> {
+                        val sharedExecutor = okHttpClient.dispatcher.executorService
                         val coilClient = okHttpClient.newBuilder()
+                            .dispatcher(createImageOkHttpDispatcher(sharedExecutor))
                             .addInterceptor(NetworkUtils.boundedResponseInterceptor(IMAGE_MAX_IN_MEMORY_BYTES))
                             .addNetworkInterceptor(Interceptor { chain ->
                                 val request = chain.request()
@@ -580,7 +598,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                             .build()
                         // Keep CDN stalls off the multiplexed connections other images use.
                         val stvClient = coilClient.newBuilder()
-                            .dispatcher(StvCdnHealth.DEFAULT.createDispatcher())
+                            .dispatcher(StvCdnHealth.DEFAULT.createDispatcher(sharedExecutor))
                             .connectionPool(ConnectionPool())
                             .protocols(listOf(Protocol.HTTP_1_1))
                             .build()

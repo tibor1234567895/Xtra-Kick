@@ -43,6 +43,8 @@ class FcmSyncManager @Inject constructor(
             .readTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
             .callTimeout(10, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
             .build()
     }
 
@@ -105,13 +107,13 @@ class FcmSyncManager @Inject constructor(
             val followsByLogin = HashMap<String, LocalFollowChannel>()
             for (follow in follows) {
                 follow.userId?.takeIf(String::isNotBlank)?.let { followsByUserId[it] = follow }
-                follow.userLogin?.trim()?.lowercase()?.takeIf(String::isNotBlank)?.let { followsByLogin[it] = follow }
+                follow.userLogin?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf(String::isNotBlank)?.let { followsByLogin[it] = follow }
             }
             for (row in rawChannels) {
-                val follow = followsByUserId[row] ?: followsByLogin[row.lowercase()]
+                val follow = followsByUserId[row] ?: followsByLogin[row.lowercase(java.util.Locale.ROOT)]
                 if (follow != null) {
                     follow.userId?.takeIf(String::isNotBlank)?.let(allChannelIds::add)
-                    follow.userLogin?.takeIf(String::isNotBlank)?.let { allChannelIds.add(it.lowercase()) }
+                    follow.userLogin?.takeIf(String::isNotBlank)?.let { allChannelIds.add(it.lowercase(java.util.Locale.ROOT)) }
                 }
                 allChannelIds.addAll(NotificationUsersRepository.getKnownAliases(row))
             }

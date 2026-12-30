@@ -32,6 +32,7 @@ class KickViewerWatchOwner(
     pollRewards: Boolean = true,
 ) : MultiPovWatchSession {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stateLock = Any()
     private var watch: KickViewerWatchWebSocket? = null
     private var job: Job? = null
     private var stopJob: Job? = null
@@ -47,14 +48,21 @@ class KickViewerWatchOwner(
         val nextChannelId = channelId?.takeIf { it.isNotBlank() }
         val nextLivestreamId = livestreamId?.takeIf { it.isNotBlank() }
         val nextChannelLogin = channelLogin?.takeIf { it.isNotBlank() }
-        if (this.channelId == nextChannelId && this.livestreamId == nextLivestreamId && this.channelLogin == nextChannelLogin) {
+        val unchanged = synchronized(stateLock) {
+            this.channelId == nextChannelId &&
+                this.livestreamId == nextLivestreamId &&
+                this.channelLogin == nextChannelLogin
+        }
+        if (unchanged) {
             if (isPlaying()) startIfNeeded()
             return
         }
         stop()
-        this.channelId = nextChannelId
-        this.livestreamId = nextLivestreamId
-        this.channelLogin = nextChannelLogin
+        synchronized(stateLock) {
+            this.channelId = nextChannelId
+            this.livestreamId = nextLivestreamId
+            this.channelLogin = nextChannelLogin
+        }
         if (isPlaying()) {
             startIfNeeded()
         }
@@ -62,48 +70,57 @@ class KickViewerWatchOwner(
 
     fun clearMetadata() {
         stop()
-        channelId = null
-        livestreamId = null
-        channelLogin = null
+        synchronized(stateLock) {
+            channelId = null
+            livestreamId = null
+            channelLogin = null
+        }
     }
 
     fun startIfNeeded() {
-        val cid = channelId?.takeIf { it.isNotBlank() }
-        val lid = livestreamId?.takeIf { it.isNotBlank() }
-        val login = channelLogin?.takeIf { it.isNotBlank() }
-        if (cid == null && lid == null && login == null) return
-        if (!isRewardsEnabled()) return
-        if (job?.isActive == true) return
-        watch = KickViewerWatchWebSocket(
-            kickRepository = kickRepository,
-            channelId = cid,
-            livestreamId = lid,
-            channelLogin = login,
-            trustManager = trustManager,
-            debugLogging = debugLogging,
-            rewardsRepository = rewardsRepository,
-            pollRewards = pollRewardsEnabled,
-        ).also { job = it.start(scope) }
+        if (releasing || !isRewardsEnabled()) return
+        synchronized(stateLock) {
+            if (releasing) return
+            val cid = channelId?.takeIf { it.isNotBlank() }
+            val lid = livestreamId?.takeIf { it.isNotBlank() }
+            val login = channelLogin?.takeIf { it.isNotBlank() }
+            if (cid == null && lid == null && login == null) return
+            if (job?.isActive == true) return
+            watch = KickViewerWatchWebSocket(
+                kickRepository = kickRepository,
+                channelId = cid,
+                livestreamId = lid,
+                channelLogin = login,
+                trustManager = trustManager,
+                debugLogging = debugLogging,
+                rewardsRepository = rewardsRepository,
+                pollRewards = pollRewardsEnabled,
+            ).also { job = it.start(scope) }
+        }
     }
 
     override fun setPollRewards(enabled: Boolean) {
         pollRewardsEnabled = enabled
-        watch?.setRewardsPollingEnabled(enabled)
+        synchronized(stateLock) { watch }?.setRewardsPollingEnabled(enabled)
     }
 
     fun stop() {
-        val w = watch ?: run {
-            job?.cancel()
+        val w = synchronized(stateLock) {
+            val current = watch ?: run {
+                job?.cancel()
+                job = null
+                return
+            }
+            watch = null
             job = null
-            return
+            val prevStop = stopJob
+            stopJob = scope.launch {
+                prevStop?.join()
+                current.stop()
+            }
+            current
         }
-        watch = null
-        job = null
-        val prevStop = stopJob
-        stopJob = scope.launch {
-            prevStop?.join()
-            w.stop()
-        }
+        w.stopReporting()
     }
 
     override fun onRewardsToggle(enabled: Boolean) {
@@ -115,21 +132,31 @@ class KickViewerWatchOwner(
     }
 
     fun release() {
-        job?.cancel()
-        job = null
-        stopJob = null
-        watch = null
+        val w = synchronized(stateLock) {
+            releasing = true
+            val current = watch
+            job?.cancel()
+            job = null
+            stopJob = null
+            watch = null
+            current
+        }
+        w?.stopReporting()
         scope.cancel()
     }
 
     override fun stopAndRelease() {
-        if (releasing) return
-        releasing = true
-        val w = watch
-        val pendingStop = stopJob
-        watch = null
-        job = null
-        stopJob = null
+        val (w, pendingStop) = synchronized(stateLock) {
+            if (releasing) return
+            releasing = true
+            val current = watch
+            val pending = stopJob
+            watch = null
+            job = null
+            stopJob = null
+            current to pending
+        }
+        w?.stopReporting()
         if (w == null && pendingStop?.isActive != true) {
             scope.cancel()
             return

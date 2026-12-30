@@ -1,18 +1,38 @@
 package com.xtrakick.app.util
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.BufferedReader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.Deflater
 import java.util.zip.Inflater
-import java.net.Socket
 
+@RunWith(RobolectricTestRunner::class)
+@Config(application = android.app.Application::class)
 class WebSocketTest {
     @Test
     fun outgoingCompressedMessagesCanBeDecodedByOnePersistentInflater() = runBlocking {
@@ -128,5 +148,135 @@ class WebSocketTest {
         assertEquals(emptyList<String>(), messages)
         socket.readNextFrame()
         assertEquals(listOf("AB"), messages)
+    }
+
+    @Test
+    fun emptyAndOneByteCloseFramesEchoEmptyPayload() = runBlocking {
+        for (incoming in listOf(byteArrayOf(0x88.toByte(), 0x00), byteArrayOf(0x88.toByte(), 0x01, 0x42))) {
+            val output = ByteArrayOutputStream()
+            val rawSocket = Socket()
+            val ws = socket(incoming)
+            WebSocket::class.java.getDeclaredField("socket").apply { isAccessible = true; set(ws, rawSocket) }
+            WebSocket::class.java.getDeclaredField("outputStream").apply { isAccessible = true; set(ws, output) }
+            assertTrue(ws.readNextFrame())
+            assertEquals(6, output.toByteArray().size)
+            assertTrue(rawSocket.isClosed)
+        }
+    }
+
+    @Test
+    fun disconnectClosesSocketWhenCancelledDuringGraceDelay() = runBlocking {
+        val output = ByteArrayOutputStream()
+        val rawSocket = Socket()
+        val ws = socket(byteArrayOf())
+        WebSocket::class.java.getDeclaredField("socket").apply { isAccessible = true; set(ws, rawSocket) }
+        WebSocket::class.java.getDeclaredField("outputStream").apply { isAccessible = true; set(ws, output) }
+
+        val disconnectJob = async { ws.disconnect() }
+        var waitedMs = 0L
+        while (output.size() == 0 && waitedMs < 1_000L) {
+            delay(10)
+            waitedMs += 10
+        }
+        disconnectJob.cancelAndJoin()
+        assertTrue(disconnectJob.isCancelled)
+        assertTrue(rawSocket.isClosed)
+    }
+
+    @Test
+    fun installSocketAfterDisconnectImmediatelyClosesSocket() = runBlocking {
+        val ws = socket(byteArrayOf())
+        ws.disconnect()
+        val lateSocket = Socket()
+        val install = WebSocket::class.java.getDeclaredMethod("installSocket", Socket::class.java).apply {
+            isAccessible = true
+        }
+        install.invoke(ws, lateSocket)
+        assertTrue(lateSocket.isClosed)
+    }
+
+    @Test
+    fun reconnectClosesCurrentSocketWithoutMarkingDisconnected() = runBlocking {
+        val ws = socket(byteArrayOf())
+        val firstSocket = Socket()
+        val secondSocket = Socket()
+        val install = WebSocket::class.java.getDeclaredMethod("installSocket", Socket::class.java).apply {
+            isAccessible = true
+        }
+        install.invoke(ws, firstSocket)
+        ws.reconnect()
+        assertTrue(firstSocket.isClosed)
+        install.invoke(ws, secondSocket)
+        assertTrue(!secondSocket.isClosed)
+        ws.disconnect()
+        assertTrue(secondSocket.isClosed)
+    }
+
+    @Test
+    fun startReconnectsAfterReconnectAndExitsCleanlyOnDisconnect() = runBlocking {
+        val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+        val serverJob = launch(Dispatchers.IO) {
+            repeat(2) {
+                val client = server.accept()
+                launch(Dispatchers.IO) {
+                    client.use { s ->
+                        val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                        var key = ""
+                        generateSequence { reader.readLine() }
+                            .takeWhile { it.isNotEmpty() }
+                            .forEach { line ->
+                                if (line.startsWith("Sec-WebSocket-Key:", ignoreCase = true)) {
+                                    key = line.substringAfter(":").trim()
+                                }
+                            }
+                        val digest = MessageDigest.getInstance("SHA-1")
+                            .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").toByteArray())
+                        val accept = Base64.getEncoder().encodeToString(digest)
+                        s.getOutputStream().write(
+                            ("HTTP/1.1 101 Switching Protocols\r\n" +
+                                "Upgrade: websocket\r\n" +
+                                "Connection: Upgrade\r\n" +
+                                "Sec-WebSocket-Accept: $accept\r\n\r\n").toByteArray()
+                        )
+                        s.getOutputStream().flush()
+                        val _ = runCatching { s.getInputStream().readBytes() }
+                    }
+                }
+            }
+        }
+        val connectCount = AtomicInteger(0)
+        val disconnectCallbacks = AtomicInteger(0)
+        val disconnectReturnedAtMs = AtomicLong(0L)
+        val ws = WebSocket(
+            url = "ws://127.0.0.1:${server.localPort}/test",
+            trustManager = null,
+            listener = object : WebSocket.Listener {
+                override suspend fun onConnect(webSocket: WebSocket) {
+                    if (connectCount.incrementAndGet() == 1) {
+                        webSocket.reconnect()
+                    } else {
+                        webSocket.disconnect()
+                        disconnectReturnedAtMs.set(System.currentTimeMillis())
+                    }
+                }
+
+                override suspend fun onDisconnect(webSocket: WebSocket, message: String, fullMsg: String?) {
+                    disconnectCallbacks.incrementAndGet()
+                }
+            },
+        )
+        try {
+            val startJob = launch(Dispatchers.IO) { ws.start() }
+            withTimeout(10_000L) {
+                startJob.join()
+            }
+            val exitLagMs = System.currentTimeMillis() - disconnectReturnedAtMs.get()
+            assertEquals(2, connectCount.get())
+            assertEquals(0, disconnectCallbacks.get())
+            assertTrue("Expected immediate exit after disconnect(), took ${exitLagMs}ms", exitLagMs < 1_000L)
+        } finally {
+            server.close()
+            serverJob.cancelAndJoin()
+        }
     }
 }

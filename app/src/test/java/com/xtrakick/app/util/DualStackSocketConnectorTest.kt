@@ -1,6 +1,9 @@
 package com.xtrakick.app.util
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -216,6 +219,70 @@ class DualStackSocketConnectorTest {
         } catch (e: Exception) {
             assertEquals("Connection refused", e.message)
         }
+    }
+
+    @Test
+    fun raceConnectionsPropagatesCancellationEvenAfterPriorIpv6IoException() = runBlocking {
+        val ipv4Started = CompletableDeferred<Unit>()
+        val ipv4Closed = CompletableDeferred<Unit>()
+        val ipv4Sockets = CopyOnWriteArrayList<TestSocket>()
+        var caught: Throwable? = null
+
+        val connectJob = async {
+            try {
+                DualStackSocketConnector.connect(
+                    host = "cancel-after-v6-fail.example.com",
+                    port = 443,
+                    totalTimeoutMs = 5000,
+                    attemptDelayMs = 5L,
+                    addressResolver = { listOf(ipv6Public1, ipv4Public1) },
+                    hasRoutableIpv6Provider = { true },
+                    socketFactory = {
+                        TestSocket(onCloseHook = { ipv4Closed.complete(Unit) }) { target ->
+                            if (target == ipv6Public1) throw SocketException("No route to host")
+                            ipv4Started.complete(Unit)
+                            ipv4Closed.await()
+                        }.also(ipv4Sockets::add)
+                    },
+                )
+            } catch (e: Throwable) {
+                caught = e
+                throw e
+            }
+        }
+
+        ipv4Started.await()
+        connectJob.cancelAndJoin()
+        assertTrue(caught is CancellationException)
+        assertTrue(ipv4Sockets.first { it.attemptedAddress == ipv4Public1 }.isClosed)
+    }
+
+    @Test
+    fun losingIpv6SocketAfterIpv6WinnerDoesNotPoisonIpv6Cache() = runBlocking {
+        val host = "v6-winner.example.com"
+        val loserClosed = CompletableDeferred<Unit>()
+        val winnerSocket = DualStackSocketConnector.connect(
+            host = host,
+            port = 443,
+            totalTimeoutMs = 5000,
+            attemptDelayMs = 1L,
+            addressResolver = { listOf(ipv6Public1, ipv6Public2) },
+            hasRoutableIpv6Provider = { true },
+            socketFactory = {
+                TestSocket(onCloseHook = { loserClosed.complete(Unit) }) { target ->
+                    if (target == ipv6Public1) {
+                        loserClosed.await()
+                    }
+                }
+            },
+        )
+        winnerSocket.close()
+        val ordered = DualStackSocketConnector.orderCandidateAddresses(
+            host = host,
+            addresses = listOf(ipv6Public1, ipv4Public1),
+            hasRoutableIpv6 = true,
+        )
+        assertEquals(listOf(ipv6Public1, ipv4Public1), ordered)
     }
 
     private class TestSocket(

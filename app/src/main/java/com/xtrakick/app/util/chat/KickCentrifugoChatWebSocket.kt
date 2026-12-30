@@ -68,6 +68,7 @@ class KickCentrifugoChatWebSocket(
     }
 
     private val tag = "KickCentrifugoChat"
+    @Volatile
     private var webSocket: WebSocket? = null
     private var hasEmittedConnect = false
     private val commandId = AtomicInteger(1)
@@ -130,7 +131,7 @@ class KickCentrifugoChatWebSocket(
             }
             if (token.isNullOrBlank()) {
                 DiagnosticLogger.wIfForeground(tag, "failed to obtain fresh centrifugo token on connect")
-                webSocket.disconnect()
+                webSocket.reconnect()
                 return
             }
             val connectCmd = JSONObject().apply {

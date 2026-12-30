@@ -14,12 +14,43 @@ import java.io.OutputStream
 import org.xmlpull.v1.XmlPullParser
 
 internal object SettingsBackupRestore {
+    private val EXCLUDED_PREF_KEYS = setOf(
+        AppConstants.PROXY_PASSWORD,
+        AppConstants.USAGE_PING_SEED,
+        AppConstants.USAGE_PING_LAST_DAY,
+        AppConstants.USAGE_SESSIONS_UNREPORTED,
+        AppConstants.USAGE_UNREPORTED_CRASHES,
+        AppConstants.USAGE_WATCH_TIME_UNREPORTED_MINUTES,
+        AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_IVS,
+        AppConstants.USAGE_PLAYBACK_STARTS_UNREPORTED_EXO,
+        AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED,
+        AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_IVS,
+        AppConstants.USAGE_PLAYBACK_ERRORS_UNREPORTED_EXO,
+        AppConstants.USAGE_PLAYBACK_ERROR_BATCH,
+        AppConstants.USAGE_RECENT_CRASH_BUILDS,
+        AppConstants.LAST_PLAYBACK_ENGINE,
+        AppConstants.LAST_PLAYBACK_URL,
+        AppConstants.LAST_PLAYBACK_TITLE,
+        AppConstants.LAST_PLAYBACK_CHANNEL_NAME,
+        AppConstants.LAST_PLAYBACK_CHANNEL_LOGO,
+        AppConstants.LAST_PLAYBACK_STARTED_AT_MS,
+        AppConstants.ACTIVE_LIVE_CHANNEL_ID,
+        AppConstants.ACTIVE_LIVE_CHANNEL_LOGIN,
+        AppConstants.ACTIVE_LIVE_UPDATED_MS,
+        "pending_install_confirmation",
+        "fcm_sync_pending_v1",
+        "fcm_last_synced_signature_v1",
+    )
+
+    private fun isExcludedPreferenceKey(name: String): Boolean =
+        name in EXCLUDED_PREF_KEYS || name.startsWith("pending_update_download_")
+
     fun writePreferences(values: Map<String, *>, output: OutputStream) {
         val xml = Xml.newSerializer().apply { setOutput(output, "utf-8") }
         xml.startDocument("utf-8", true)
         xml.startTag(null, "map")
         for ((name, value) in values) {
-            if (name == AppConstants.PROXY_PASSWORD) continue
+            if (isExcludedPreferenceKey(name)) continue
             val type = when (value) {
                 is String -> "string"
                 is Set<*> -> "set"
@@ -101,8 +132,19 @@ internal object SettingsBackupRestore {
     }
 
     fun replacePreferences(prefs: SharedPreferences, values: Map<String, *>) {
+        applyPreferences(prefs, values, filterExcluded = true)
+    }
+
+    private fun applyPreferences(prefs: SharedPreferences, values: Map<String, *>, filterExcluded: Boolean) {
+        // Keep this install's local anonymous ping seed so restoring a backup never mints
+        // a duplicate install or imports another device's seed/secrets/transient runtime keys.
+        val localSeed = if (filterExcluded) prefs.getString(AppConstants.USAGE_PING_SEED, null) else null
         val editor = prefs.edit().clear()
+        if (!localSeed.isNullOrBlank()) {
+            editor.putString(AppConstants.USAGE_PING_SEED, localSeed)
+        }
         values.forEach { (name, value) ->
+            if (filterExcluded && isExcludedPreferenceKey(name)) return@forEach
             when (value) {
                 is String -> editor.putString(name, value)
                 is Boolean -> editor.putBoolean(name, value)
@@ -160,11 +202,12 @@ internal object SettingsBackupRestore {
         } catch (error: Throwable) {
             try {
                 if (preparedDatabase != null) replaceDatabase(target, savedDatabase)
-                replacePreferences(prefs, oldPreferences)
+                applyPreferences(prefs, oldPreferences, filterExcluded = false)
             } catch (rollbackError: Throwable) {
                 error.addSuppressed(rollbackError)
             }
             throw error
         }
+        safetyDir.deleteRecursively()
     }
 }

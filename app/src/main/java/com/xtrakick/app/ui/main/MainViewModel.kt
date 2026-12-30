@@ -33,6 +33,7 @@ import com.xtrakick.app.model.ui.Game
 import com.xtrakick.app.model.ui.OfflineVideo
 import com.xtrakick.app.model.ui.User
 import com.xtrakick.app.model.ui.Video
+import com.xtrakick.app.model.ui.findVod
 import com.xtrakick.app.repository.AuthRepository
 import com.xtrakick.app.repository.KickAccountMutedUsersStore
 import com.xtrakick.app.repository.KickAuthRequestException
@@ -40,6 +41,8 @@ import com.xtrakick.app.repository.KickPublicApiRepository
 import com.xtrakick.app.repository.KickRepository
 import com.xtrakick.app.repository.OfflineRepository
 import com.xtrakick.app.repository.PlayerRepository
+import com.xtrakick.app.repository.VodPlaybackFailure
+import com.xtrakick.app.repository.VodResolution
 import com.xtrakick.app.ui.common.cacheMediaImage
 import com.xtrakick.app.ui.download.StreamDownloadWorker
 import com.xtrakick.app.ui.download.VideoDownloadWorker
@@ -159,6 +162,8 @@ class MainViewModel @Inject constructor(
     suspend fun getOfflineVideoById(id: Int): OfflineVideo? = offlineRepository.getVideoById(id)
 
     val video = MutableStateFlow<Pair<Video?, Long?>?>(null)
+    val videoLoadFailed = MutableStateFlow<Int?>(null)
+    private var loadVideoJob: Job? = null
     val clip = MutableStateFlow<Clip?>(null)
     val clipLoadFailed = MutableStateFlow(false)
     val user = MutableStateFlow<User?>(null)
@@ -214,29 +219,128 @@ class MainViewModel @Inject constructor(
         } ?: false
     }
 
+    private inline fun <T> runSuspendCatching(block: () -> T): T? =
+        runCatching(block).onFailure { if (it is CancellationException) throw it }.getOrNull()
+
+    private fun videoWithResolvedUrl(
+        item: Video?,
+        id: String,
+        channelLogin: String?,
+        url: String,
+        vodId: String,
+    ): Video = Video(
+        id = item?.id ?: id,
+        source = AppConstants.KICK,
+        url = url,
+        channelId = item?.channelId,
+        channelLogin = channelLogin ?: item?.channelLogin,
+        channelName = item?.channelName ?: channelLogin,
+        title = item?.title,
+        uploadDate = item?.uploadDate,
+        thumbnailUrl = item?.thumbnailUrl,
+        viewCount = item?.viewCount,
+        type = item?.type ?: "ARCHIVE",
+        duration = item?.duration,
+        gameId = item?.gameId,
+        gameSlug = item?.gameSlug,
+        gameName = item?.gameName,
+        profileImageUrl = item?.profileImageUrl,
+        animatedPreviewURL = item?.animatedPreviewURL,
+        uuid = item?.uuid ?: id,
+        slug = item?.slug,
+        vodId = vodId,
+        isLive = item?.isLive ?: false,
+        videoRecordId = item?.videoRecordId,
+        startedAt = item?.startedAt,
+    )
+
+    private suspend fun resolveDirectVideo(id: String, channelLogin: String?): Video? {
+        val listed = channelLogin?.let { login ->
+            runSuspendCatching {
+                kickRepository.getChannelVideos(channelSlug = login, limit = 50).findVod(id)
+            }
+        }
+        if (!listed?.url.isNullOrBlank()) return listed
+
+        val listedCanonicalId = listed?.vodId?.takeIf { kickRepository.isCanonicalIngestionVodId(it) }
+        val resolved = if (listedCanonicalId != null) {
+            val directUrl = runSuspendCatching { kickRepository.requestDirectVodPlaybackUrl(listedCanonicalId) }
+            if (!directUrl.isNullOrBlank()) {
+                return videoWithResolvedUrl(listed, id, channelLogin, directUrl, listedCanonicalId)
+            }
+            listed
+        } else {
+            runSuspendCatching {
+                kickRepository.getVideoById(
+                    videoId = id,
+                    channelSlugOrId = channelLogin,
+                    allowChannelListScan = channelLogin.isNullOrBlank(),
+                    preloadedListedVideo = listed,
+                )
+            } ?: listed
+        }
+        if (!resolved?.url.isNullOrBlank()) return resolved
+
+        val canonicalArgId = id.takeIf { kickRepository.isCanonicalIngestionVodId(it) }
+            ?.takeUnless { it.equals(listedCanonicalId, ignoreCase = true) }
+            ?: return resolved
+        val directUrl = runSuspendCatching { kickRepository.requestDirectVodPlaybackUrl(canonicalArgId) }
+        return if (!directUrl.isNullOrBlank()) {
+            videoWithResolvedUrl(resolved, id, channelLogin, directUrl, canonicalArgId)
+        } else {
+            resolved
+        }
+    }
+
     fun loadVideo(
         videoId: String?,
         offset: Long?,
         channelLogin: String? = null,
     ) {
         if (video.value == null) {
-            viewModelScope.launch {
+            loadVideoJob?.cancel()
+            loadVideoJob = viewModelScope.launch {
                 val id = videoId?.takeIf { it.isNotBlank() }
-                val item = if (id == null) {
-                    null
-                } else {
-                    runCatching { kickRepository.getVideoById(id, channelLogin) }.getOrNull()
-                        ?: channelLogin?.let { login ->
-                            runCatching {
-                                kickRepository.getChannelVideos(channelSlug = login, limit = 50)
-                                    .firstOrNull { it.id == id || it.uuid == id || it.slug == id }
-                            }.getOrNull()
-                        }
-                }
-                if (item != null) {
+                videoLoadFailed.value = null
+                val item = id?.let { resolveDirectVideo(it, channelLogin) }
+                if (item != null && !item.url.isNullOrBlank()) {
                     video.value = item to offset
+                } else if (id != null) {
+                    when (
+                        val resolution = runSuspendCatching {
+                            kickRepository.resolveSubOnlyVod(
+                                videoId = id,
+                                channelLogin = channelLogin ?: item?.channelLogin,
+                                listedVideo = item,
+                            )
+                        }
+                    ) {
+                        is VodResolution.Hit -> {
+                            video.value = videoWithResolvedUrl(
+                                item = item,
+                                id = id,
+                                channelLogin = channelLogin,
+                                url = resolution.url,
+                                vodId = resolution.canonicalId,
+                            ) to offset
+                        }
+                        is VodResolution.Miss -> {
+                            video.value = null
+                            videoLoadFailed.value = when (resolution.failure) {
+                                is VodPlaybackFailure.NotCaptured,
+                                VodPlaybackFailure.Expired -> R.string.sub_vod_unavailable
+                                VodPlaybackFailure.Offline -> R.string.no_connection
+                                else -> R.string.video_source_unavailable
+                            }
+                        }
+                        null -> {
+                            video.value = null
+                            videoLoadFailed.value = R.string.video_source_unavailable
+                        }
+                    }
                 } else {
                     video.value = null
+                    videoLoadFailed.value = R.string.video_source_unavailable
                 }
             }
         }

@@ -58,6 +58,7 @@ import com.xtrakick.app.repository.PlayerRepository
 import com.xtrakick.app.repository.ShownNotificationsRepository
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.IncognitoMode
 import com.xtrakick.app.util.isDeviceLockedOrScreenOff
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.NetworkMonitor
@@ -154,6 +155,7 @@ class IvsPlayerService : Service() {
     private var lastNotifiedPlaying: Boolean? = null
     private var lastNotifiedOngoing: Boolean? = null
     private var lastNotifiedArtworkUrl: String? = null
+    private var foregroundAttemptedInStartCommand = false
     private var hasStablePlayback = false
     private var playbackRequested = false
     private var isPaused = false
@@ -226,16 +228,25 @@ class IvsPlayerService : Service() {
                     Uri.parse(url),
                     object : Source.Listener {
                         override fun onLoad(source: Source) {
-                            synchronized(preloadedSources) {
-                                val existing = preloadedSources.put(url, source)
-                                if (existing != null && existing !== source) {
-                                    releaseSourceQuietly(existing)
+                            val stale = synchronized(preloadedSources) {
+                                if (destroying || this@IvsPlayerService.player !== mediaPlayer) {
+                                    true
+                                } else {
+                                    val existing = preloadedSources.put(url, source)
+                                    if (existing != null && existing !== source) {
+                                        releaseSourceQuietly(existing)
+                                    }
+                                    while (preloadedSources.size > MAX_PRELOADED_SOURCES) {
+                                        val oldest = preloadedSources.keys.firstOrNull()
+                                        val removed = oldest?.let { preloadedSources.remove(it) }
+                                        if (removed != null) releaseSourceQuietly(removed) else break
+                                    }
+                                    false
                                 }
-                                while (preloadedSources.size > MAX_PRELOADED_SOURCES) {
-                                    val oldest = preloadedSources.keys.firstOrNull()
-                                    val removed = oldest?.let { preloadedSources.remove(it) }
-                                    if (removed != null) releaseSourceQuietly(removed) else break
-                                }
+                            }
+                            if (stale) {
+                                releaseSourceQuietly(source)
+                                return
                             }
                             playerDebugLog("preloaded url=$url")
                         }
@@ -301,7 +312,7 @@ class IvsPlayerService : Service() {
                 kickRepository = kickRepository,
                 trustManager = trustManager,
                 debugLogging = BuildConfig.DEBUG,
-                isRewardsEnabled = { prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true) },
+                isRewardsEnabled = kickRepository::isWatchTrackingEnabled,
                 isPlaying = { multiPovDelegate != null && multiPovWatchCoordinator.isActive(key) },
                 rewardsRepository = rewardsRepository,
                 pollRewards = initialPollRewards,
@@ -380,14 +391,14 @@ class IvsPlayerService : Service() {
             kickRepository = kickRepository,
             trustManager = trustManager,
             debugLogging = BuildConfig.DEBUG,
-            isRewardsEnabled = { prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true) },
+            isRewardsEnabled = kickRepository::isWatchTrackingEnabled,
             isPlaying = { watchPlaybackActive },
             rewardsRepository = rewardsRepository,
         )
     }
     private val rewardsPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == AppConstants.KICK_DAILY_REWARDS_ENABLED) {
-            val enabled = prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true)
+        if (key == AppConstants.KICK_DAILY_REWARDS_ENABLED || key == IncognitoMode.KEY) {
+            val enabled = kickRepository.isWatchTrackingEnabled()
             watchOwner.onRewardsToggle(enabled)
             multiPovWatchCoordinator.onRewardsToggle(enabled)
         } else if (key == AppConstants.PLAYER_AUDIO_FOCUS) {
@@ -822,6 +833,7 @@ class IvsPlayerService : Service() {
         super.onCreate()
         isRunning = true
         prefs().registerOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
+        IncognitoMode.storage(this).registerOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
         wakeLock = (getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "IvsPlayerService:WakeLock"
@@ -1911,12 +1923,12 @@ class IvsPlayerService : Service() {
         }
     }
 
-    private fun updateNotification() {
+    private fun updateNotification(forceForeground: Boolean = false) {
         channelLogo?.takeIf { it.isNotBlank() }?.let(::loadArtwork)
-        sendNotification(currentArtworkBitmap)
+        sendNotification(currentArtworkBitmap, forceForeground = forceForeground)
     }
 
-    private fun sendNotification(bitmap: Bitmap?) {
+    private fun sendNotification(bitmap: Bitmap?, forceForeground: Boolean = false) {
         if (currentUrl == null && multiPovDelegate == null) return
         val ivsPlayer = player ?: return
         session?.isActive = true
@@ -1935,7 +1947,7 @@ class IvsPlayerService : Service() {
         // Every startForeground() counts in notification history.
         val sameMeta = title == lastNotifiedTitle && channelName == lastNotifiedChannel && artworkUrl == lastNotifiedArtworkUrl
         val sameState = isPlaying == lastNotifiedPlaying && ongoing == lastNotifiedOngoing
-        if (sameMeta && sameState) {
+        if (!forceForeground && sameMeta && sameState) {
             return
         }
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1998,12 +2010,9 @@ class IvsPlayerService : Service() {
                 ).build()
             )
         }.build()
+        foregroundAttemptedInStartCommand = true
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            startMediaForeground(notification)
             lastNotifiedTitle = title
             lastNotifiedChannel = channelName
             lastNotifiedPlaying = isPlaying
@@ -2017,8 +2026,17 @@ class IvsPlayerService : Service() {
         }
     }
 
-    private fun stopAfterUnrestorableForegroundStart() {
-        val _ = runCatching {
+    private fun startMediaForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun promotePlaceholderForeground(): Boolean {
+        foregroundAttemptedInStartCommand = true
+        return runCatching {
             val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(this, getString(R.string.notification_playback_channel_id))
             } else {
@@ -2028,13 +2046,45 @@ class IvsPlayerService : Service() {
                 .setContentTitle(getString(R.string.app_name))
                 .setOnlyAlertOnce(true)
                 .build()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+            startMediaForeground(notification)
+        }.isSuccess
+    }
+
+    private fun hasUnrestorableSession(): Boolean =
+        currentUrl == null && multiPovDelegate == null
+
+    private fun canResumeCurrentSession(ivsPlayer: Player?): Boolean {
+        if (currentUrl.isNullOrBlank()) return false
+        return ivsPlayer?.state == Player.State.READY ||
+            ivsPlayer?.state == Player.State.ENDED ||
+            playbackRequested
+    }
+
+    private fun stopAfterForegroundStart(onlyIfUnrestorable: Boolean = true) {
+        val promoted = promotePlaceholderForeground()
+        val handler = applicationHandler
+        if (promoted && handler != null) {
+            // Defer stopForeground/stopSelf until after onStartCommand returns so Android 11/12
+            // commits the foreground transition before tearing down the service.
+            handler.post {
+                if (!onlyIfUnrestorable || hasUnrestorableSession()) {
+                    stopPlayback()
+                }
             }
+        } else {
+            stopPlayback()
         }
-        stopPlayback()
+    }
+
+    private fun satisfyForegroundStartIfNeeded(startedAsForeground: Boolean) {
+        if (!startedAsForeground || foregroundAttemptedInStartCommand) return
+        updateNotification(forceForeground = true)
+        if (foregroundAttemptedInStartCommand) return
+        if (currentUrl == null && multiPovDelegate == null) {
+            stopAfterForegroundStart(onlyIfUnrestorable = true)
+        } else {
+            promotePlaceholderForeground()
+        }
     }
 
     private fun dismissMediaNotificationAndSession() {
@@ -2060,13 +2110,19 @@ class IvsPlayerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        foregroundAttemptedInStartCommand = false
         if (intent == null) {
             return START_NOT_STICKY
         }
+        val startedAsForeground = intent.getBooleanExtra(EXTRA_STARTED_AS_FOREGROUND, false)
         if (intent.action == ACTION_STOP_PLAYBACK) {
             DiagnosticLogger.i(TAG, "ACTION_STOP_PLAYBACK intent received, stopping service")
             UsagePing.clearPendingPlaybackError(KickLivePlayback.ENGINE_IVS)
-            stopPlayback()
+            if (startedAsForeground) {
+                stopAfterForegroundStart(onlyIfUnrestorable = false)
+            } else {
+                stopPlayback()
+            }
             return START_NOT_STICKY
         }
         if (Intent.ACTION_MEDIA_BUTTON == intent.action) {
@@ -2091,12 +2147,12 @@ class IvsPlayerService : Service() {
                                 )
                                 pause(clearPlaybackRequest = true)
                             } else {
-                                if (ivsPlayer?.state == Player.State.READY || ivsPlayer?.state == Player.State.ENDED || playbackRequested) {
+                                if (canResumeCurrentSession(ivsPlayer)) {
                                     play()
                                 } else if (!restoreFromSavedRequest()) {
                                     // See KEYCODE_MEDIA_PLAY: startForegroundService
                                     // requires the service to go foreground here.
-                                    stopAfterUnrestorableForegroundStart()
+                                    stopAfterForegroundStart(onlyIfUnrestorable = true)
                                     return START_NOT_STICKY
                                 }
                             }
@@ -2109,14 +2165,14 @@ class IvsPlayerService : Service() {
                             multiPovDelegate?.onPlay()
                         } else {
                             val ivsPlayer = player
-                            if (ivsPlayer?.state == Player.State.READY || ivsPlayer?.state == Player.State.ENDED || playbackRequested) {
+                            if (canResumeCurrentSession(ivsPlayer)) {
                                 play()
                             } else if (!restoreFromSavedRequest()) {
                                 // Started via startForegroundService (headset PLAY with
                                 // the process dead) and nothing to restore: the service
                                 // must still enter the foreground within the system
                                 // timeout or the app crashes — post the idle state.
-                                stopAfterUnrestorableForegroundStart()
+                                stopAfterForegroundStart(onlyIfUnrestorable = true)
                                 return START_NOT_STICKY
                             }
                             updatePlaybackState()
@@ -2202,6 +2258,7 @@ class IvsPlayerService : Service() {
                 }
             }
         }
+        satisfyForegroundStartIfNeeded(startedAsForeground)
         return START_STICKY
     }
 
@@ -2321,6 +2378,7 @@ class IvsPlayerService : Service() {
         wakeLock = null
         wifiLock = null
         prefs().unregisterOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
+        IncognitoMode.storage(this).unregisterOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
         super.onDestroy()
     }
 
@@ -2353,6 +2411,7 @@ class IvsPlayerService : Service() {
         private const val INTENT_PLAY_PAUSE = "com.xtrakick.app.IVS_PLAY_PAUSE"
         const val INTENT_RESUME_BACKGROUND_IF_LOCKED = "com.xtrakick.app.IVS_RESUME_BACKGROUND_IF_LOCKED"
         const val ACTION_STOP_PLAYBACK = "com.xtrakick.app.IVS_STOP_PLAYBACK"
+        const val EXTRA_STARTED_AS_FOREGROUND = "com.xtrakick.app.IVS_STARTED_AS_FOREGROUND"
         private const val PIP_DISMISS_HANDOFF_TTL_MS = 15_000L
 
         @Volatile

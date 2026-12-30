@@ -638,6 +638,16 @@ class MainActivity : BaseStateActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.videoLoadFailed.collectLatest { errorRes ->
+                    if (errorRes != null) {
+                        Toast.makeText(this@MainActivity, errorRes, Toast.LENGTH_LONG).show()
+                        viewModel.videoLoadFailed.value = null
+                    }
+                }
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.clip.collectLatest { clip ->
                     if (clip != null) {
                         if (!clip.id.isNullOrBlank()) {

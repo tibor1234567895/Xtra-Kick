@@ -213,17 +213,29 @@ class ChatAdapter(
     companion object {
         const val PAYLOAD_REFORMAT = "payload_reformat"
         const val DEFAULT_MESSAGE_SPACING_DP = 3
+        private const val MAX_LOCAL_MEDIA_CACHE_ENTRIES = 128
+        private const val MAX_USER_COLOR_CACHE_ENTRIES = 4096
+        private const val MAX_REPLY_PREVIEW_KEY_ENTRIES = 512
+
+        private fun <V> boundedMap(maxEntries: Int, accessOrder: Boolean): HashMap<String, V> =
+            object : LinkedHashMap<String, V>(16, 0.75f, accessOrder) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, V>?): Boolean =
+                    size > maxEntries
+            }
+
+        private fun boundedKeySet(maxEntries: Int): MutableSet<String> =
+            java.util.Collections.newSetFromMap(boundedMap<Boolean>(maxEntries, accessOrder = false))
     }
 
     private var selectedMessage: ChatMessage? = null
     private val random = Random()
-    private val userColors = HashMap<String, Int>()
-    private val savedColors = HashMap<String, Int>()
-    private val savedLocalChatEmotes = mutableMapOf<String, ByteArray>()
-    private val savedLocalBadges = mutableMapOf<String, ByteArray>()
-    private val savedLocalEmotes = mutableMapOf<String, ByteArray>()
-    private val expandedReplyPreviewKeys = mutableSetOf<String>()
-    private val truncatableReplyPreviewKeys = mutableSetOf<String>()
+    private val userColors = boundedMap<Int>(MAX_USER_COLOR_CACHE_ENTRIES, accessOrder = false)
+    private val savedColors = boundedMap<Int>(MAX_USER_COLOR_CACHE_ENTRIES, accessOrder = false)
+    private val savedLocalChatEmotes = boundedMap<ByteArray>(MAX_LOCAL_MEDIA_CACHE_ENTRIES, accessOrder = true)
+    private val savedLocalBadges = boundedMap<ByteArray>(MAX_LOCAL_MEDIA_CACHE_ENTRIES, accessOrder = true)
+    private val savedLocalEmotes = boundedMap<ByteArray>(MAX_LOCAL_MEDIA_CACHE_ENTRIES, accessOrder = true)
+    private val expandedReplyPreviewKeys = boundedKeySet(MAX_REPLY_PREVIEW_KEY_ENTRIES)
+    private val truncatableReplyPreviewKeys = boundedKeySet(MAX_REPLY_PREVIEW_KEY_ENTRIES)
     private var renderGeneration = 0L
 
     data class LiveSettings(
@@ -705,6 +717,11 @@ class ChatAdapter(
             ChatAdapterUtils.clearImageBinding(textView)
             if (animateGifs) ChatAdapterUtils.stopSpanAnimations(textView.text)
         }
+        synchronized(savedLocalChatEmotes) { savedLocalChatEmotes.clear() }
+        synchronized(savedLocalBadges) { savedLocalBadges.clear() }
+        synchronized(savedLocalEmotes) { savedLocalEmotes.clear() }
+        expandedReplyPreviewKeys.clear()
+        truncatableReplyPreviewKeys.clear()
         super.onDetachedFromRecyclerView(recyclerView)
     }
 

@@ -77,6 +77,8 @@ class BookmarksFragment : BaseNetworkFragment(), Scrollable, Sortable, Bookmarks
                 gameId = it.gameId,
                 gameSlug = it.gameSlug,
                 gameName = it.gameName,
+                vodId = it.vodId,
+                videoUuid = it.uuid,
             ).show(childFragmentManager, null)
         }, {
             viewModel.vodIgnoreUser(it)

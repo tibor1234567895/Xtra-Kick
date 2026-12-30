@@ -26,6 +26,7 @@ import com.xtrakick.app.ui.main.KickDailyRewardDialog
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.ui.search.SearchPagerFragmentDirections
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.IncognitoMode
 import com.xtrakick.app.util.getAlertDialogBuilder
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.reduceDragSensitivity
@@ -40,7 +41,7 @@ import com.xtrakick.app.ui.notifications.NotificationChannelsFragmentDirections
 import android.graphics.Color
 import androidx.appcompat.content.res.AppCompatResources
 import com.google.android.material.color.MaterialColors
-import com.xtrakick.app.repository.KickRewardsPolicy
+import com.xtrakick.app.ui.main.KickRewardsUiUtils
 import com.xtrakick.app.repository.KickRewardsRepository
 import com.xtrakick.app.repository.LocalFollowChannelRepository
 import com.xtrakick.app.ui.common.observeSortPage
@@ -167,12 +168,12 @@ class FollowPagerFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
                 findNavController().navigate(NotificationChannelsFragmentDirections.actionGlobalNotificationChannelsFragment())
             }
 
-            val isRewardsEnabled = requireContext().prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true)
             toolbar.menu.findItem(R.id.login).title = if (isLoggedIn) getString(R.string.log_out) else getString(R.string.log_in)
             toolbar.menu.findItem(R.id.importKickFollowed)?.isVisible = isLoggedIn
             updateDailyRewardMenuButton()
             viewLifecycleOwner.lifecycleScope.launch {
                 viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    launch { IncognitoMode.until.collect { updateDailyRewardMenuButton() } }
                     rewardsRepository.dailyChallengesFlow.collect {
                         updateDailyRewardMenuButton()
                     }
@@ -359,22 +360,8 @@ class FollowPagerFragment : Fragment(), Scrollable, FragmentHost, KickFollowImpo
     }
 
     private fun updateDailyRewardMenuButton() {
-        val b = _binding ?: return
-        val context = context ?: return
-        val isLoggedIn = AuthStateHelper.isKickLoggedIn(context)
-        val isRewardsEnabled = context.prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true)
-        val menuItem = b.toolbar.menu.findItem(R.id.dailyReward) ?: return
-        menuItem.isVisible = isLoggedIn && isRewardsEnabled
-        if (!menuItem.isVisible) return
-
-        val isClaimable = KickRewardsPolicy.hasClaimableChallenge(rewardsRepository.dailyChallengesFlow.value)
-        if (isClaimable) {
-            menuItem.setIcon(R.drawable.baseline_card_giftcard_claimable_24)
-            menuItem.iconTintList = null
-        } else {
-            menuItem.setIcon(R.drawable.baseline_card_giftcard_black_24)
-            menuItem.iconTintList = MaterialColors.getColorStateListOrNull(context, androidx.appcompat.R.attr.colorControlNormal)
-        }
+        val item = _binding?.toolbar?.menu?.findItem(R.id.dailyReward) ?: return
+        KickRewardsUiUtils.updateDailyRewardMenu(requireContext(), item, rewardsRepository.dailyChallengesFlow.value)
     }
 
     override fun onDestroyView() {

@@ -256,6 +256,13 @@ class KickLinkRouterTest {
         // Fragment-based host spoofing
         assertNull(KickLinkRouter.parse("https://evil.com#/@kick.com/buddha"))
 
+        // Non-HTTP colon schemes without "://"
+        assertNull(KickLinkRouter.parse("mailto:user@kick.com/buddha"))
+        assertNull(KickLinkRouter.parse("tel:1@kick.com/buddha"))
+
+        // Invalid ?clip= parameter must not fall through to KickLink.User
+        assertNull(KickLinkRouter.parse("https://kick.com/buddha?clip=bad%2Fclip"))
+
         // Control characters in identifier
         val linkControl = KickLinkRouter.parse("https://kick.com/buddha\nlogin")
         assertNull(linkControl)

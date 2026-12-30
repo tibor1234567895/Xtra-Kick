@@ -262,13 +262,19 @@ class LoginActivity : BaseStateActivity() {
             return false
         }
         val state = uri.getQueryParameter("state")
-        val expectedState = tokenPrefs().getString(AppConstants.KICK_AUTH_STATE, null)
+        val prefs = tokenPrefs()
+        val expectedState = prefs.getString(AppConstants.KICK_AUTH_STATE, null)
         if (state.isNullOrBlank() || expectedState.isNullOrBlank() || state != expectedState) {
             Toast.makeText(this, R.string.login_expired, Toast.LENGTH_LONG).show()
             finish()
             return true
         }
         callbackHandled = true
+        val verifier = prefs.getString(AppConstants.KICK_PKCE_VERIFIER, null)
+        prefs.edit {
+            remove(AppConstants.KICK_AUTH_STATE)
+            remove(AppConstants.KICK_PKCE_VERIFIER)
+        }
 
         val error = uri.getQueryParameter("error")
         if (!error.isNullOrBlank()) {
@@ -283,7 +289,6 @@ class LoginActivity : BaseStateActivity() {
         }
 
         val code = uri.getQueryParameter("code")
-        val verifier = tokenPrefs().getString(AppConstants.KICK_PKCE_VERIFIER, null)
 
         if (code.isNullOrBlank() || verifier.isNullOrBlank()) {
             Toast.makeText(this, R.string.login_expired, Toast.LENGTH_LONG).show()

@@ -4,6 +4,7 @@ import android.app.Application
 import android.database.sqlite.SQLiteDatabase
 import com.xtrakick.app.di.DatabaseModule
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.IncognitoMode
 import com.xtrakick.app.util.prefs
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -22,6 +23,19 @@ class SettingsBackupRestoreTest {
     private val database = DatabaseModule().buildDatabase(context, "database")
 
     @After fun cleanup() { database.close() }
+
+    @Test
+    fun backupCannotTransferOrOverrideLocalPause() {
+        val prefs = context.prefs()
+        IncognitoMode.storage(context).edit().putLong(IncognitoMode.KEY, IncognitoMode.MANUAL).apply()
+        prefs.edit().putString("old", "value").apply()
+        val output = ByteArrayOutputStream()
+        SettingsBackupRestore.writePreferences(prefs.all, output)
+        assertFalse(output.toString("UTF-8").contains(IncognitoMode.KEY))
+        SettingsBackupRestore.replacePreferences(prefs, mapOf(IncognitoMode.KEY to "invalid"))
+        assertEquals(IncognitoMode.MANUAL, IncognitoMode.storage(context).getLong(IncognitoMode.KEY, 0L))
+        assertFalse(prefs.contains("old"))
+    }
 
     private fun stagedDatabase(marker: String): File {
         val file = File.createTempFile("restore-test", ".db", context.cacheDir)
@@ -134,5 +148,38 @@ class SettingsBackupRestoreTest {
         val target = File(context.cacheDir, "atomic-original").apply { writeText("original") }
         assertThrows(Exception::class.java) { SettingsBackupRestore.replaceDatabase(target, File(context.cacheDir, "does-not-exist")) }
         assertEquals("original", target.readText())
+    }
+
+    @Test fun backupExcludesDeviceBoundKeysPreservesLocalSeedAndCleansSafetyDir() {
+        val prefs = context.prefs()
+        prefs.edit().clear()
+            .putString(AppConstants.USAGE_PING_SEED, "local-seed")
+            .putInt(AppConstants.USAGE_SESSIONS_UNREPORTED, 7)
+            .putString("pending_install_confirmation", "42|intent:#Intent;end")
+            .putString(AppConstants.ACTIVE_LIVE_CHANNEL_LOGIN, "streamer")
+            .putString("theme_choice", "dark")
+            .commit()
+
+        val exported = ByteArrayOutputStream()
+        SettingsBackupRestore.writePreferences(prefs.all, exported)
+        assertEquals(mapOf("theme_choice" to "dark"), SettingsBackupRestore.readPreferences(exported.toByteArray().inputStream()))
+
+        SettingsBackupRestore.apply(
+            context, database, prefs,
+            mapOf(
+                AppConstants.PROXY_PASSWORD to "bad",
+                AppConstants.USAGE_PING_SEED to "foreign",
+                "pending_install_confirmation" to "99|intent:#Intent;end",
+                AppConstants.ACTIVE_LIVE_CHANNEL_LOGIN to "other",
+                "theme_choice" to "amoled",
+            ),
+            stagedDatabase("restored"),
+        ) {}
+        assertNull(prefs.getString(AppConstants.PROXY_PASSWORD, null))
+        assertEquals("local-seed", prefs.getString(AppConstants.USAGE_PING_SEED, null))
+        assertNull(prefs.getString("pending_install_confirmation", null))
+        assertNull(prefs.getString(AppConstants.ACTIVE_LIVE_CHANNEL_LOGIN, null))
+        assertEquals("amoled", prefs.getString("theme_choice", null))
+        assertFalse(File(context.filesDir, "backup-before-restore").exists())
     }
 }

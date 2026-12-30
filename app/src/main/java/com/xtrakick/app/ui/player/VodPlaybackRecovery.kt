@@ -21,16 +21,21 @@ internal class VodLoadErrorHandlingPolicy : DefaultLoadErrorHandlingPolicy() {
     private fun firstSegmentFailure(info: LoadErrorHandlingPolicy.LoadErrorInfo) =
         info.mediaLoadData.dataType == C.DATA_TYPE_MEDIA && info.errorCount == 1
 
+    private fun isRecoverableVodHttpError(info: LoadErrorHandlingPolicy.LoadErrorInfo): Boolean {
+        val code = Media3ErrorUtils.httpResponseCode(info.exception)
+        return code == 403 || code == 404
+    }
+
     override fun getFallbackSelectionFor(
         fallbackOptions: LoadErrorHandlingPolicy.FallbackOptions,
         loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
     ): LoadErrorHandlingPolicy.FallbackSelection? {
-        if (firstSegmentFailure(loadErrorInfo) && Media3ErrorUtils.httpResponseCode(loadErrorInfo.exception) == 403) return null
+        if (firstSegmentFailure(loadErrorInfo) && isRecoverableVodHttpError(loadErrorInfo)) return null
         return super.getFallbackSelectionFor(fallbackOptions, loadErrorInfo)
     }
 
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-        if (Media3ErrorUtils.httpResponseCode(loadErrorInfo.exception) != 403) return super.getRetryDelayMsFor(loadErrorInfo)
+        if (!isRecoverableVodHttpError(loadErrorInfo)) return super.getRetryDelayMsFor(loadErrorInfo)
         return if (firstSegmentFailure(loadErrorInfo)) 0L else C.TIME_UNSET
     }
 }
@@ -53,11 +58,13 @@ internal class VodPlaybackRecovery(
     private val scope: CoroutineScope,
     private val resolve: suspend () -> String?,
     private val reload: (String) -> Unit,
+    private val onGiveUp: () -> Unit = {},
 ) {
     private var request: Job? = null
     private var retryReset: Job? = null
     private var cachedUrl: String? = null
     private var retried = false
+    private var reopenOnFailure = true
     var recovering = false
         private set
 
@@ -67,11 +74,16 @@ internal class VodPlaybackRecovery(
         if (cached == null || isVodUrlStale(cached)) refresh(url)
     }
 
-    fun recover(url: String, userInitiated: Boolean = false): Boolean {
+    fun recover(
+        url: String,
+        userInitiated: Boolean = false,
+        reopenOriginalOnFailure: Boolean = true,
+    ): Boolean {
         if (recovering) return true
         if (retried && !userInitiated) return false
         retried = true
         recovering = true
+        reopenOnFailure = reopenOriginalOnFailure
         refresh(url)
         return true
     }
@@ -92,8 +104,13 @@ internal class VodPlaybackRecovery(
             if (recovering) {
                 recovering = false
                 cachedUrl = null
-                // A failed lookup can still be a transient CDN denial. Reopen the master once.
-                reload(fresh ?: url)
+                // Reopen original URL on transient 403s, but stop and notify caller on terminal 404s when refresh yields null.
+                val target = fresh ?: url.takeIf { reopenOnFailure }
+                if (target != null) {
+                    reload(target)
+                } else {
+                    onGiveUp()
+                }
             } else {
                 cachedUrl = fresh
             }

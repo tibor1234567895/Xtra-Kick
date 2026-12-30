@@ -171,6 +171,37 @@ class MultiPovIvsPlaybackControllerTest {
     }
 
     @Test
+    fun detachSurfaceReleasesRetainedTextureOwnedByController() {
+        val controller = createController()
+        val fake = FakeIvsPlayer(Player.State.PLAYING)
+        var releaseCount = 0
+        val retainedSt = object : SurfaceTexture(0) {
+            override fun release() {
+                releaseCount++
+                super.release()
+            }
+        }
+        val surface = Surface(retainedSt)
+        try {
+            ReflectionHelpers.getField<MutableMap<String, Player>>(controller, "players")["slot"] = fake.proxy
+            ReflectionHelpers.getField<MutableMap<String, Surface>>(controller, "ivsSurfaces")["slot"] = surface
+            ReflectionHelpers.getField<MutableMap<String, SurfaceTexture>>(controller, "surfaceTextures")["slot"] = retainedSt
+            val textureView = object : TextureView(RuntimeEnvironment.getApplication()) {
+                override fun isAvailable(): Boolean = true
+                override fun getSurfaceTexture(): SurfaceTexture = retainedSt
+                override fun isAttachedToWindow(): Boolean = true
+            }
+            controller.attachSurface("slot", textureView)
+            assertFalse(textureView.surfaceTextureListener!!.onSurfaceTextureDestroyed(retainedSt))
+            controller.detachSurface("slot")
+            assertEquals(1, releaseCount)
+        } finally {
+            surface.release()
+            if (releaseCount == 0) retainedSt.release()
+        }
+    }
+
+    @Test
     fun hasActivePlaybackAcceptsPlayingAndRequestedBufferingOrReady() {
         val controller = createController()
         val fake = FakeIvsPlayer(Player.State.IDLE)
@@ -424,6 +455,36 @@ class MultiPovIvsPlaybackControllerTest {
         controller.setAdaptiveMaxHeight(null)
         assertNull(focused.qualityCaps.last())
         assertNull(secondary.qualityCaps.last())
+    }
+
+    @Test
+    fun nonRetainedSurfaceTextureDestructionClearsTrackedTextureAndSurface() {
+        val controller = createController()
+        val fake = FakeIvsPlayer(Player.State.PLAYING)
+        val oldSt = SurfaceTexture(0)
+        val oldSurface = Surface(oldSt)
+        try {
+            val players = ReflectionHelpers.getField<MutableMap<String, Player>>(controller, "players")
+            val surfaceTextures = ReflectionHelpers.getField<MutableMap<String, SurfaceTexture>>(controller, "surfaceTextures")
+            val ivsSurfaces = ReflectionHelpers.getField<MutableMap<String, Surface>>(controller, "ivsSurfaces")
+            players["slot"] = fake.proxy
+            surfaceTextures["slot"] = oldSt
+            ivsSurfaces["slot"] = oldSurface
+
+            val oldView = TextureView(RuntimeEnvironment.getApplication())
+            val newView = TextureView(RuntimeEnvironment.getApplication())
+            controller.attachSurface("slot", oldView)
+            val oldListener = oldView.surfaceTextureListener!!
+            controller.attachSurface("slot", newView)
+
+            val frameworkShouldRelease = oldListener.onSurfaceTextureDestroyed(oldSt)
+            assertTrue(frameworkShouldRelease)
+            assertNull(surfaceTextures["slot"])
+            assertNull(ivsSurfaces["slot"])
+        } finally {
+            oldSurface.release()
+            oldSt.release()
+        }
     }
 
     private fun quality(height: Int, bitrate: Int): Quality =

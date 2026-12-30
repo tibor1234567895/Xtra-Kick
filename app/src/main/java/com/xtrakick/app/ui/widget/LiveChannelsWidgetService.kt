@@ -83,8 +83,9 @@ class LiveChannelsRemoteViewsFactory(
 
     override fun onDataSetChanged() {
         val force = LiveChannelsWidgetProvider.consumeRefreshRequest(appWidgetId)
+        val dataRefreshRequested = LiveChannelsWidgetProvider.consumeDataRefreshRequest(appWidgetId)
         val isAvatarReload = avatarReloadPending.getAndSet(false)
-        if (!force && isAvatarReload) return
+        if (!force && !dataRefreshRequested && isAvatarReload) return
         val result = runCatching {
             runBlocking {
                 withTimeout(15_000L) { repository.loadLiveFollowed(forceRefresh = force) }
@@ -197,7 +198,7 @@ class LiveChannelsRemoteViewsFactory(
                             avatarRefreshJob = avatarScope.launch {
                                 delay(250L)
                                 avatarReloadPending.set(true)
-                                LiveChannelsWidgetProvider.notifyDataChanged(context)
+                                LiveChannelsWidgetProvider.notifyAvatarChanged(context, appWidgetId)
                             }
                         }
                     }

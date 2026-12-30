@@ -355,6 +355,7 @@ object AppConstants {
     const val UPDATE_LAST_FORCED_CHECK_TIMESTAMP = "update_last_forced_check_timestamp"
     const val UPDATE_USE_BROWSER = "update_use_browser"
     const val LIVE_NOTIFICATIONS_ENABLED = "live_notifications_enabled"
+    const val COMMUNITY_VODS = "community_vods"
     const val LIVE_NOTIFICATIONS_POLLING_BACKUP = "live_notifications_polling_backup"
     const val LIVE_NOTIFICATIONS_LAST_SUCCESS = "live_notifications_last_success"
     const val BATTERY_OPT_PROMPT_SHOWN = "battery_opt_prompt_shown"

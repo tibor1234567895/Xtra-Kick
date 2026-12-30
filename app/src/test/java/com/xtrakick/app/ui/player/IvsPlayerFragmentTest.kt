@@ -2,6 +2,7 @@ package com.xtrakick.app.ui.player
 
 import android.app.Application
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.media.MediaMetadata
@@ -43,6 +44,7 @@ import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -50,6 +52,7 @@ import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
@@ -1496,6 +1499,49 @@ class IvsPlayerFragmentTest {
         } finally {
             scope.cancel()
             db.close()
+        }
+    }
+
+    @Test
+    fun ivsServiceForegroundStartPromotesAndDefersStop() {
+        val (service, database) = createTestIvsPlayerService()
+        try {
+            ReflectionHelpers.setField(service, "applicationHandler", Handler(Looper.getMainLooper()))
+            val shadowService = Shadows.shadowOf(service)
+            val mediaIntent = Intent(RuntimeEnvironment.getApplication(), IvsPlayerService::class.java).apply {
+                action = Intent.ACTION_MEDIA_BUTTON
+                putExtra(IvsPlayerService.EXTRA_STARTED_AS_FOREGROUND, true)
+            }
+            service.onStartCommand(mediaIntent, 0, 1)
+            assertNotNull(shadowService.lastForegroundNotification)
+            assertFalse(shadowService.isStoppedBySelf)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(shadowService.isStoppedBySelf)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun ivsServiceForegroundStopPlaybackStopsActiveSessionAfterCommittingForeground() {
+        val (service, database) = createTestIvsPlayerService()
+        try {
+            ReflectionHelpers.setField(service, "applicationHandler", Handler(Looper.getMainLooper()))
+            ReflectionHelpers.setField(service, "currentUrl", "https://example.test/live.m3u8")
+            ReflectionHelpers.setField(service, "playbackRequested", true)
+            val shadowService = Shadows.shadowOf(service)
+            val stopIntent = Intent(RuntimeEnvironment.getApplication(), IvsPlayerService::class.java).apply {
+                action = IvsPlayerService.ACTION_STOP_PLAYBACK
+                putExtra(IvsPlayerService.EXTRA_STARTED_AS_FOREGROUND, true)
+            }
+            service.onStartCommand(stopIntent, 0, 1)
+            assertNotNull(shadowService.lastForegroundNotification)
+            assertFalse(shadowService.isStoppedBySelf)
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(shadowService.isStoppedBySelf)
+            assertNull(service.currentUrl)
+        } finally {
+            database.close()
         }
     }
 }

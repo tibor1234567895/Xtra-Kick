@@ -65,4 +65,12 @@ class KickOfficialApiClientTest {
             }
         }
     }
+
+    @Test
+    fun `dynamic path IDs reject traversal and query injection`() {
+        for (bad in listOf("", "..", "../events/subscriptions", "id?foo=bar", "a/b")) {
+            assertThrows(IllegalArgumentException::class.java) { runBlocking { client.deleteChatMessage("token", bad) } }
+            assertThrows(IllegalArgumentException::class.java) { runBlocking { client.deleteChannelReward("token", bad) } }
+        }
+    }
 }

@@ -17,6 +17,7 @@ import com.xtrakick.app.db.SavedFiltersDao
 import com.xtrakick.app.db.ShownNotificationsDao
 import com.xtrakick.app.db.SortChannelDao
 import com.xtrakick.app.db.SortGameDao
+import com.xtrakick.app.db.SubVodUrlDao
 import com.xtrakick.app.db.VideoPositionsDao
 import com.xtrakick.app.db.VideosDao
 import com.xtrakick.app.db.VodBookmarkIgnoredUsersDao
@@ -89,6 +90,9 @@ class DatabaseModule {
 
     @Provides
     fun providesRecentSearchDao(database: AppDatabase): RecentSearchDao = database.recentSearchDao()
+
+    @Provides
+    fun providesSubVodUrlDao(database: AppDatabase): SubVodUrlDao = database.subVodUrls()
 
     @Singleton
     @Provides
@@ -355,8 +359,26 @@ class DatabaseModule {
                         db.execSQL("CREATE TABLE IF NOT EXISTS `pending_kick_follows` (`accountId` TEXT NOT NULL, `login` TEXT NOT NULL, `channelId` TEXT NOT NULL, `name` TEXT, `logo` TEXT, `following` INTEGER NOT NULL, `previousSourceMask` INTEGER NOT NULL, `revision` TEXT NOT NULL, `attempts` INTEGER NOT NULL, `failed` INTEGER NOT NULL, PRIMARY KEY(`accountId`, `login`))")
                     }
                 },
+                object : Migration(42, 43) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE IF NOT EXISTS `sub_vod_urls` (`videoId` TEXT NOT NULL, `url` TEXT NOT NULL, `expiresAt` INTEGER NOT NULL, `expiresInSec` INTEGER NOT NULL, `fetchedAtMs` INTEGER NOT NULL, `localExpiresAtMs` INTEGER NOT NULL, `source` TEXT NOT NULL, PRIMARY KEY(`videoId`))")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS `index_sub_vod_urls_localExpiresAtMs` ON `sub_vod_urls` (`localExpiresAtMs`)")
+                    }
+                },
+                object : Migration(43, 44) {
+                    override fun migrate(db: SupportSQLiteDatabase) {
+                        // Early v43 builds indexed server expiry instead of storing local expiry.
+                        db.query("SELECT * FROM sub_vod_urls LIMIT 0").use {
+                            if (it.getColumnIndex("localExpiresAtMs") >= 0) return
+                        }
+                        db.execSQL("ALTER TABLE sub_vod_urls ADD COLUMN localExpiresAtMs INTEGER NOT NULL DEFAULT 0")
+                        db.execSQL("UPDATE sub_vod_urls SET localExpiresAtMs = fetchedAtMs + expiresInSec * 1000")
+                        db.execSQL("DROP INDEX IF EXISTS index_sub_vod_urls_expiresAt")
+                        db.execSQL("CREATE INDEX index_sub_vod_urls_localExpiresAtMs ON sub_vod_urls(localExpiresAtMs)")
+                    }
+                },
             )
-            // Migrations only cover 9->38, and schemas/ still holds snapshots for 1, 2 and 8.
+            // Migrations start at version 9, and schemas/ still holds snapshots for 1, 2 and 8.
             // A database at any of those versions would throw on first open. No installed base
             // can actually be there (the applicationId has never matched upstream), so wipe
             // rather than crash.

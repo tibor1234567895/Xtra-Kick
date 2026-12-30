@@ -177,7 +177,9 @@ class DownloadViewModel @Inject constructor(
         playerType: String?,
         supportedCodecs: String?,
         skipAccessToken: Int,
-        enableIntegrity: Boolean
+        enableIntegrity: Boolean,
+        vodId: String? = null,
+        videoUuid: String? = null,
     ) {
         if (_qualities.value != null) return
         if (!qualities.isNullOrEmpty()) {
@@ -190,7 +192,7 @@ class DownloadViewModel @Inject constructor(
                     _qualities.value = buildPreviewQualities(animatedPreviewUrl, videoType)
                     return@launch
                 }
-                val url = kickRepository.getVodDownloadUrl(videoId, channelLogin, channelId)
+                val url = kickRepository.getVodDownloadUrl(videoId, channelLogin, channelId, vodId, videoUuid)
                 if (!url.isNullOrBlank()) {
                     val playlist = runCatching {
                         playerRepository.loadTextFromUrl(networkLibrary, url)

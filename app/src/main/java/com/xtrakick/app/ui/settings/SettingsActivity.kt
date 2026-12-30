@@ -714,6 +714,17 @@ class SettingsActivity : BaseStateActivity() {
             requireContext().playerDefaultQuality(cellular = false)
             requireContext().playerDefaultQuality(cellular = true)
             setPreferencesFromResource(R.xml.player_overview_preferences, rootKey)
+            findPreference<Preference>("community_vod_section")?.apply {
+                isVisible = requireContext().settingAvailable(key)
+            }
+            findPreference<Preference>("community_vod_help")?.setOnPreferenceClickListener {
+                requireActivity().getAlertDialogBuilder()
+                    .setTitle(R.string.subvod_title)
+                    .setMessage(R.string.subvod_explanation)
+                    .setPositiveButton(android.R.string.ok, null)
+                    .show()
+                true
+            }
             val changeListener = Preference.OnPreferenceChangeListener { _, _ ->
                 (requireActivity() as? SettingsActivity)?.setResult()
                 true
@@ -1228,8 +1239,18 @@ class SettingsActivity : BaseStateActivity() {
                 true
             }
             latencyEditKeys.forEach { key ->
-                findPreference<EditTextPreference>(key)?.onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, _ ->
-                    true
+                findPreference<EditTextPreference>(key)?.apply {
+                    setOnBindEditTextListener { editText ->
+                        editText.inputType = if (key == AppConstants.PLAYER_LIVE_MIN_SPEED || key == AppConstants.PLAYER_LIVE_MAX_SPEED) {
+                            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                        } else {
+                            InputType.TYPE_CLASS_NUMBER
+                        }
+                        editText.setSelection(editText.text.length)
+                    }
+                    onPreferenceChangeListener = Preference.OnPreferenceChangeListener { _, newValue ->
+                        LiveLatencySettings.isValidPreferenceValue(key, newValue?.toString())
+                    }
                 }
             }
         }

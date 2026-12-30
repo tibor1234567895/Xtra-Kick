@@ -1445,4 +1445,20 @@ Bunlar, dosyaları saklayarak sildiğiniz indirmelerdir. Android bu klasörü do
     <string name="scrolling_play">Ne hareketti!</string>
     <string name="scrolling_hello">Herkese merhaba!</string>
     <string name="scrolling_go">Hadi bakalım!</string>
+    <string name="sub_vod_unavailable">Bu VOD kullanılamıyor.</string>
+    <string name="subvod_title">Abonelere özel VOD’lar</string>
+    <string name="subvod_toggle">Oynatmayı etkinleştir</string>
+    <string name="subvod_summary">Kaydedilmiş bir tekrar varsa abonelere özel VOD’ları oynat.</string>
+    <string name="subvod_help">Nasıl çalışır</string>
+    <string name="subvod_explanation">Bir tekrar mevcut olduğunda abonelere özel VOD’ları oynatır.\n\n• <b>Otomatik kayıt:</b> Bazı kanallar otomatik olarak kaydedilir.\n\n• <b>Canlı kayıt:</b> Diğer yayınlar, birisi bu ayar açıkken canlı izlediğinde kullanılabilir hale gelir.\n\n• <b>Hesap gerekmez:</b> Kick hesabın asla kullanılmaz ve Gizli mod canlı kaydı duraklatır.\n\n• <b>Kullanılabilirlik:</b> Yayın canlıyken kaydedilmediyse, süresi dolduysa veya yayıncı tarafından silindiyse VOD oynatılamaz.</string>
+    <string name="incognito_mode">Gizli mod</string>
+    <string name="incognito_hint">İzleme etkinliğini Kick’e bildirmeyi duraklat.</string>
+    <string name="incognito_paused">İzleme takibi duraklatıldı.</string>
+    <string name="incognito_off">Kapalı</string>
+    <string name="incognito_half_hour">30 dakika</string>
+    <string name="incognito_hour">1 saat</string>
+    <string name="incognito_four_hours">4 saat</string>
+    <string name="incognito_manual">Kapatana kadar</string>
+    <string name="incognito_remaining">%d dk. kaldı</string>
+    <string name="incognito_ended">Gizli mod sona erdi</string>
 </resources>

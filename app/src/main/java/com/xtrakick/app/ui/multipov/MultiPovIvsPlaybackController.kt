@@ -21,8 +21,11 @@ import com.amazonaws.ivs.player.Player
 import com.amazonaws.ivs.player.PlayerException
 import com.amazonaws.ivs.player.Quality
 import com.xtrakick.app.ui.player.KickLivePlayback
+import com.xtrakick.app.ui.player.createVoiceCompressorDynamicsProcessing
 import com.xtrakick.app.util.AppConstants as AppC
 import com.xtrakick.app.util.DiagnosticLogger
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /**
  * IVS-native MultiPOV playback: one Amazon IVS player per slot.
@@ -54,6 +57,12 @@ class MultiPovIvsPlaybackController(
      * across tile reparents (reorder/layout/immersive) so playback never
      * blanks; only freed when the slot's player/view goes away for good. */
     private val surfaceTextures = linkedMapOf<String, SurfaceTexture>()
+    /** SurfaceTextures whose release ownership transferred to this controller
+     * when onSurfaceTextureDestroyed returned false during a tile reparent. */
+    private val retainedSurfaceTextures: MutableSet<SurfaceTexture> =
+        Collections.newSetFromMap(IdentityHashMap())
+    /** Last TextureView that owned each tracked SurfaceTexture. */
+    private val surfaceTextureHosts = IdentityHashMap<SurfaceTexture, TextureView>()
     /** Output was nulled while the Surface object itself is still reusable —
      * re-hand it on next attach. */
     private val surfaceNulled = mutableSetOf<String>()
@@ -183,7 +192,10 @@ class MultiPovIvsPlaybackController(
         surfaces[key] = textureView
         if (!textureView.isAvailable) {
             surfaceTextures[key]?.let { retained ->
-                val _ = runCatching { textureView.setSurfaceTexture(retained) }
+                if (!retained.isReleased && runCatching { textureView.setSurfaceTexture(retained) }.isSuccess) {
+                    retainedSurfaceTextures.remove(retained)
+                    surfaceTextureHosts[retained] = textureView
+                }
             }
         }
         if (aspectFrame != null) {
@@ -200,8 +212,17 @@ class MultiPovIvsPlaybackController(
 
             override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
                 val retain = surfaces[key] === textureView && surfaceTextures[key] === surface
-                if (!retain) {
+                if (retain) {
+                    retainedSurfaceTextures.add(surface)
+                } else {
+                    retainedSurfaceTextures.remove(surface)
+                    surfaceTextureHosts.remove(surface)
                     detachTextureSurface(key)
+                    if (surfaceTextures[key] === surface) {
+                        surfaceTextures.remove(key)
+                        ivsSurfaces.remove(key)?.let { val _ = runCatching { it.release() } }
+                        surfaceNulled.remove(key)
+                    }
                 }
                 // Retain on reparent (reorder / layout / immersive): the player
                 // keeps decoding into the texture, so the tile never blanks.
@@ -216,12 +237,14 @@ class MultiPovIvsPlaybackController(
     }
 
     fun detachSurface(key: String) {
-        surfaces.remove(key)
+        val previousView = surfaces.remove(key)
         detachTextureSurface(key)
-        // Tile is gone for good: drop refs so the framework releases the
-        // texture when the view detaches.
+        // Tile is gone for good: release retained textures we own, while leaving
+        // live attached view textures for the framework to release on detach.
         ivsSurfaces.remove(key)?.let { val _ = runCatching { it.release() } }
-        surfaceTextures.remove(key)
+        surfaceTextures.remove(key)?.let { texture ->
+            releaseTextureIfOwned(texture, previousView)
+        }
         surfaceNulled.remove(key)
         aspectFrames.remove(key)
     }
@@ -517,27 +540,8 @@ class MultiPovIvsPlaybackController(
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.P)
     private fun reinitializeDynamicsProcessing(audioSessionId: Int) {
         releaseDynamicsProcessing()
-        val _ = runCatching {
-            dynamicsProcessing = DynamicsProcessing(0, audioSessionId, null).apply {
-                for (channelIdx in 0 until channelCount) {
-                    for (bandIdx in 0 until getMbcByChannelIndex(channelIdx).bandCount) {
-                        setMbcBandByChannelIndex(
-                            channelIdx,
-                            bandIdx,
-                            getMbcBandByChannelIndex(channelIdx, bandIdx).apply {
-                                attackTime = 0f
-                                releaseTime = 0.25f
-                                ratio = 1.6f
-                                threshold = -50f
-                                kneeWidth = 40f
-                                preGain = 0f
-                                postGain = 10f
-                            }
-                        )
-                    }
-                }
-                enabled = true
-            }
+        createVoiceCompressorDynamicsProcessing(audioSessionId, "MultiPovIvs")?.let { instance ->
+            dynamicsProcessing = instance
             dynamicsProcessingAudioSessionId = audioSessionId
         }
     }
@@ -608,12 +612,7 @@ class MultiPovIvsPlaybackController(
         }
         ivsSurfaces.remove(key)?.let { val _ = runCatching { it.release() } }
         surfaceTextures.remove(key)?.let { texture ->
-            // Retained textures are ours to free, but never under a live attached
-            // view — that one releases via the framework path at next detach.
-            val view = surfaces[key]
-            if (view == null || !view.isAttachedToWindow) {
-                val _ = runCatching { texture.release() }
-            }
+            releaseTextureIfOwned(texture, surfaces[key])
         }
         currentUrls.remove(key)
         playRequested.remove(key)
@@ -640,7 +639,11 @@ class MultiPovIvsPlaybackController(
         aspectFrames.clear()
         ivsSurfaces.values.forEach { val _ = runCatching { it.release() } }
         ivsSurfaces.clear()
+        surfaceTextures.values.forEach { releaseTextureIfOwned(it, null) }
         surfaceTextures.clear()
+        retainedSurfaceTextures.forEach { val _ = runCatching { it.release() } }
+        retainedSurfaceTextures.clear()
+        surfaceTextureHosts.clear()
         surfaceNulled.clear()
         currentUrls.clear()
         playRequested.clear()
@@ -689,6 +692,14 @@ class MultiPovIvsPlaybackController(
         }
     }
 
+    private fun releaseTextureIfOwned(texture: SurfaceTexture, fallbackView: TextureView?) {
+        val owned = retainedSurfaceTextures.remove(texture)
+        val host = surfaceTextureHosts.remove(texture) ?: fallbackView
+        if (owned || host == null || !host.isAttachedToWindow) {
+            val _ = runCatching { texture.release() }
+        }
+    }
+
     private fun attachTextureSurface(key: String, textureView: TextureView) {
         val player = players[key] ?: return
         val surfaceTexture = textureView.surfaceTexture ?: return
@@ -696,26 +707,35 @@ class MultiPovIvsPlaybackController(
         if (retained != null && retained !== surfaceTexture) {
             // Reparent re-attach: the retained texture is still live — swap it
             // back over the empty framework-created one.
-            if (runCatching { textureView.setSurfaceTexture(retained) }.isSuccess) {
+            if (!retained.isReleased && runCatching { textureView.setSurfaceTexture(retained) }.isSuccess) {
+                retainedSurfaceTextures.remove(retained)
+                surfaceTextureHosts[retained] = textureView
                 val _ = runCatching { surfaceTexture.release() }
                 reattachNulledSurface(key, player)
                 return
             }
-            // Swap refused: fall through and wire the fresh texture like new.
+            // Swap refused or texture already released: clean up if we still own it before wiring the fresh one.
+            releaseTextureIfOwned(retained, null)
         }
         if (ivsSurfaces.containsKey(key) && surfaceTextures[key] === surfaceTexture) {
+            surfaceTextureHosts[surfaceTexture] = textureView
             reattachNulledSurface(key, player)
             return
         }
         detachTextureSurface(key)
         // Superseded by a new texture: drop the old Surface object outright.
         ivsSurfaces.remove(key)?.let { val _ = runCatching { it.release() } }
-        surfaceTextures.remove(key)
+        surfaceTextures.remove(key)?.let { previous ->
+            if (previous !== retained && previous !== surfaceTexture) {
+                releaseTextureIfOwned(previous, null)
+            }
+        }
         surfaceNulled.remove(key)
         try {
             val surface = Surface(surfaceTexture)
             ivsSurfaces[key] = surface
             surfaceTextures[key] = surfaceTexture
+            surfaceTextureHosts[surfaceTexture] = textureView
             player.setSurface(surface)
         } catch (_: Exception) {
         }

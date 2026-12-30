@@ -61,6 +61,7 @@ import com.xtrakick.app.repository.KickRewardsRepository
 import com.xtrakick.app.repository.ShownNotificationsRepository
 import com.xtrakick.app.ui.main.MainActivity
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.IncognitoMode
 import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.UsagePing
@@ -482,6 +483,16 @@ class PlaybackService : MediaSessionService() {
                 player.setMediaSource(recordingMediaSource(url, player.mediaMetadata), position)
                 player.prepare()
             }
+        }, onGiveUp = {
+            savePosition()
+            if (background) {
+                pauseAllPlayersAndStopSelf()
+            } else {
+                mediaSession?.broadcastCustomCommand(
+                    SessionCommand(VOD_RECOVERY_FAILED, Bundle.EMPTY),
+                    Bundle.EMPTY,
+                )
+            }
         })
     }
 
@@ -641,14 +652,14 @@ class PlaybackService : MediaSessionService() {
             kickRepository = kickRepository,
             trustManager = trustManager,
             debugLogging = BuildConfig.DEBUG,
-            isRewardsEnabled = { prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true) },
+            isRewardsEnabled = kickRepository::isWatchTrackingEnabled,
             isPlaying = { mediaSession?.player?.isPlaying == true },
             rewardsRepository = rewardsRepository,
         )
     }
     private val rewardsPreferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == AppConstants.KICK_DAILY_REWARDS_ENABLED) {
-            watchOwner.onRewardsToggle(prefs().getBoolean(AppConstants.KICK_DAILY_REWARDS_ENABLED, true))
+        if (key == AppConstants.KICK_DAILY_REWARDS_ENABLED || key == IncognitoMode.KEY) {
+            watchOwner.onRewardsToggle(kickRepository.isWatchTrackingEnabled())
         } else if (key == AppConstants.PLAYER_AUDIO_FOCUS) {
             mediaSession?.player?.setAudioAttributes(
                 AudioAttributes.DEFAULT, prefs().getBoolean(AppConstants.PLAYER_AUDIO_FOCUS, true),
@@ -729,6 +740,7 @@ class PlaybackService : MediaSessionService() {
         super.onCreate()
         isRunning = true
         prefs().registerOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
+        IncognitoMode.storage(this).registerOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
         activeLatencyConfig = LiveLatencySettings.resolve(prefs())
         val player = ExoPlayer.Builder(this).apply {
             setLoadControl(LiveLatencySettings.toLoadControl(activeLatencyConfig))
@@ -1036,9 +1048,14 @@ class PlaybackService : MediaSessionService() {
                                 val recovery = vodRecovery
                                 if (player.playbackState == Player.STATE_IDLE && recovery?.recovering != true) {
                                     val canRefresh = recovery != null && url != null
-                                    val shouldRefresh = canRefresh && (Media3ErrorUtils.httpResponseCode(player.playerError) == 403 || isVodUrlStale(url))
+                                    val httpCode = Media3ErrorUtils.httpResponseCode(player.playerError)
+                                    val shouldRefresh = canRefresh && (httpCode == 403 || httpCode == 404 || isVodUrlStale(url))
                                     if (shouldRefresh) {
-                                        recovery.recover(url, userInitiated = true)
+                                        recovery.recover(
+                                            url,
+                                            userInitiated = true,
+                                            reopenOriginalOnFailure = httpCode != 404,
+                                        )
                                     } else {
                                         player.prepare()
                                     }
@@ -1409,9 +1426,9 @@ class PlaybackService : MediaSessionService() {
         logPlayerError(error)
         val httpCode = Media3ErrorUtils.httpResponseCode(error)
         trackPlaybackError(error)
-        if (httpCode == 403 && vodRecovery != null) {
+        if ((httpCode == 403 || httpCode == 404) && vodRecovery != null) {
             val url = player.currentMediaItem?.mediaId
-            if (url != null && vodRecovery?.recover(url) == true) return
+            if (url != null && vodRecovery?.recover(url, reopenOriginalOnFailure = httpCode != 404) == true) return
             if (background) {
                 savePosition()
                 pauseAllPlayersAndStopSelf()
@@ -1537,6 +1554,7 @@ class PlaybackService : MediaSessionService() {
             mediaSession = null
         }
         prefs().unregisterOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
+        IncognitoMode.storage(this).unregisterOnSharedPreferenceChangeListener(rewardsPreferenceChangeListener)
         super.onDestroy()
     }
 
@@ -1683,9 +1701,10 @@ class PlaybackService : MediaSessionService() {
         const val URI = "uri"
         const val VIDEO_ID = "videoId"
         const val VIDEO_ID_STRING = "videoIdString"
-    const val VOD_ID = "vodId"
-    const val KICK_VOD = "kickVod"
-    const val VOD_ERROR_HANDLED = "vodErrorHandled"
+        const val VOD_ID = "vodId"
+        const val KICK_VOD = "kickVod"
+        const val VOD_ERROR_HANDLED = "vodErrorHandled"
+        const val VOD_RECOVERY_FAILED = "vodRecoveryFailed"
         const val VIDEO_UUID = "videoUuid"
         const val VIDEO_RECORD_ID = "videoRecordId"
         const val FORCE_VIDEO_SEEK = "forceVideoSeek"

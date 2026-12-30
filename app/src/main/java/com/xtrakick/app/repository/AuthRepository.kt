@@ -56,6 +56,8 @@ class AuthRepository @Inject constructor(
 
     private val kickAuthOkHttpClient: OkHttpClient by lazy {
         okHttpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(KICK_AUTH_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .readTimeout(KICK_AUTH_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .writeTimeout(KICK_AUTH_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -239,7 +241,14 @@ class AuthRepository @Inject constructor(
     ): Pair<android.net.http.UrlResponseInfo, ByteArray> = withTimeout(KICK_AUTH_REQUEST_TIMEOUT_MS) {
         val engine = runCatching { httpEngine?.get() }.getOrNull() ?: throw IllegalStateException("HttpEngine is not available")
         suspendCancellableCoroutine { continuation ->
-            val request = engine.newUrlRequestBuilder(url, cronetExecutor, HttpEngineUtils.byteArrayUrlCallback(continuation))
+            val request = engine.newUrlRequestBuilder(
+                url,
+                cronetExecutor,
+                HttpEngineUtils.byteArrayUrlCallback(
+                    continuation = continuation,
+                    shouldFollowRedirect = { false },
+                ),
+            )
                 .apply(configure)
                 .build()
             continuation.invokeOnCancellation { request.cancel() }
@@ -253,7 +262,14 @@ class AuthRepository @Inject constructor(
         configure: org.chromium.net.UrlRequest.Builder.() -> Unit,
     ): Pair<org.chromium.net.UrlResponseInfo, ByteArray> = withTimeout(KICK_AUTH_REQUEST_TIMEOUT_MS) {
         suspendCancellableCoroutine { continuation ->
-            val request = engine.newUrlRequestBuilder(url, getByteArrayCronetCallback(continuation), cronetExecutor)
+            val request = engine.newUrlRequestBuilder(
+                url,
+                getByteArrayCronetCallback(
+                    continuation = continuation,
+                    shouldFollowRedirect = { false },
+                ),
+                cronetExecutor,
+            )
                 .apply(configure)
                 .build()
             continuation.invokeOnCancellation { request.cancel() }

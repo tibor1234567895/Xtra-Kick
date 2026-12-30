@@ -61,6 +61,31 @@
                 app:tint="?attr/colorControlNormal" />
         </LinearLayout>
 
+        <LinearLayout
+            android:id="@+id/incognitoMenu"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="?attr/selectableItemBackground"
+            android:focusable="true"
+            android:minHeight="48dp"
+            android:orientation="vertical"
+            android:paddingVertical="6dp">
+
+            <TextView
+                android:id="@+id/incognitoStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textAppearance="?attr/textAppearanceTitleSmall"
+                app:drawableEndCompat="@drawable/ic_incognito_dropdown"
+                app:drawableTint="?attr/colorControlNormal" />
+
+            <TextView
+                android:id="@+id/incognitoHint"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textAppearance="?attr/textAppearanceBodySmall" />
+        </LinearLayout>
+
         <!-- Active Period Container (e.g. "Event ends 01 Nov, 01:00 UTC") -->
         <LinearLayout
             android:id="@+id/activePeriodContainer"

@@ -24,6 +24,7 @@ class Stream(
     var tags: List<String>? = null,
     val user: User? = null,
     var eventTitle: String? = null,
+    val vodId: String? = null,
 ) : Parcelable {
 
     val thumbnail: String?

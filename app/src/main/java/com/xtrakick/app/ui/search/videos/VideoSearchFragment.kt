@@ -65,6 +65,8 @@ class VideoSearchFragment : PagedListFragment(), Searchable, Scrollable {
                 gameId = it.gameId,
                 gameSlug = it.gameSlug,
                 gameName = it.gameName,
+                vodId = it.vodId,
+                videoUuid = it.uuid,
             ).show(childFragmentManager, null)
         }, {
             viewModel.saveBookmark(

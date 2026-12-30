@@ -15,6 +15,7 @@ import android.graphics.drawable.Animatable
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.LayoutInflater
 import android.view.View
@@ -32,7 +33,10 @@ import androidx.core.content.edit
 import androidx.core.view.doOnNextLayout
 import androidx.core.view.isVisible
 import androidx.fragment.app.FragmentManager
+import androidx.appcompat.widget.PopupMenu
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -73,6 +77,7 @@ import com.xtrakick.app.model.kick.KickRewardsParsing
 import com.xtrakick.app.repository.KickRewardsPolicy
 import com.xtrakick.app.repository.KickRewardsRepository
 import com.xtrakick.app.util.AppConstants
+import com.xtrakick.app.util.IncognitoMode
 import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.ReelStripBuilder
 import com.xtrakick.app.util.RouletteAnimationAssets
@@ -86,6 +91,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -119,6 +125,7 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
         get() = challenges.firstOrNull { it.id == selectedChallengeId } ?: challenges.firstOrNull()
     private var lastKnownStreak: Long? = null
     private var shareCardUrl: String? = null
+    private var showingWatchInstruction = false
     private var pollJob: Job? = null
     private var refreshGeneration = 0L
     private var isClaiming = false
@@ -158,6 +165,26 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
         super.onViewCreated(view, savedInstanceState)
         (view.parent as? View)?.setBackgroundColor(Color.TRANSPARENT)
         binding.closeButton.setOnClickListener { dismiss() }
+        binding.incognitoMenu.setOnClickListener { showIncognitoMenu(it) }
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                IncognitoMode.until.collectLatest { end ->
+                    while (true) {
+                        val remaining = end - SystemClock.elapsedRealtime()
+                        if (showingWatchInstruction) binding.statusText.isVisible = remaining <= 0
+                        val status = when {
+                            end == IncognitoMode.MANUAL -> getString(R.string.incognito_manual)
+                            remaining <= 0 -> getString(R.string.incognito_off)
+                            else -> getString(R.string.incognito_remaining, (remaining + 59_999) / 60_000)
+                        }
+                        binding.incognitoStatus.text = getString(R.string.incognito_mode) + " · " + status
+                        binding.incognitoHint.setText(if (remaining > 0) R.string.incognito_paused else R.string.incognito_hint)
+                        if (remaining <= 0 || end == IncognitoMode.MANUAL) break
+                        delay((remaining - 1) % 60_000 + 1)
+                    }
+                }
+            }
+        }
         binding.claimButton.setOnClickListener { claimReward() }
         binding.shareButton.setOnClickListener { shareReward() }
         binding.navDropsButton.setOnClickListener {
@@ -205,6 +232,26 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
                 }
             }
         })
+    }
+
+    private fun showIncognitoMenu(anchor: View) {
+        val popup = PopupMenu(anchor.context, anchor)
+        fun option(label: Int, minutes: Int) {
+            popup.menu.add(label).setOnMenuItemClickListener {
+                when (minutes) {
+                    0 -> IncognitoMode.setUntil(anchor.context, 0L)
+                    -1 -> IncognitoMode.setUntil(anchor.context, IncognitoMode.MANUAL)
+                    else -> IncognitoMode.pauseFor(anchor.context, minutes)
+                }
+                true
+            }
+        }
+        option(R.string.incognito_off, 0)
+        option(R.string.incognito_half_hour, 30)
+        option(R.string.incognito_hour, 60)
+        option(R.string.incognito_four_hours, 240)
+        option(R.string.incognito_manual, -1)
+        popup.show()
     }
 
     override fun onStart() {
@@ -362,6 +409,8 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
         currentBinding.winnerRarityText.isVisible = false
         currentBinding.shareButton.isVisible = false
         currentBinding.resetText.isVisible = false
+        showingWatchInstruction = false
+        currentBinding.statusText.isVisible = true
         currentBinding.statusText.setText(messageRes)
         currentBinding.claimButton.apply {
             isVisible = true
@@ -517,6 +566,8 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
         renderResetTime(dailyChallenge)
 
         val action = dailyChallenge?.let(KickRewardsPolicy::decide)
+        showingWatchInstruction = action == KickRewardsPolicy.DailyAction.WATCH_IN_PROGRESS && dailyChallenge.remainingMinutes != null
+        currentBinding.statusText.isVisible = !showingWatchInstruction || !IncognitoMode.active(IncognitoMode.until.value)
         when (action) {
             KickRewardsPolicy.DailyAction.CLAIM_NOW -> {
                 currentBinding.statusText.setText(R.string.daily_reward_ready)
@@ -688,6 +739,8 @@ class KickDailyRewardDialog : BottomSheetDialogFragment() {
     private fun simulateClaim(challenge: KickDailyChallenge) {
         if (!BuildConfig.DEBUG || isClaiming) return
         val currentBinding = _binding ?: return
+        showingWatchInstruction = false
+        currentBinding.statusText.isVisible = true
         isClaiming = true
         currentBinding.cardViewPager.isUserInputEnabled = false
         currentBinding.claimButton.isEnabled = false

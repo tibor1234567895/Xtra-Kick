@@ -131,4 +131,40 @@ class PlaylistUtilsByteRangeTest {
             assertNull(it.byteRangeLength)
         }
     }
+
+    @Test
+    fun `daterange duration and planned duration parse full decimals without cross-matching`() {
+        val playlist = parse(
+            "#EXTM3U\n#EXT-X-TARGETDURATION:6\n" +
+                "#EXT-X-DATERANGE:ID=\"ad-1\",START-DATE=\"2026-01-01T00:00:00Z\",DURATION=30.5,PLANNED-DURATION=60.25\n" +
+                "#EXT-X-DATERANGE:ID=\"ad-2\",START-DATE=\"2026-01-01T00:01:00Z\",PLANNED-DURATION=45.0\n" +
+                "#EXTINF:5.0,\nsegment0.ts\n#EXT-X-ENDLIST\n"
+        )
+        assertEquals(30.5f, playlist.dateRanges[0].duration)
+        assertEquals(60.25f, playlist.dateRanges[0].plannedDuration)
+        assertNull(playlist.dateRanges[1].duration)
+        assertEquals(45.0f, playlist.dateRanges[1].plannedDuration)
+    }
+
+    @Test
+    fun `overflowing explicit offset or offset plus length is ignored without crashing`() {
+        val playlist = parse(
+            """
+            #EXTM3U
+            #EXT-X-TARGETDURATION:2
+            #EXT-X-BYTERANGE:100@999999999999999999999999
+            #EXTINF:2.0,
+            overflow_offset.ts
+            #EXT-X-BYTERANGE:100@9223372036854775800
+            #EXTINF:2.0,
+            overflow_sum.ts
+            #EXT-X-ENDLIST
+            """.trimIndent()
+        )
+        assertEquals(2, playlist.segments.size)
+        assertNull(playlist.segments[0].byteRangeStart)
+        assertNull(playlist.segments[0].byteRangeLength)
+        assertNull(playlist.segments[1].byteRangeStart)
+        assertNull(playlist.segments[1].byteRangeLength)
+    }
 }

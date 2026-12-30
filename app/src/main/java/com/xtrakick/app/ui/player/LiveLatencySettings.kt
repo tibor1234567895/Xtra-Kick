@@ -74,12 +74,46 @@ object LiveLatencySettings {
 
         return LiveLatencyConfig(
             minBufferMs = minBufferMs,
-            maxBufferMs = maxBufferMs.coerceAtLeast(minBufferMs),
+            maxBufferMs = maxBufferMs,
             playbackBufferMs = playbackBufferMs,
             rebufferMs = rebufferMs,
-            targetOffsetMs = targetOffsetMs.coerceAtLeast(250L),
+            targetOffsetMs = targetOffsetMs.coerceIn(250L, MAX_BUFFER_MS.toLong()),
             minPlaybackSpeed = normalizedSpeeds.first,
             maxPlaybackSpeed = normalizedSpeeds.second
+        ).withValidBuffers()
+    }
+
+    /** Validates a raw preference edit string (blank resets to the active profile default). */
+    fun isValidPreferenceValue(key: String, rawValue: String?): Boolean {
+        val trimmed = rawValue?.trim().orEmpty()
+        if (trimmed.isEmpty()) return true
+        return when (key) {
+            AppConstants.PLAYER_BUFFER_MIN,
+            AppConstants.PLAYER_BUFFER_MAX,
+            AppConstants.PLAYER_BUFFER_PLAYBACK,
+            AppConstants.PLAYER_BUFFER_REBUFFER -> trimmed.toIntOrNull()?.let { it in 0..MAX_BUFFER_MS } == true
+            AppConstants.PLAYER_LIVE_TARGET_OFFSET -> trimmed.toLongOrNull()?.let { it in 0L..MAX_BUFFER_MS.toLong() } == true
+            AppConstants.PLAYER_LIVE_MIN_SPEED,
+            AppConstants.PLAYER_LIVE_MAX_SPEED -> trimmed.toFloatOrNull()?.let { it.isFinite() && it in MIN_PLAYBACK_SPEED..MAX_PLAYBACK_SPEED } == true
+            else -> true
+        }
+    }
+
+    private const val MAX_BUFFER_MS = 600_000
+    private const val MIN_PLAYBACK_SPEED = 0.25f
+    private const val MAX_PLAYBACK_SPEED = 4.0f
+
+    /** Enforces Media3 DefaultLoadControl's buffer ordering invariants in one place. */
+    private fun LiveLatencyConfig.withValidBuffers(): LiveLatencyConfig {
+        val safePlayback = playbackBufferMs.coerceIn(0, MAX_BUFFER_MS)
+        val safeRebuffer = rebufferMs.coerceIn(0, MAX_BUFFER_MS)
+        val safeMin = minBufferMs.coerceIn(maxOf(safePlayback, safeRebuffer), MAX_BUFFER_MS)
+        val safeMax = maxBufferMs.coerceIn(safeMin, MAX_BUFFER_MS)
+        return copy(
+            minBufferMs = safeMin,
+            maxBufferMs = safeMax,
+            playbackBufferMs = safePlayback,
+            rebufferMs = safeRebuffer
         )
     }
 
@@ -133,12 +167,13 @@ object LiveLatencySettings {
 
     @UnstableApi
     fun toLoadControl(config: LiveLatencyConfig): DefaultLoadControl {
+        val safe = config.withValidBuffers()
         return DefaultLoadControl.Builder().apply {
             setBufferDurationsMs(
-                config.minBufferMs,
-                config.maxBufferMs,
-                config.playbackBufferMs,
-                config.rebufferMs
+                safe.minBufferMs,
+                safe.maxBufferMs,
+                safe.playbackBufferMs,
+                safe.rebufferMs
             )
         }.build()
     }
@@ -307,7 +342,9 @@ object LiveLatencySettings {
         if (value.isNullOrEmpty()) {
             return null
         }
-        return value.toFloatOrNull() ?: default
+        return value.toFloatOrNull()
+            ?.takeIf { it.isFinite() && it in MIN_PLAYBACK_SPEED..MAX_PLAYBACK_SPEED }
+            ?: default
     }
 
     private fun normalizeSpeeds(minSpeed: Float?, maxSpeed: Float?): Pair<Float?, Float?> {

@@ -41,3 +41,21 @@ class Video(
         get() = KickApiHelper.getTemplateUrl(profileImageUrl, "profileimage")
             ?: KickApiHelper.getDefaultProfilePicture(channelId, channelLogin ?: channelName)
 }
+
+internal fun List<Video>.findVod(videoId: String?, vodId: String? = null, videoUuid: String? = null): Video? {
+    val id = videoId?.trim()?.takeIf { it.isNotEmpty() }
+    val ingestion = vodId?.trim()?.takeIf { it.isNotEmpty() }
+    val uuid = videoUuid?.trim()?.takeIf { it.isNotEmpty() }
+    return firstOrNull { video ->
+        (id != null && (id.equals(video.id, ignoreCase = true) ||
+            id.equals(video.uuid, ignoreCase = true) ||
+            id.equals(video.slug, ignoreCase = true) ||
+            id.equals(video.vodId, ignoreCase = true) ||
+            id.equals(video.videoRecordId, ignoreCase = true))) ||
+            (ingestion != null && (ingestion.equals(video.vodId, ignoreCase = true) ||
+                ingestion.equals(video.id, ignoreCase = true) ||
+                ingestion.equals(video.uuid, ignoreCase = true))) ||
+            (uuid != null && (uuid.equals(video.uuid, ignoreCase = true) ||
+                uuid.equals(video.id, ignoreCase = true)))
+    }
+}

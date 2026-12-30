@@ -2,6 +2,7 @@ package com.xtrakick.app.util
 
 import java.net.URI
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -36,11 +37,11 @@ object BackendRequestSigner {
         val pathname = URI(url).rawPath.orEmpty().ifEmpty { "/" }
         val bodySha256 = MessageDigest.getInstance("SHA-256")
             .digest(body ?: ByteArray(0))
-            .joinToString("") { "%02x".format(it) }
-        val canonical = "$timestamp\n$nonce\n${method.uppercase()}\n$pathname\n$bodySha256"
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+        val canonical = "$timestamp\n$nonce\n${method.uppercase(Locale.ROOT)}\n$pathname\n$bodySha256"
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(secret.toByteArray(), "HmacSHA256"))
-        val signature = mac.doFinal(canonical.toByteArray()).joinToString("") { "%02x".format(it) }
+        val signature = mac.doFinal(canonical.toByteArray()).joinToString("") { "%02x".format(Locale.ROOT, it) }
         return mapOf(
             HEADER_TIMESTAMP to timestamp,
             HEADER_NONCE to nonce,

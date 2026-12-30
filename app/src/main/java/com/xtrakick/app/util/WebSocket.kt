@@ -25,6 +25,7 @@ import java.io.OutputStreamWriter
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.Deflater
 import java.util.zip.Inflater
 import javax.net.ssl.SSLContext
@@ -45,20 +46,37 @@ class WebSocket(
     private val sendPings: Boolean = false,
 ) {
     @Volatile private var socket: Socket? = null
+    private val socketLock = Any()
+    private val disconnected = AtomicBoolean(false)
     private var inputStream: InputStream? = null
     private var dataInputStream: DataInputStream? = null
     private var outputStream: OutputStream? = null
     private var pingJob: Job? = null
     private val pongChannel = Channel<Unit>(Channel.CONFLATED)
     private var messageBytes: ByteArrayOutputStream? = null
-    private val inflater = Inflater(true)
+    private var inflater: Inflater? = null
+    private val inflaterLock = Any()
     private var serverNoContextTakeover = false
     private var useCompression = false
     private var nextFrameCompressed = false
     private var connectionAttempt = 0
     private var delayReconnect = false
-    private var isConnected = false
+    private val isConnected = AtomicBoolean(false)
     private val writeLock = Any()
+
+    private fun installSocket(next: Socket) {
+        val shouldClose = synchronized(socketLock) {
+            if (disconnected.get()) {
+                true
+            } else {
+                socket = next
+                false
+            }
+        }
+        if (shouldClose) {
+            val _ = runCatching { next.close() }
+        }
+    }
 
     suspend fun start() = withContext(Dispatchers.IO) {
         val cancellationWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -69,7 +87,7 @@ class WebSocket(
             }
         }
         try {
-            while (isActive) {
+            while (isActive && !disconnected.get()) {
                 try {
                     connectionAttempt += 1
                     val error = connect()
@@ -106,17 +124,23 @@ class WebSocket(
                         end = readNextFrame()
                     }
                 } catch (e: CancellationException) {
+                    if (disconnected.get()) return@withContext
                     ensureActive()
                 } catch (e: SSLHandshakeException) {
-                    listener.onDisconnect(this@WebSocket, e.toString(), e.stackTraceToString())
+                    if (!disconnected.get()) {
+                        listener.onDisconnect(this@WebSocket, e.toString(), e.stackTraceToString())
+                    }
                     close()
                     return@withContext
                 } catch (e: Exception) {
-                    if (socket?.isClosed != true) {
+                    if (!disconnected.get() && socket?.isClosed != true) {
                         listener.onDisconnect(this@WebSocket, e.toString(), e.stackTraceToString())
                     }
                 }
                 close()
+                if (disconnected.get()) {
+                    return@withContext
+                }
                 if (connectionAttempt >= 20) {
                     return@withContext
                 }
@@ -155,10 +179,11 @@ class WebSocket(
             totalTimeoutMs = 20_000,
             attemptDelayMs = 250L,
             onSocketStarted = { currentSocket ->
-                socket = currentSocket
+                installSocket(currentSocket)
             }
         )
-        socket = transport
+        installSocket(transport)
+        if (disconnected.get()) throw CancellationException("WebSocket disconnected")
         ensureActive()
 
         val finalSocket = if (isWss) {
@@ -172,7 +197,8 @@ class WebSocket(
                 }
             }
             val tlsSocket = (socketFactory as SSLSocketFactory).createSocket(transport, host, port, true) as SSLSocket
-            socket = tlsSocket
+            installSocket(tlsSocket)
+            if (disconnected.get()) throw CancellationException("WebSocket disconnected")
             ensureActive()
             tlsSocket.sslParameters = tlsSocket.sslParameters.apply {
                 endpointIdentificationAlgorithm = "HTTPS"
@@ -207,7 +233,7 @@ class WebSocket(
         writer.flush()
         useCompression = false
         messageBytes = null
-        inflater.reset()
+        releaseInflater()
         serverNoContextTakeover = false
         var validated = false
         var line = readHandshakeLine(handshakeInput)
@@ -309,9 +335,10 @@ class WebSocket(
                     }
                 }
                 OPCODE_CLOSE -> {
-                    val code = data.copyOf(2)
+                    val code = if (data.size >= 2) data.copyOf(2) else byteArrayOf()
                     writeControlFrame(OPCODE_CLOSE, code)
                     close()
+                    return@withContext true
                 }
             }
         } else {
@@ -341,18 +368,26 @@ class WebSocket(
         return@withContext false
     }
 
-    private fun inflateMessage(data: ByteArray): ByteArray {
-        inflater.setInput(data + byteArrayOf(0, 0, -1, -1))
+    private fun inflateMessage(data: ByteArray): ByteArray = synchronized(inflaterLock) {
+        val currentInflater = inflater ?: Inflater(true).also { inflater = it }
+        currentInflater.setInput(data + byteArrayOf(0, 0, -1, -1))
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
-        while (!inflater.needsInput()) {
-            val count = inflater.inflate(buffer)
+        while (!currentInflater.needsInput()) {
+            val count = currentInflater.inflate(buffer)
             if (output.size().toLong() + count > MAX_MESSAGE_BYTES) throw IOException("WebSocket message exceeds size limit")
             output.write(buffer, 0, count)
-            if (count == 0 && !inflater.needsInput()) throw IOException("Invalid compressed WebSocket message")
+            if (count == 0 && !currentInflater.needsInput()) throw IOException("Invalid compressed WebSocket message")
         }
-        if (serverNoContextTakeover) inflater.reset()
-        return output.toByteArray()
+        if (serverNoContextTakeover) currentInflater.reset()
+        output.toByteArray()
+    }
+
+    private fun releaseInflater() {
+        synchronized(inflaterLock) {
+            inflater?.end()
+            inflater = null
+        }
     }
 
     private suspend fun writeControlFrame(opcode: Int, data: ByteArray) = withContext(Dispatchers.IO) {
@@ -426,46 +461,57 @@ class WebSocket(
         }
     }
 
+    private fun takeSocket(): Socket? = synchronized(socketLock) {
+        socket.also { socket = null }
+    }
+
+    /** Closes the active transport so [start]'s reconnect loop opens a fresh connection. */
+    suspend fun reconnect() = close()
+
     suspend fun disconnect() = withContext(Dispatchers.IO) {
+        disconnected.set(true)
         pingJob?.cancel()
         pingJob = null
-        if (socket?.isClosed == false) {
-            try {
-                val currentSocket = socket
-                writeControlFrame(OPCODE_CLOSE, ByteBuffer.allocate(2).putShort(1000).array())
-                delay(5000)
-                currentSocket?.close()
-            } catch (e: Exception) {
-
+        val currentSocket = socket
+        try {
+            if (currentSocket?.isClosed == false) {
+                try {
+                    writeControlFrame(OPCODE_CLOSE, ByteBuffer.allocate(2).putShort(1000).array())
+                    delay(5000)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
             }
+        } finally {
+            val latestSocket = takeSocket()
+            val _ = runCatching { currentSocket?.close() }
+            if (latestSocket != null && latestSocket !== currentSocket) {
+                val _ = runCatching { latestSocket.close() }
+            }
+            setConnectedState(false)
+            releaseInflater()
+            inputStream = null
+            dataInputStream = null
+            outputStream = null
         }
-        setConnectedState(false)
-        socket = null
-        inputStream = null
-        dataInputStream = null
-        outputStream = null
     }
 
     private suspend fun close() = withContext(Dispatchers.IO) {
         pingJob?.cancel()
         pingJob = null
-        try {
-            socket?.close()
-        } catch (e: Exception) {
-
-        }
+        val _ = runCatching { takeSocket()?.close() }
         setConnectedState(false)
-        socket = null
+        releaseInflater()
         inputStream = null
         dataInputStream = null
         outputStream = null
     }
 
     private fun setConnectedState(connected: Boolean) {
-        if (isConnected == connected) {
+        if (!isConnected.compareAndSet(!connected, connected)) {
             return
         }
-        isConnected = connected
         if (connected) {
             WebSocketRuntime.onConnected()
         } else {

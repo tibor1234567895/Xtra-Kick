@@ -4,6 +4,7 @@
         <include domain="sharedpref" path="."/>
         <exclude domain="sharedpref" path="prefs2.xml"/>
         <exclude domain="sharedpref" path="prefs2_secure.xml"/>
+        <exclude domain="sharedpref" path="incognito.xml"/>
         <include domain="database" path="."/>
         <exclude domain="database" path="androidx.work.workdb"/>
         <exclude domain="database" path="androidx.work.workdb-shm"/>
@@ -13,6 +14,7 @@
         <include domain="sharedpref" path="."/>
         <exclude domain="sharedpref" path="prefs2.xml"/>
         <exclude domain="sharedpref" path="prefs2_secure.xml"/>
+        <exclude domain="sharedpref" path="incognito.xml"/>
         <include domain="database" path="."/>
         <exclude domain="database" path="androidx.work.workdb"/>
         <exclude domain="database" path="androidx.work.workdb-shm"/>

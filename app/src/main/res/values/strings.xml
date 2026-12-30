@@ -1466,4 +1466,20 @@ These are downloads you removed while keeping the files. Android hides this fold
     <string name="scrolling_play">What a play!</string>
     <string name="scrolling_hello">Hello everyone!</string>
     <string name="scrolling_go">Here we go!</string>
+    <string name="sub_vod_unavailable">This VOD is unavailable.</string>
+    <string name="subvod_title">Subscriber-only VODs</string>
+    <string name="subvod_toggle">Enable playback</string>
+    <string name="subvod_summary">Play subscriber-only VODs when a saved replay is available.</string>
+    <string name="subvod_help">How it works</string>
+    <string name="subvod_explanation">Plays subscriber-only VODs whenever a replay is available.\n\n• <b>Automatic coverage:</b> Some channels are saved automatically.\n\n• <b>Live coverage:</b> Other streams become available when someone watches them live with this setting on.\n\n• <b>No account needed:</b> Your Kick account is never used, and Incognito mode pauses live coverage.\n\n• <b>Availability:</b> A VOD won’t play if it wasn’t saved live, has expired, or was deleted by the streamer.</string>
+    <string name="incognito_mode">Incognito mode</string>
+    <string name="incognito_hint">Pause watch activity reporting to Kick.</string>
+    <string name="incognito_paused">Watch tracking paused.</string>
+    <string name="incognito_off">Off</string>
+    <string name="incognito_half_hour">30 minutes</string>
+    <string name="incognito_hour">1 hour</string>
+    <string name="incognito_four_hours">4 hours</string>
+    <string name="incognito_manual">Until turned off</string>
+    <string name="incognito_remaining">%d min left</string>
+    <string name="incognito_ended">Incognito mode ended</string>
 </resources>

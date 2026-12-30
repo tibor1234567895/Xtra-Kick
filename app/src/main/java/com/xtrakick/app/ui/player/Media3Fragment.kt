@@ -50,6 +50,7 @@ import com.xtrakick.app.util.DiagnosticLogger
 import com.xtrakick.app.util.KickApiHelper
 import com.xtrakick.app.util.UsagePing
 import com.xtrakick.app.util.getAlertDialogBuilder
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import dagger.hilt.android.AndroidEntryPoint
@@ -98,10 +99,11 @@ class Media3Fragment : PlayerFragment() {
     override fun getDuration(): Long? = resolveDuration().takeIf { it > 0L }
 
     private fun updateDurationDisplay() {
+        val controls = bindingOrNull?.playerControls ?: return
         val duration = resolveDuration()
         if (duration > 0 || videoType != STREAM) {
-            binding.playerControls.progressBar.setDuration(duration)
-            binding.playerControls.duration.text = DateUtils.formatElapsedTime(duration / 1000)
+            controls.progressBar.setDuration(duration)
+            controls.duration.text = DateUtils.formatElapsedTime(duration / 1000)
         }
     }
 
@@ -137,7 +139,7 @@ class Media3Fragment : PlayerFragment() {
 
 
     private fun updateBuffering(state: Int) {
-        val indicator = binding.bufferingIndicator
+        val indicator = bindingOrNull?.bufferingIndicator ?: return
         val loading = state == Player.STATE_BUFFERING || vodRecovering
         indicator.removeCallbacks(showVodBuffering)
         if (isKickVod && loading && !indicator.isVisible) {
@@ -157,7 +159,9 @@ class Media3Fragment : PlayerFragment() {
             if (bindingOrNull == null || !isAdded || player !== controller) return@addListener
             val response = runCatching { result.get() }.getOrNull()
             if (response?.extras?.getBoolean(PlaybackService.VOD_ERROR_HANDLED) == true) return@addListener
+            if (isKickVod && !vodRecovering) return@addListener
             vodRecovering = false
+            clearFreezeFrame()
             updateBuffering(controller.playbackState)
             updatePlayPauseButton()
             if (response?.resultCode != SessionResult.RESULT_SUCCESS) return@addListener
@@ -166,11 +170,11 @@ class Media3Fragment : PlayerFragment() {
             val code = response.extras.getInt(PlaybackService.RESULT)
             val skipToken = prefs.getString(AppConstants.TOKEN_SKIP_VIDEO_ACCESS_TOKEN, "2")?.toIntOrNull() ?: 2
             when {
-                code != 0 && !(isKickVod && code == 403) && skipToken in 1..2 && viewModel.shouldRetry -> {
+                code != 0 && !(isKickVod && (code == 403 || code == 404)) && skipToken in 1..2 && viewModel.shouldRetry -> {
                     viewModel.shouldRetry = false
                     playVideo(skipToken == 2, controller.currentPosition)
                 }
-                code == 403 -> {
+                code == 403 || (isKickVod && code == 404) -> {
                     UsagePing.notePlaybackError(context, KickLivePlayback.ENGINE_EXO_ONLY)
                     Toast.makeText(context, R.string.player_error, Toast.LENGTH_LONG).show()
                 }
@@ -305,21 +309,46 @@ class Media3Fragment : PlayerFragment() {
                 requireContext(),
                 ComponentName(requireContext(), PlaybackService::class.java)
             )
-        ).buildAsync()
+        ).setListener(object : MediaController.Listener {
+            override fun onCustomCommand(
+                controller: MediaController,
+                command: SessionCommand,
+                args: Bundle,
+            ): ListenableFuture<SessionResult> {
+                if (command.customAction == PlaybackService.VOD_RECOVERY_FAILED) {
+                    val isActiveController = bindingOrNull != null && isAdded && player === controller
+                    if (isActiveController && vodRecovering) {
+                        vodRecovering = false
+                        clearFreezeFrame()
+                        updateBuffering(controller.playbackState)
+                        updatePlayPauseButton(controller)
+                        context?.let { ctx ->
+                            UsagePing.notePlaybackError(ctx, KickLivePlayback.ENGINE_EXO_ONLY)
+                            Toast.makeText(ctx, R.string.player_error, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                return super.onCustomCommand(controller, command, args)
+            }
+        }).buildAsync()
         controllerFuture = future
         future.addListener({
             if (bindingOrNull == null || controllerFuture !== future || future.isCancelled) return@addListener
             val controller = runCatching { future.get() }.getOrNull() ?: return@addListener
             val listener = object : Player.Listener {
+                private fun isActive(): Boolean = playerListener === this && bindingOrNull != null && isAdded
 
                 override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
+                    if (!isActive()) return
                     if (videoSize.width > 0 && videoSize.height > 0) {
                         val aspect = videoSize.width.toFloat() / videoSize.height.toFloat()
-                        binding.aspectRatioFrameLayout.setAspectRatio(aspect)
+                        bindingOrNull?.aspectRatioFrameLayout?.setAspectRatio(aspect)
                     }
                 }
 
                 override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (!isActive()) return
                     if (playbackState != Player.STATE_IDLE) vodRecovering = false
                     updateBuffering(playbackState)
                     if (playbackState == Player.STATE_READY) {
@@ -339,6 +368,7 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    if (!isActive()) return
                     updateBuffering(controller.playbackState)
                     val showPlayButton = updatePlayPauseButton()
                     setPipActions(!showPlayButton)
@@ -354,16 +384,19 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onAvailableCommandsChanged(availableCommands: Player.Commands) {
+                    if (!isActive()) return
                     updatePlayPauseButton()
                     updateDurationDisplay()
                     updateProgress()
                 }
 
                 override fun onCues(cueGroup: CueGroup) {
-                    binding.subtitleView.setCues(cueGroup.cues)
+                    if (!isActive()) return
+                    bindingOrNull?.subtitleView?.setCues(cueGroup.cues)
                 }
 
                 override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                    if (!isActive()) return
                     updatePlayPauseButton()
                     updateDurationDisplay()
                     updateProgress()
@@ -373,15 +406,18 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+                    if (!isActive()) return
                     chatFragment?.updateSpeed(playbackParameters.speed)
                 }
 
                 override fun onRenderedFirstFrame() {
+                    if (!isActive()) return
                     playerLoading.stopWaiting()
                     clearFreezeFrame()
                 }
 
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    if (!isActive()) return
                     if (!isPlaying) clearScrollingChat()
                     if (isPlaying) {
                         clearFreezeFrame()
@@ -401,6 +437,7 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onTracksChanged(tracks: Tracks) {
+                    if (!isActive()) return
                     if (!tracks.isEmpty && !viewModel.loaded.value) {
                         viewModel.loaded.value = true
                         toggleSubtitles(prefs.getBoolean(AppConstants.PLAYER_SUBTITLES_ENABLED, false))
@@ -421,6 +458,7 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                    if (!isActive()) return
                     if (isKickVod && reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
                         syncVodUrl(controller)
                     }
@@ -547,6 +585,7 @@ class Media3Fragment : PlayerFragment() {
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    if (!isActive()) return
                     DiagnosticLogger.logPause(
                         callingContext = context,
                         source = "Media3Fragment.onPlayerError",
@@ -643,8 +682,8 @@ class Media3Fragment : PlayerFragment() {
                     }
                 }
             }
-            controller.addListener(listener)
             playerListener = listener
+            controller.addListener(listener)
             restoreForegroundVideo(controller)
             val expectedView = bindingOrNull?.root ?: return@addListener
             val expectedController = player ?: return@addListener
@@ -1554,6 +1593,8 @@ class Media3Fragment : PlayerFragment() {
                         qualityKeys = qualities.keys.toTypedArray(),
                         qualityNames = qualities.map { it.value.first }.toTypedArray(),
                         qualityUrls = qualities.mapNotNull { it.value.second }.toTypedArray(),
+                        vodId = viewModel.currentVideoVodId ?: requireArguments().getString(KEY_VOD_ID),
+                        videoUuid = requireArguments().getString(KEY_VIDEO_UUID),
                     ).show(childFragmentManager, null)
                 }
             }, uiExecutor)
@@ -1699,6 +1740,7 @@ class Media3Fragment : PlayerFragment() {
             screenOffResumeFuture = future
             future.addListener({
                 try {
+                    if (screenOffResumeFuture !== future || future.isCancelled) return@addListener
                     val controller = future.get()
                     if (controller.currentMediaItem != null &&
                         controller.playbackState != Player.STATE_ENDED &&
@@ -1715,8 +1757,13 @@ class Media3Fragment : PlayerFragment() {
                         viewModel.resume = false
                     }
                 } catch (_: Exception) {
+                } finally {
+                    val _ = runCatching { MediaController.releaseFuture(future) }
+                    if (screenOffResumeFuture === future) {
+                        screenOffResumeFuture = null
+                    }
                 }
-            }, MoreExecutors.directExecutor())
+            }, ContextCompat.getMainExecutor(appContext))
         } catch (e: Exception) {
             DiagnosticLogger.w(TAG, "Media3 late screen-off resume failed: ${e.message}")
         }

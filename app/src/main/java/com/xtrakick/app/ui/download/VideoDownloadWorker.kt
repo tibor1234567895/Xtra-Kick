@@ -198,6 +198,16 @@ class VideoDownloadWorker @AssistedInject constructor(
         if (isStopped) throw CancellationException("download stopped")
     }
 
+    private suspend fun setForegroundOrNotify(foregroundInfo: ForegroundInfo) {
+        try {
+            setForeground(foregroundInfo)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            notificationManager.notify(offlineVideo.id, foregroundInfo.notification)
+        }
+    }
+
     private suspend fun runDownload(): Result {
         offlineVideo = offlineRepository.getVideoById(inputData.getInt(KEY_VIDEO_ID, 0)) ?: return Result.failure()
         val forceChatRedownload = inputData.getBoolean(KEY_FORCE_CHAT_REDOWNLOAD, false)
@@ -210,8 +220,7 @@ class VideoDownloadWorker @AssistedInject constructor(
         var videoOutputTouched = false
         try {
             offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_DOWNLOADING })
-            runCatching { setForeground(createForegroundInfo()) }
-                .onFailure { notificationManager.notify(offlineVideo.id, createForegroundInfo().notification) }
+            setForegroundOrNotify(createForegroundInfo())
         val networkLibrary = context.prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp")
         val http = NetworkUtils.resolveHttpEngine(networkLibrary, httpEngine)
         val cronet = NetworkUtils.resolveCronetEngine(networkLibrary, cronetEngine)
@@ -642,7 +651,7 @@ class VideoDownloadWorker @AssistedInject constructor(
                     downloadAsset(networkLibrary, sourceUrl, output, reportProgress = true)
                 }
                 offlineRepository.updateProgress(offlineVideo.apply { progress = offlineVideo.maxProgress })
-                setForeground(createForegroundInfo())
+                setForegroundOrNotify(createForegroundInfo())
             }
             earlyChatJob?.join() ?: startChatJobSafely(path, forceChatRedownload)
 
@@ -1068,7 +1077,7 @@ class VideoDownloadWorker @AssistedInject constructor(
 
                         // Emote/badge images are fetched after the walk in parallel chunks —
                         // fetching them inline stalled every page on large images.
-                        suspend fun fetchImageBytes(url: String): ByteArray? = runCatching {
+                        suspend fun fetchImageBytes(url: String): ByteArray? = try {
                             if (url.startsWith("data:", ignoreCase = true)) {
                                 decodeDataUriToByteArray(url)
                             } else when {
@@ -1076,18 +1085,27 @@ class VideoDownloadWorker @AssistedInject constructor(
                                     SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) >= 7 &&
                                     http is HttpEngine -> {
                                     val response = NetworkUtils.downloadHttpEngine(http, url, cronetExecutor)
-                                    response.second
+                                    if (response.first.httpStatusCode in 200..299) response.second else null
                                 }
                                 cronet != null -> {
-                                    NetworkUtils.downloadCronet(cronet, url, cronetExecutor).second
+                                    val response = NetworkUtils.downloadCronet(cronet, url, cronetExecutor)
+                                    if (response.first.httpStatusCode in 200..299) response.second else null
                                 }
                                 else -> {
-                                    okHttpClient.newCall(Request.Builder().url(url).build()).execute().use { response ->
-                                        response.body.boundedBytes(KickApp.IMAGE_MAX_IN_MEMORY_BYTES)
+                                    okHttpClient.newCall(Request.Builder().url(url).build()).useCancellable { response ->
+                                        if (response.isSuccessful) {
+                                            response.body.boundedBytes(KickApp.IMAGE_MAX_IN_MEMORY_BYTES)
+                                        } else {
+                                            null
+                                        }
                                     }
                                 }
                             }
-                        }.getOrNull()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
 
                         suspend fun <T> writeImageArray(name: String, items: List<T>, urlOf: (T) -> String?, writeItem: (T, ByteArray) -> Unit) {
                             val resolvable = items.mapNotNull { item ->

@@ -8,6 +8,7 @@ plugins {
     alias(libs.plugins.google.services)
 }
 
+import java.util.Locale
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.TestDescriptor
 import org.gradle.api.tasks.testing.TestListener
@@ -68,6 +69,10 @@ android {
     val googleWebClientId = projectPropertyOrDefault("GOOGLE_WEB_CLIENT_ID").replace("\"", "\\\"")
     val kickOAuthBackendBaseUrl = projectPropertyOrDefault("KICK_OAUTH_BACKEND_BASE_URL", "https://kickauth.example.invalid").replace("\"", "\\\"")
     val kickOAuthBackendHmacSecret = projectPropertyOrDefault("KICK_OAUTH_BACKEND_HMAC_SECRET").replace("\"", "\\\"")
+    val kickSubVodBackendBaseUrl = projectPropertyOrDefault("KICK_SUBVOD_BACKEND_BASE_URL", kickOAuthBackendBaseUrl).replace("\"", "\\\"")
+    val kickSubVodLookupEnabled = projectPropertyOrDefault("KICK_SUBVOD_LOOKUP_ENABLED")
+        .lowercase(Locale.ROOT)
+        .toBooleanStrictOrNull() ?: true
     // Fixed client token the official app sends as X-CLIENT-TOKEN when minting the viewer
     // watch socket token. Kept as a build-time value so a Kick rotation is an .env/-P change
     // (or an over-the-air update) instead of a source edit and a full release.
@@ -170,10 +175,14 @@ android {
                 versionNameSuffix = "-TEST"
             }
             val backendUrl = if (qaEmulatorBuild) "https://kickauth.example.invalid" else kickOAuthBackendBaseUrl
+            val subVodBackendUrl = if (qaEmulatorBuild) "https://kickauth.example.invalid" else kickSubVodBackendBaseUrl
+            val debugSubVodEnabled = !qaEmulatorBuild && kickSubVodLookupEnabled
             buildConfigField("String", "KICK_CLIENT_ID", if (qaEmulatorBuild) "\"\"" else "\"$kickClientId\"")
             buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", if (qaEmulatorBuild) "\"\"" else "\"$googleWebClientId\"")
             buildConfigField("String", "KICK_OAUTH_BACKEND_BASE_URL", "\"$backendUrl\"")
             buildConfigField("String", "KICK_OAUTH_BACKEND_HMAC_SECRET", if (qaEmulatorBuild) "\"\"" else "\"$kickOAuthBackendHmacSecret\"")
+            buildConfigField("String", "KICK_SUBVOD_BACKEND_BASE_URL", "\"$subVodBackendUrl\"")
+            buildConfigField("boolean", "KICK_SUBVOD_LOOKUP_ENABLED", debugSubVodEnabled.toString())
             buildConfigField("String", "KICK_VIEWER_CLIENT_TOKEN", if (qaEmulatorBuild) "\"\"" else "\"$kickViewerClientToken\"")
         }
         release {
@@ -195,10 +204,17 @@ android {
                         "-PALLOW_UNSIGNED_RELEASE=true to build an unsigned release locally."
                 )
             }
+            val releaseSubVodBackendUrl = if (kickSubVodBackendBaseUrl.startsWith("https://", ignoreCase = true)) {
+                kickSubVodBackendBaseUrl
+            } else {
+                kickOAuthBackendBaseUrl
+            }
             buildConfigField("String", "KICK_CLIENT_ID", "\"$kickClientId\"")
             buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"$googleWebClientId\"")
             buildConfigField("String", "KICK_OAUTH_BACKEND_BASE_URL", "\"$kickOAuthBackendBaseUrl\"")
             buildConfigField("String", "KICK_OAUTH_BACKEND_HMAC_SECRET", "\"$kickOAuthBackendHmacSecret\"")
+            buildConfigField("String", "KICK_SUBVOD_BACKEND_BASE_URL", "\"$releaseSubVodBackendUrl\"")
+            buildConfigField("boolean", "KICK_SUBVOD_LOOKUP_ENABLED", kickSubVodLookupEnabled.toString())
             buildConfigField("String", "KICK_VIEWER_CLIENT_TOKEN", "\"$kickViewerClientToken\"")
         }
         if (qaReleaseBuild) {
@@ -213,6 +229,8 @@ android {
                 buildConfigField("String", "GOOGLE_WEB_CLIENT_ID", "\"\"")
                 buildConfigField("String", "KICK_OAUTH_BACKEND_BASE_URL", "\"https://kickauth.example.invalid\"")
                 buildConfigField("String", "KICK_OAUTH_BACKEND_HMAC_SECRET", "\"\"")
+                buildConfigField("String", "KICK_SUBVOD_BACKEND_BASE_URL", "\"https://kickauth.example.invalid\"")
+                buildConfigField("boolean", "KICK_SUBVOD_LOOKUP_ENABLED", "false")
                 buildConfigField("String", "KICK_VIEWER_CLIENT_TOKEN", "\"\"")
             }
         }

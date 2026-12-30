@@ -9,10 +9,14 @@ import android.graphics.drawable.Drawable
 import android.widget.ImageView
 import coil3.annotation.ExperimentalCoilApi
 import coil3.decode.BlackholeDecoder
+import coil3.network.HttpException
+import coil3.network.NetworkResponse
 import coil3.request.CachePolicy
+import coil3.request.ErrorResult
 import com.xtrakick.app.model.chat.Chatter
 import com.xtrakick.app.ui.chat.ChatViewModel
 import com.xtrakick.app.ui.chat.EmoteImageLoader
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -93,5 +97,38 @@ class StvEmotePrefetcherTest {
 
         assertFalse(animatableDrawable.isRunning)
         assertEquals(null, imageView.drawable)
+    }
+
+    @Test
+    fun prefetchSkipsPermanentErrorsCapsRetriesAndStopsOnMeteredSwitch() = runBlocking {
+        val req = StvEmotePrefetcher.buildPrefetchRequest(RuntimeEnvironment.getApplication(), "https://cdn.7tv.app/emote/x/1x.webp")
+        assertEquals(
+            StvEmotePrefetcher.FetchOutcome.PERMANENT_FAILURE,
+            StvEmotePrefetcher.classifyResult(ErrorResult(null, req, HttpException(NetworkResponse(code = 404)))),
+        )
+        val attempts = mutableMapOf<String, Int>()
+        StvEmotePrefetcher.prefetchUrls(
+            urls = listOf("u-404", "u-503"),
+            isMetered = { false },
+            isCachedFn = { false },
+            fetchOneFn = { url ->
+                attempts[url] = (attempts[url] ?: 0) + 1
+                if (url == "u-404") StvEmotePrefetcher.FetchOutcome.PERMANENT_FAILURE else StvEmotePrefetcher.FetchOutcome.RETRYABLE_FAILURE
+            },
+            initialStartDelayMs = 0L, interRequestGapMs = 0L, firstRepassDelayMs = 0L, repassDelayMs = 0L, maxRepasses = 2,
+        )
+        assertEquals(1, attempts["u-404"])
+        assertEquals(3, attempts["u-503"])
+
+        var metered = false
+        val fetched = mutableListOf<String>()
+        StvEmotePrefetcher.prefetchUrls(
+            urls = listOf("a", "b"),
+            isMetered = { metered },
+            isCachedFn = { false },
+            fetchOneFn = { url -> fetched += url; metered = true; StvEmotePrefetcher.FetchOutcome.SUCCEEDED },
+            initialStartDelayMs = 0L, interRequestGapMs = 0L, firstRepassDelayMs = 0L, repassDelayMs = 0L,
+        )
+        assertEquals(listOf("a"), fetched)
     }
 }

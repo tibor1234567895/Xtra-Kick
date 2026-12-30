@@ -231,6 +231,7 @@ internal val pipSettingKeys = setOf(
 )
 
 internal fun Context.settingAvailable(key: String?): Boolean = when (key) {
+    "community_vod_section" -> BuildConfig.KICK_SUBVOD_LOOKUP_ENABLED
     "action_open_supported_links", AppConstants.PLAYER_ROUNDED_CORNER_PADDING -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
     AppConstants.UI_DRAW_BEHIND_CUTOUTS, AppConstants.PLAYER_AUDIO_COMPRESSOR_BUTTON -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
     in pipSettingKeys -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&

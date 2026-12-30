@@ -64,7 +64,7 @@ class IvsPlayerFragment : PlayerFragment() {
     private var detachedEarlyListener: Player.Listener? = null
     private var surfaceHolderCallback: SurfaceHolder.Callback? = null
     private var surfaceCreated = false
-    private val updateProgressAction = Runnable { if (view != null) updateProgress() }
+    private val updateProgressAction = Runnable { if (bindingOrNull != null && isAdded) updateProgress() }
     private val qualitiesByKey = linkedMapOf<String, Quality>()
     private var maxLadderQuality: Quality? = null
     private var currentUrl: String? = null
@@ -141,8 +141,8 @@ class IvsPlayerFragment : PlayerFragment() {
             detachedEarlyListener?.let { listener ->
                 if (playerListener == null) {
                     service.setBackgroundPlaybackEnabled(false)
-                    service.player?.addListener(listener)
                     playerListener = listener
+                    service.player?.addListener(listener)
                 }
                 detachedEarlyListener = null
             }
@@ -213,7 +213,7 @@ class IvsPlayerFragment : PlayerFragment() {
         }
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                if (view == null) {
+                if (serviceConnection !== this || bindingOrNull == null || !isAdded) {
                     return
                 }
                 val binder = service as IvsPlayerService.ServiceBinder
@@ -252,17 +252,21 @@ class IvsPlayerFragment : PlayerFragment() {
                 }
                 restoreForegroundCeiling()
                 val listener = object : Player.Listener() {
+                    private fun isActive(): Boolean = playerListener === this && bindingOrNull != null && isAdded
+
                     override fun onTextTracksChanged(tracks: List<TextTrack>) {
-                        if (bindingOrNull == null) return
+                        if (!isActive()) return
                         toggleSubtitles(prefs.getBoolean(AppConstants.PLAYER_SUBTITLES_ENABLED, false))
                     }
 
                     override fun onTextTrackChanged(track: TextTrack?) {
+                        if (!isActive()) return
                         clearCaptions()
                         setSubtitlesButton()
                     }
 
                     override fun onCue(cue: Cue) {
+                        if (!isActive()) return
                         if (cue !is TextCue || !prefs.getBoolean(AppConstants.PLAYER_SUBTITLES_ENABLED, false)) return
                         val selected = player?.textTrack ?: return
                         if (cue.trackId != null && cue.trackId != selected.id) return
@@ -273,9 +277,11 @@ class IvsPlayerFragment : PlayerFragment() {
                     }
 
                     override fun onDurationChanged(duration: Long) {
-                        binding.playerControls.progressBar.setDuration(duration.coerceAtLeast(0L))
+                        if (!isActive()) return
+                        val controls = bindingOrNull?.playerControls ?: return
+                        controls.progressBar.setDuration(duration.coerceAtLeast(0L))
                         if (duration > 0L) {
-                            binding.playerControls.duration.text = DateUtils.formatElapsedTime(duration / 1000)
+                            controls.duration.text = DateUtils.formatElapsedTime(duration / 1000)
                             pendingSeekPosition?.let { pos ->
                                 pendingSeekPosition = null
                                 seek(pos.coerceIn(0L, duration))
@@ -285,6 +291,7 @@ class IvsPlayerFragment : PlayerFragment() {
                     }
 
                     override fun onStateChanged(state: Player.State) {
+                        if (!isActive()) return
                         if (state == Player.State.READY) toggleSubtitles(prefs.getBoolean(AppConstants.PLAYER_SUBTITLES_ENABLED, false))
                         if (state == Player.State.IDLE || state == Player.State.ENDED) clearCaptions()
                         setSubtitlesButton()
@@ -357,7 +364,7 @@ class IvsPlayerFragment : PlayerFragment() {
                     }
 
                     override fun onError(exception: PlayerException) {
-                        if (playbackService?.isPaused() == true) return
+                        if (!isActive() || playbackService?.isPaused() == true) return
                         DiagnosticLogger.logPause(
                             callingContext = context,
                             source = "IvsPlayerFragment.onError",
@@ -378,6 +385,7 @@ class IvsPlayerFragment : PlayerFragment() {
                     }
 
                     override fun onRebuffering() {
+                        if (!isActive()) return
                         playerLoading.buffering = true
                         resetCatchupState()
                         downscaleRecoveryTicks = 0
@@ -385,12 +393,14 @@ class IvsPlayerFragment : PlayerFragment() {
                     }
 
                     override fun onSeekCompleted(position: Long) {
+                        if (!isActive()) return
                         updateProgress()
                     }
 
                     override fun onVideoSizeChanged(width: Int, height: Int) = Unit
 
                     override fun onQualityChanged(quality: Quality) {
+                        if (!isActive()) return
                         playerDebugLog("IVS onQualityChanged -> ${quality.name} (${quality.width}x${quality.height}, ${quality.bitrate} bps) saverApplied=$backgroundSaverApplied")
                         val nudgeTarget = pendingQualityNudge
                         if (nudgeTarget != null && (quality == nudgeTarget || quality.name == nudgeTarget.name)) {
@@ -415,9 +425,9 @@ class IvsPlayerFragment : PlayerFragment() {
                         setQualityText()
                     }
                 }
+                playerListener = listener
                 player?.addListener(listener)
                 toggleSubtitles(prefs.getBoolean(AppConstants.PLAYER_SUBTITLES_ENABLED, false))
-                playerListener = listener
                 if (resumeOnStart && player?.state != Player.State.PLAYING) {
                     resumePlaybackOrReload(boundService, "onServiceConnected")
                 } else {
@@ -481,10 +491,11 @@ class IvsPlayerFragment : PlayerFragment() {
     }
 
     private fun updatePlayingState() {
+        val controls = bindingOrNull?.playerControls ?: return
         val isPlaying = isPlaybackPlaying()
         val state = player?.state ?: Player.State.IDLE
         playerLoading.buffering = state == Player.State.BUFFERING
-        with(binding.playerControls) {
+        with(controls) {
             if (isPlaying) {
                 playPause.setImageResource(R.drawable.baseline_pause_black_48)
                 playPause.contentDescription = getString(R.string.pause)
@@ -598,7 +609,7 @@ class IvsPlayerFragment : PlayerFragment() {
         requireArguments().putString(KEY_RESOLVED_STREAM_URL, resolvedUrl)
         if (viewModel.quality == CHAT_ONLY_QUALITY) {
             playbackService?.enterChatOnly()
-            binding.playerSurface.visibility = View.GONE
+            bindingOrNull?.playerSurface?.visibility = View.GONE
             viewModel.loaded.value = true
             updatePlayingState()
             return
@@ -608,11 +619,13 @@ class IvsPlayerFragment : PlayerFragment() {
         lastBufferRecoveryTimeMs = 0L
         viewModel.playlistUrl = null
         viewModel.loaded.value = false
-        binding.playerSurface.visibility =
-            if (viewModel.quality == AUDIO_ONLY_QUALITY) View.GONE else View.VISIBLE
-        binding.playerControls.progressBar.setDuration(0L)
-        binding.playerControls.duration.text = null
-        binding.playerControls.position.text = null
+        bindingOrNull?.let { b ->
+            b.playerSurface.visibility =
+                if (viewModel.quality == AUDIO_ONLY_QUALITY) View.GONE else View.VISIBLE
+            b.playerControls.progressBar.setDuration(0L)
+            b.playerControls.duration.text = null
+            b.playerControls.position.text = null
+        }
         attachSurfaceIfAvailable()
         val preferredQuality = resolvePreferredQualityForCurrentNetwork()
             ?: resolveConfiguredQualityPreference(networkMonitor.isCellular)
@@ -818,7 +831,8 @@ class IvsPlayerFragment : PlayerFragment() {
     }
 
     override fun updateProgress() {
-        with(binding.playerControls) {
+        val controls = bindingOrNull?.playerControls ?: return
+        with(controls) {
             val latency = if (viewModel.isLiveRewound) null else player?.liveLatency?.takeIf { it > 0L }
             val catchupEnabled = prefs.getBoolean(AppConstants.PLAYER_IVS_LATENCY_CATCHUP, true)
             val latencyConfig = LiveLatencySettings.resolve(prefs)
@@ -1089,7 +1103,7 @@ class IvsPlayerFragment : PlayerFragment() {
             resetCatchupState()
             clearCaptions()
             playbackService?.enterChatOnly()
-            binding.playerSurface.visibility = View.GONE
+            bindingOrNull?.playerSurface?.visibility = View.GONE
             playerLoading.buffering = false
             updatePlayingState()
             changePlayerMode()
@@ -1235,7 +1249,7 @@ class IvsPlayerFragment : PlayerFragment() {
             viewModel.quality = AUDIO_ONLY_QUALITY
         }
         playbackService?.attachSurface(null)
-        binding.playerSurface.visibility = View.GONE
+        bindingOrNull?.playerSurface?.visibility = View.GONE
         applyAudioSaverCeiling()
         changePlayerMode()
         setQualityText()
@@ -1330,11 +1344,12 @@ class IvsPlayerFragment : PlayerFragment() {
     }
 
     override fun toggleAudioCompressor() {
+        val controls = bindingOrNull?.playerControls ?: return
         val enabled = playbackService?.toggleDynamicsProcessing()
         if (enabled == true) {
-            binding.playerControls.audioCompressor.setImageResource(R.drawable.baseline_audio_compressor_on_24dp)
+            controls.audioCompressor.setImageResource(R.drawable.baseline_audio_compressor_on_24dp)
         } else {
-            binding.playerControls.audioCompressor.setImageResource(R.drawable.baseline_audio_compressor_off_24dp)
+            controls.audioCompressor.setImageResource(R.drawable.baseline_audio_compressor_off_24dp)
         }
     }
 
@@ -1462,7 +1477,7 @@ class IvsPlayerFragment : PlayerFragment() {
             clearPipDismissState()
             return
         }
-        binding.playerControls.root.removeCallbacks(updateProgressAction)
+        bindingOrNull?.playerControls?.root?.removeCallbacks(updateProgressAction)
         cancelQualityNudge()
         cancelNetworkLossGrace()
         networkPauseApplied = false
@@ -1531,7 +1546,12 @@ class IvsPlayerFragment : PlayerFragment() {
             }
             backgroundAudioTransitionRequested = false
         }
-        serviceConnection?.let { requireContext().unbindService(it) }
+        serviceConnection?.let {
+            try {
+                requireContext().unbindService(it)
+            } catch (_: IllegalArgumentException) {
+            }
+        }
         serviceConnection = null
         playbackService = null
         clearPipDismissState()
@@ -1558,8 +1578,8 @@ class IvsPlayerFragment : PlayerFragment() {
 
     override fun onDestroyView() {
         clearCaptions()
-        binding.playerControls.root.removeCallbacks(updateProgressAction)
-        surfaceHolderCallback?.let { binding.playerSurface.holder.removeCallback(it) }
+        bindingOrNull?.playerControls?.root?.removeCallbacks(updateProgressAction)
+        surfaceHolderCallback?.let { bindingOrNull?.playerSurface?.holder?.removeCallback(it) }
         surfaceHolderCallback = null
         super.onDestroyView()
     }
@@ -1738,7 +1758,7 @@ class IvsPlayerFragment : PlayerFragment() {
         if (resolvedUrl.isNullOrBlank()) {
             return false
         }
-        binding.playerSurface.visibility =
+        bindingOrNull?.playerSurface?.visibility =
             if (viewModel.quality == AUDIO_ONLY_QUALITY) View.GONE else View.VISIBLE
         attachSurfaceIfAvailable()
         val started = reloadKickStreamWithFreshResolvedUrl(
@@ -1768,16 +1788,16 @@ class IvsPlayerFragment : PlayerFragment() {
 
     private fun exitAudioOnlyMode() {
         audioTransitionWatchdog.disarm()
-        binding.playerSurface.visibility = View.VISIBLE
+        bindingOrNull?.playerSurface?.visibility = View.VISIBLE
         attachSurfaceIfAvailable()
         changePlayerMode()
         updatePlayingState()
     }
 
     private fun attachSurfaceIfAvailable() {
+        val surface = bindingOrNull?.playerSurface?.holder?.surface ?: return
         if (viewModel.quality == AUDIO_ONLY_QUALITY || viewModel.quality == CHAT_ONLY_QUALITY) return
-        val surface = binding.playerSurface.holder.surface
-        if (surfaceCreated && surface?.isValid == true) {
+        if (surfaceCreated && surface.isValid) {
             playbackService?.attachSurface(surface)
         }
     }

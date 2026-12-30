@@ -1445,4 +1445,20 @@ São downloads que você removeu mantendo os arquivos. O Android oculta esta pas
     <string name="scrolling_play">Que jogada!</string>
     <string name="scrolling_hello">Oi, pessoal!</string>
     <string name="scrolling_go">Vamos lá!</string>
+    <string name="sub_vod_unavailable">Este VOD está indisponível.</string>
+    <string name="subvod_title">VODs exclusivos para inscritos</string>
+    <string name="subvod_toggle">Ativar reprodução</string>
+    <string name="subvod_summary">Reproduz VODs exclusivos para inscritos quando houver uma reprise salva disponível.</string>
+    <string name="subvod_help">Como funciona</string>
+    <string name="subvod_explanation">Reproduz VODs exclusivos para inscritos sempre que houver uma reprise disponível.\n\n• <b>Cobertura automática:</b> Alguns canais são salvos automaticamente.\n\n• <b>Cobertura ao vivo:</b> Outras transmissões ficam disponíveis quando alguém as assiste ao vivo com esta opção ativada.\n\n• <b>Sem precisar de conta:</b> Sua conta do Kick nunca é usada, e o Modo anônimo pausa a cobertura ao vivo.\n\n• <b>Disponibilidade:</b> Um VOD não será reproduzido se não foi salvo ao vivo, se expirou ou se foi excluído pelo streamer.</string>
+    <string name="incognito_mode">Modo anônimo</string>
+    <string name="incognito_hint">Pause o envio do que você assiste à Kick.</string>
+    <string name="incognito_paused">Rastreamento pausado.</string>
+    <string name="incognito_off">Desativado</string>
+    <string name="incognito_half_hour">30 minutos</string>
+    <string name="incognito_hour">1 hora</string>
+    <string name="incognito_four_hours">4 horas</string>
+    <string name="incognito_manual">Até desativar</string>
+    <string name="incognito_remaining">%d min</string>
+    <string name="incognito_ended">Modo anônimo encerrado</string>
 </resources>

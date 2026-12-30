@@ -1,5 +1,6 @@
 package com.xtrakick.app.repository
 
+import android.webkit.CookieManager
 import androidx.room.Room
 import com.xtrakick.app.db.AppDatabase
 import com.xtrakick.app.model.VideoPosition
@@ -7,6 +8,7 @@ import com.xtrakick.app.model.kick.KickChannelLivestream
 import com.xtrakick.app.model.kick.KickChannelResponse
 import com.xtrakick.app.model.kick.KickThumbnail
 import com.xtrakick.app.model.ui.Video
+import com.xtrakick.app.util.IncognitoMode
 import com.xtrakick.app.util.KickApiHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -48,6 +50,7 @@ class KickVideoThumbnailResolutionTest {
     private var livePlaybackId = 111
     private var modernPlaybackOnly = false
     private var playbackStatus = 200
+    private var pauseDuringRequest = false
 
     private val v2Page1Body = """
         [
@@ -114,6 +117,10 @@ class KickVideoThumbnailResolutionTest {
         requests += request
         val isWebVideos = request.url.host == "web.kick.com" && request.url.encodedPath == "/api/v1/channels/668/videos"
         val (status, body) = when {
+            request.url.encodedPath.endsWith("/playback-url") || request.url.encodedPath == "/current-viewers" -> {
+                if (pauseDuringRequest) IncognitoMode.storage(context).edit().putLong(IncognitoMode.KEY, IncognitoMode.MANUAL).apply()
+                playbackStatus to """{"playback_url":"https://stream.kick.com/authenticated/master.m3u8"}"""
+            }
             request.url.host == "stream.kick.com" && request.url.encodedPath.endsWith("/master.m3u8") -> 200 to
                 "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720\nmedia.m3u8\n"
             request.url.host == "stream.kick.com" && request.url.encodedPath.endsWith("/media.m3u8") -> 200 to
@@ -303,6 +310,31 @@ class KickVideoThumbnailResolutionTest {
         // Before stream metadata populates, the channel's single live recording is the broadcast.
         val noMetadata = repository.getLiveVodInfo("xqc")
         assertEquals("140060512", noMetadata?.livestreamId)
+    }
+
+    @Test
+    fun pauseRejectsInFlightAuthenticatedResponseAndSeparatesPlaybackCaches() = runBlocking {
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=123|test; Path=/")
+        assertTrue(repository.resolveLivePlayback("xqc")!!.url.contains("/authenticated/"))
+        IncognitoMode.storage(context).edit().putLong(IncognitoMode.KEY, IncognitoMode.MANUAL).apply()
+        assertTrue(repository.resolveLivePlayback("xqc")!!.url.contains("/111/"))
+        assertNull(repository.pingCurrentViewers("111"))
+        assertFalse(requests.any { it.url.encodedPath == "/current-viewers" })
+        IncognitoMode.storage(context).edit().remove(IncognitoMode.KEY).apply()
+        pauseDuringRequest = true
+        assertTrue(repository.resolveLivePlayback("xqc", forceRefresh = true)!!.url.contains("/111/"))
+        assertEquals(2, requests.count { it.url.encodedPath.endsWith("/playback-url") })
+        IncognitoMode.storage(context).edit().remove(IncognitoMode.KEY).apply()
+        assertTrue(repository.resolveLivePlayback("xqc")!!.url.contains("/authenticated/"))
+    }
+
+    @Test
+    fun pauseDuringFailedHeartbeatPreventsRetry() = runBlocking {
+        CookieManager.getInstance().setCookie("https://kick.com", "session_token=123|test; Path=/")
+        pauseDuringRequest = true
+        playbackStatus = 503
+        assertNull(repository.pingCurrentViewers("111"))
+        assertEquals(1, requests.count { it.url.encodedPath == "/current-viewers" })
     }
 
     @Test

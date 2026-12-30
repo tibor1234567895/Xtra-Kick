@@ -4,10 +4,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -22,6 +22,7 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dual-stack TCP socket connector implementing Happy Eyeballs v2 (RFC 8305).
@@ -124,6 +125,7 @@ object DualStackSocketConnector {
         return result
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun raceConnections(
         host: String,
         candidates: List<InetAddress>,
@@ -133,10 +135,10 @@ object DualStackSocketConnector {
         onSocketStarted: ((Socket) -> Unit)?,
         socketFactory: () -> Socket
     ): Socket = coroutineScope {
-        val winner = CompletableDeferred<Socket>()
+        val winner = CompletableDeferred<Pair<Socket, InetAddress>>()
+        val cancelledByCaller = AtomicBoolean(false)
         val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
         val exceptions = Collections.synchronizedList(mutableListOf<Throwable>())
-        val jobs = mutableListOf<Job>()
         val perAttemptTimeoutMs = totalTimeoutMs.coerceAtLeast(5_000)
 
         val launcherJob = launch {
@@ -144,28 +146,36 @@ object DualStackSocketConnector {
                 if (winner.isCompleted) break
 
                 val attemptJob = launch {
+                    if (winner.isCompleted) return@launch
                     val s = socketFactory()
                     activeSockets.add(s)
                     onSocketStarted?.invoke(s)
                     try {
+                        if (winner.isCompleted) {
+                            activeSockets.remove(s)
+                            val _ = runCatching { s.close() }
+                            return@launch
+                        }
                         s.connect(InetSocketAddress(addr, port), perAttemptTimeoutMs)
-                        if (winner.complete(s)) {
+                        if (winner.complete(s to addr)) {
                             activeSockets.remove(s)
                             handleConnectionSuccess(host, addr)
                         } else {
                             activeSockets.remove(s)
                             val _ = runCatching { s.close() }
                         }
+                    } catch (_: CancellationException) {
+                        activeSockets.remove(s)
+                        val _ = runCatching { s.close() }
                     } catch (e: Throwable) {
                         activeSockets.remove(s)
                         val _ = runCatching { s.close() }
                         exceptions.add(e)
-                        if (addr is Inet6Address) {
+                        if (addr is Inet6Address && !cancelledByCaller.get() && winningAddressOf(winner) !is Inet6Address) {
                             markIpv6Failure(host)
                         }
                     }
                 }
-                jobs.add(attemptJob)
 
                 // Give preferred address attemptDelayMs head start before launching next candidate in parallel
                 if (index < candidates.lastIndex && !winner.isCompleted) {
@@ -176,47 +186,82 @@ object DualStackSocketConnector {
             }
         }
 
-        // Watcher: if all candidate connection jobs complete without a winner, fail immediately
+        // Watcher: launcherJob.join() waits for all child attemptJobs; if none won, fail immediately
         val watcherJob = launch {
             launcherJob.join()
-            jobs.joinAll()
-            if (!winner.isCompleted) {
+            if (!launcherJob.isCancelled && !winner.isCompleted) {
                 val lastEx = exceptions.lastOrNull() ?: SocketException("All connection attempts to $host failed")
                 winner.completeExceptionally(lastEx)
             }
         }
 
         try {
-            val resultSocket = withTimeout(totalTimeoutMs.toLong()) {
+            val (resultSocket, _) = withTimeout(totalTimeoutMs.toLong()) {
                 winner.await()
             }
+            activeSockets.remove(resultSocket)
             launcherJob.cancel()
             watcherJob.cancel()
-            jobs.forEach { it.cancel() }
             for (s in activeSockets) {
-                val _ = runCatching { s.close() }
+                if (s !== resultSocket) {
+                    val _ = runCatching { s.close() }
+                }
             }
             resultSocket
+        } catch (e: TimeoutCancellationException) {
+            abortRaceAttempts(winner, launcherJob, watcherJob, activeSockets, e)
+            throw mapRaceFailure(host, totalTimeoutMs, e, exceptions.lastOrNull())
+        } catch (e: CancellationException) {
+            cancelledByCaller.set(true)
+            abortRaceAttempts(winner, launcherJob, watcherJob, activeSockets, e)
+            throw mapRaceFailure(host, totalTimeoutMs, e, exceptions.lastOrNull())
         } catch (e: Throwable) {
-            launcherJob.cancel()
-            watcherJob.cancel()
-            jobs.forEach { it.cancel() }
-            for (s in activeSockets) {
-                val _ = runCatching { s.close() }
-            }
-            val lastEx = exceptions.lastOrNull()
-            if (e is TimeoutCancellationException) {
-                val msg = "Connection to $host timed out after ${totalTimeoutMs}ms" +
-                    (lastEx?.message?.let { ": $it" } ?: "")
-                throw SocketTimeoutException(msg).apply { if (lastEx != null) initCause(lastEx) }
-            } else if (lastEx is IOException) {
-                throw lastEx
-            } else if (e is CancellationException) {
-                throw e
-            } else {
-                throw IOException("Failed to connect to $host: ${e.message}", e)
-            }
+            abortRaceAttempts(winner, launcherJob, watcherJob, activeSockets, e)
+            ensureActive()
+            throw mapRaceFailure(host, totalTimeoutMs, e, exceptions.lastOrNull())
         }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun winningAddressOf(winner: CompletableDeferred<Pair<Socket, InetAddress>>): InetAddress? =
+        if (winner.isCompleted && winner.getCompletionExceptionOrNull() == null) {
+            winner.getCompleted().second
+        } else {
+            null
+        }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun abortRaceAttempts(
+        winner: CompletableDeferred<Pair<Socket, InetAddress>>,
+        launcherJob: kotlinx.coroutines.Job,
+        watcherJob: kotlinx.coroutines.Job,
+        activeSockets: MutableSet<Socket>,
+        error: Throwable,
+    ) {
+        if (!winner.completeExceptionally(error) && winner.getCompletionExceptionOrNull() == null) {
+            val _ = runCatching { winner.getCompleted().first.close() }
+        }
+        launcherJob.cancel()
+        watcherJob.cancel()
+        for (s in activeSockets) {
+            val _ = runCatching { s.close() }
+        }
+    }
+
+    private fun mapRaceFailure(
+        host: String,
+        totalTimeoutMs: Int,
+        error: Throwable,
+        lastEx: Throwable?,
+    ): Throwable = when {
+        error is TimeoutCancellationException -> {
+            val msg = "Connection to $host timed out after ${totalTimeoutMs}ms" +
+                (lastEx?.message?.let { ": $it" } ?: "")
+            SocketTimeoutException(msg).apply { if (lastEx != null) initCause(lastEx) }
+        }
+        error is CancellationException -> error
+        lastEx is IOException -> lastEx
+        else -> IOException("Failed to connect to $host: ${error.message}", error)
     }
 
     private fun handleConnectionSuccess(host: String, connectedAddress: InetAddress) {

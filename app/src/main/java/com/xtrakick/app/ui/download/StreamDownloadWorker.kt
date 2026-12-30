@@ -259,8 +259,14 @@ class StreamDownloadWorker @AssistedInject constructor(
                     val done = offlineRepository.withVideoFiles(offlineVideo, wait = true) { current ->
                         offlineVideo = current
                         offlineRepository.updateStatus(offlineVideo.apply { status = OfflineVideo.STATUS_DOWNLOADING })
-                        runCatching { setForeground(createForegroundInfo(true, firstVideo)) }
-                            .onFailure { notificationManager.notify(firstVideo.id, createForegroundInfo(true, firstVideo).notification) }
+                        val foregroundInfo = createForegroundInfo(true, firstVideo)
+                        try {
+                            setForeground(foregroundInfo)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            notificationManager.notify(firstVideo.id, foregroundInfo.notification)
+                        }
                         val completed = try {
                             download(channelLogin, url, path)
                         } finally {
@@ -462,7 +468,13 @@ class StreamDownloadWorker @AssistedInject constructor(
                 initSegmentBytes?.let { bytes += it }
             })
             if (offlineVideo.name.isNullOrBlank()) {
-                val channel = runCatching { kickRepository.getChannel(channelLogin, forceRefresh = true) }.getOrNull()
+                val channel = try {
+                    kickRepository.getChannel(channelLogin, forceRefresh = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
                 val livestream = channel?.livestream
                 if (livestream != null) {
                     val streamId = livestream.id?.toString()
@@ -471,7 +483,7 @@ class StreamDownloadWorker @AssistedInject constructor(
                         val filesDir = context.filesDir.path
                         File(filesDir, "thumbnails").mkdirs()
                         val filePath = filesDir + File.separator + "thumbnails" + File.separator + streamId
-                        val _ = runCatching {
+                        try {
                             val (status, bytes) = NetworkUtils.fetchBytesRaw(
                                 httpEngine = httpEngine,
                                 cronetEngine = cronetEngine,
@@ -483,6 +495,9 @@ class StreamDownloadWorker @AssistedInject constructor(
                             if (status in 200..299) {
                                 FileOutputStream(filePath).use { it.write(bytes) }
                             }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
                         }
                         filePath
                     } else null
@@ -744,7 +759,13 @@ class StreamDownloadWorker @AssistedInject constructor(
         val networkLibrary = context.prefs().getString(AppConstants.NETWORK_LIBRARY, "OkHttp")
         val emoteQuality = context.prefs().getString(AppConstants.CHAT_IMAGE_QUALITY, "4") ?: "4"
         val useWebp = context.prefs().getBoolean(AppConstants.CHAT_USE_WEBP, true)
-        val resolvedChannel = runCatching { kickRepository.getChannel(channelLogin) }.getOrNull()
+        val resolvedChannel = try {
+            kickRepository.getChannel(channelLogin)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
         val channelId = resolvedChannel?.id?.toString() ?: offlineVideo.channelId
         val chatroomId = resolvedChannel?.chatroom?.id?.toString()
         val badgeList = emptyList<ChatBadge>()
@@ -781,7 +802,13 @@ class StreamDownloadWorker @AssistedInject constructor(
             }
             chatPosition = position
             if (!chatroomId.isNullOrBlank()) {
-                var centrifugoConnection = runCatching { kickRepository.getCentrifugoChatConnection(channelId) }.getOrNull()
+                var centrifugoConnection = try {
+                    kickRepository.getCentrifugoChatConnection(channelId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
                 kickChatWebSocket = KickCentrifugoChatWebSocket(
                     chatroomId = chatroomId,
                     channelId = channelId,

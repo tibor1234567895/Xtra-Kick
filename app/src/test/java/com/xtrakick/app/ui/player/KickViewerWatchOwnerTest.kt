@@ -57,6 +57,27 @@ class KickViewerWatchOwnerTest {
             pollRewards = false,
         )
 
+    @Test
+    fun pauseStopsReportingEvenWhenPreviousDisconnectIsBlocked() {
+        val kick = createKickRepository()
+        val owner = createOwner(kick)
+        val watch = KickViewerWatchWebSocket(kick, "123", "456", null, null)
+        val pending = Job()
+        val heartbeat = Job()
+        try {
+            ReflectionHelpers.setField(owner, "watch", watch)
+            ReflectionHelpers.setField(owner, "stopJob", pending)
+            ReflectionHelpers.setField(watch, "currentViewersHeartbeatJob", heartbeat)
+            owner.onRewardsToggle(false)
+            assertTrue(pending.isActive)
+            assertTrue(heartbeat.isCancelled)
+            assertTrue(ReflectionHelpers.getField<Boolean>(watch, "stopped"))
+        } finally {
+            pending.cancel()
+            owner.release()
+        }
+    }
+
     private fun awaitCancelled(scopeJob: Job) = runBlocking {
         withTimeout(2_000L) { scopeJob.join() }
     }
