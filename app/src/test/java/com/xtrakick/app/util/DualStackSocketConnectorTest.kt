@@ -223,6 +223,7 @@ class DualStackSocketConnectorTest {
 
     @Test
     fun raceConnectionsPropagatesCancellationEvenAfterPriorIpv6IoException() = runBlocking {
+        val ipv6Closed = CompletableDeferred<Unit>()
         val ipv4Started = CompletableDeferred<Unit>()
         val ipv4Closed = CompletableDeferred<Unit>()
         val ipv4Sockets = CopyOnWriteArrayList<TestSocket>()
@@ -238,7 +239,12 @@ class DualStackSocketConnectorTest {
                     addressResolver = { listOf(ipv6Public1, ipv4Public1) },
                     hasRoutableIpv6Provider = { true },
                     socketFactory = {
-                        TestSocket(onCloseHook = { ipv4Closed.complete(Unit) }) { target ->
+                        TestSocket(onCloseHook = { closedTarget ->
+                            when (closedTarget) {
+                                ipv6Public1 -> ipv6Closed.complete(Unit)
+                                ipv4Public1 -> ipv4Closed.complete(Unit)
+                            }
+                        }) { target ->
                             if (target == ipv6Public1) throw SocketException("No route to host")
                             ipv4Started.complete(Unit)
                             ipv4Closed.await()
@@ -251,6 +257,7 @@ class DualStackSocketConnectorTest {
             }
         }
 
+        ipv6Closed.await()
         ipv4Started.await()
         connectJob.cancelAndJoin()
         assertTrue(caught is CancellationException)
@@ -269,7 +276,9 @@ class DualStackSocketConnectorTest {
             addressResolver = { listOf(ipv6Public1, ipv6Public2) },
             hasRoutableIpv6Provider = { true },
             socketFactory = {
-                TestSocket(onCloseHook = { loserClosed.complete(Unit) }) { target ->
+                TestSocket(onCloseHook = { closedTarget ->
+                    if (closedTarget == ipv6Public1) loserClosed.complete(Unit)
+                }) { target ->
                     if (target == ipv6Public1) {
                         loserClosed.await()
                     }
@@ -286,10 +295,11 @@ class DualStackSocketConnectorTest {
     }
 
     private class TestSocket(
-        private val onCloseHook: () -> Unit = {},
+        private val onCloseHook: (InetAddress?) -> Unit = {},
         private val onConnectHook: suspend (InetAddress) -> Unit = {}
     ) : Socket() {
         var connectedAddress: InetAddress? = null
+        @Volatile
         var attemptedAddress: InetAddress? = null
         private var closed = false
         private var connected = false
@@ -313,11 +323,12 @@ class DualStackSocketConnectorTest {
         override fun isClosed(): Boolean = synchronized(this) { closed }
 
         override fun close() {
-            synchronized(this) {
+            val target = synchronized(this) {
                 closed = true
                 connected = false
+                attemptedAddress
             }
-            onCloseHook()
+            onCloseHook(target)
         }
     }
 }
