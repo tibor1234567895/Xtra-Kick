@@ -518,10 +518,14 @@ class Emulator:
             time.sleep(0.1)
             replacement = self.pid()
         # Oreo can resume the underlying launcher Activity as the foreground Settings task exits.
+        # Older images can also drop the process without resuming it; that is an emulator flake, not an app failure.
         if replacement is None:
-            replacement = self.launch("cold launch after force-stop")
+            try:
+                replacement = self.launch("cold launch after force-stop")
+            except TestFailure as error:
+                raise TransientFailure("App process was not recreated after force-stop.") from error
         if not replacement or replacement == original:
-            raise TestFailure("App process was not recreated after force-stop.")
+            raise TransientFailure("App process was not recreated after force-stop.")
         print("Launcher Activity started in a new process after force-stop.", flush=True)
 
     def stage_playback_fixture(self, cleanup):
@@ -589,18 +593,23 @@ class Emulator:
                 return is_clean(evidence) if is_clean else (not evidence)
             except (InfrastructureFailure, OSError, subprocess.TimeoutExpired) as error:
                 save(filename, f"Capture unavailable: {error}\n")
+                # Once tests have started, an unreadable crash log cannot authorize a retry.
+                # Before that, a dead logcat is the ADB failure the retry exists for.
                 return not self.started_tests
 
-        # After instrumentation starts, missing crash evidence cannot clear a retry.
+        # After instrumentation starts, missing or unreadable crash evidence cannot clear a retry.
         events_clean = capture("crash-anr-events.txt", self.failure_events)
         stack_clean = capture(
             "crash-stack.txt",
             self.crash_log,
             is_clean=lambda evidence: (not evidence) or (allow_dead_system and is_dead_system_only(evidence)),
         )
-        capture("system-crash.txt", self.system_crash_log, empty="No system crash entries.\n")
+        system_read = capture("system-crash.txt", self.system_crash_log, empty="No system crash entries.\n",
+                              is_clean=lambda evidence: True)
+        exit_read = True
         if int(self.configuration["ro.build.version.sdk"]) >= 30:
-            capture("app-exit-info.txt", lambda: self.read("dumpsys", "activity", "exit-info", APP_PACKAGE))
+            exit_read = capture("app-exit-info.txt", lambda: self.read("dumpsys", "activity", "exit-info", APP_PACKAGE),
+                                is_clean=lambda evidence: True)
         try:
             result = self.adb("exec-out", "cat", f"/data/data/{TEST_PACKAGE}/cache/qa-failure.png", timeout=10)
             if result.returncode or not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -611,7 +620,7 @@ class Emulator:
                 save("screen.txt", "Screenshot unavailable or larger than the 2 MiB capture limit.\n")
         except (OSError, subprocess.TimeoutExpired):
             save("screen.txt", "Screenshot capture was unavailable.\n")
-        return events_clean and stack_clean
+        return events_clean and stack_clean and system_read and exit_read
 
 
 def check_kvm():

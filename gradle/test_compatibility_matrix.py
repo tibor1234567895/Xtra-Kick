@@ -8,12 +8,14 @@ class TestCompatibilityMatrix(unittest.TestCase):
         for profile, expected, suite in (
             ("smoke", [26], "smoke"),
             ("routine", [26, 30, 33, 36], "smoke"),
-            ("extended", [*range(26, 38), 37], "functional"),
+            ("extended", list(range(26, 37)), "functional"),
             ("release", list(range(26, 37)), "smoke"),
         ):
             with self.subTest(profile=profile):
                 matrix, selected_suite, minified = select(profile, "", "auto")
                 self.assertEqual([lane["sdk"] for lane in matrix["include"]], expected)
+                self.assertTrue(all(lane["page_size"] == 0 and lane["target"] == "default"
+                                    for lane in matrix["include"]))
                 self.assertEqual(selected_suite, suite)
                 self.assertEqual(minified, profile == "release")
 

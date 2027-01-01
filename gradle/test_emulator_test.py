@@ -286,6 +286,18 @@ class InstrumentationResultTest(unittest.TestCase):
             launch.assert_not_called()
         read.assert_called_once_with("am", "force-stop", "--user", "0", APP_PACKAGE)
 
+    def test_force_stop_without_a_new_process_is_retryable(self):
+        for launch_result in (TestFailure("Launcher Activity did not start"), None, "10"):
+            emulator = Emulator("adb", "emulator-5554")
+            with self.subTest(launch_result=launch_result), \
+                    patch.object(emulator, "pid", side_effect=["10", None]), patch.object(emulator, "read"):
+                with patch.object(emulator, "launch", return_value=launch_result) as launch:
+                    if isinstance(launch_result, Exception):
+                        launch.side_effect = launch_result
+                    with self.assertRaises(TransientFailure) as failure:
+                        emulator.relaunch()
+            self.assertIn("not recreated after force-stop", str(failure.exception))
+
     def test_raw_runner_success_requires_positive_matching_test_count(self):
         output = (
             "INSTRUMENTATION_STATUS_CODE: 1\r\n"
@@ -449,6 +461,7 @@ class RetryPolicyTest(unittest.TestCase):
             (TransientFailure("device offline"), "am_anr", "", False),
             (TransientFailure("device offline"), "", "fatal", False),
             (TransientFailure("device offline"), InfrastructureFailure("no logcat"), "", False),
+            (TransientFailure("device offline"), "", InfrastructureFailure("no crash log"), False),
             (InfrastructureFailure("missing runner"), "", "", False),
             (TestFailure("assertion failed"), "", "", False),
         ):
@@ -456,13 +469,43 @@ class RetryPolicyTest(unittest.TestCase):
                 emulator = Emulator("adb", "emulator-5554")
                 emulator.started_tests = True
                 emulator.configuration["ro.build.version.sdk"] = "28"
-                with patch.object(emulator, "failure_events", side_effect=[events]), \
-                        patch.object(emulator, "crash_log", return_value=stack), \
+                crash = patch.object(emulator, "crash_log",
+                                     **({"side_effect": stack} if isinstance(stack, Exception) else {"return_value": stack}))
+                with patch.object(emulator, "failure_events", side_effect=[events]), crash, \
                         patch.object(emulator, "system_crash_log", return_value=""), \
+                        patch.object(emulator, "read", return_value=""), \
                         patch.object(emulator, "adb", return_value=result("unavailable", 1)):
                     emulator.record_failure(Path(tmp), error, "repro", include_device=True)
                 self.assertEqual((Path(tmp) / "retryable").exists(), retry)
                 self.assertTrue((Path(tmp) / "reproduce.txt").is_file())
+
+        for sdk, failing in (("28", "system"), ("30", "exit")):
+            with self.subTest(sdk=sdk, failing=failing), tempfile.TemporaryDirectory() as tmp:
+                emulator = Emulator("adb", "emulator-5554")
+                emulator.started_tests = True
+                emulator.configuration["ro.build.version.sdk"] = sdk
+                system = patch.object(emulator, "system_crash_log",
+                                      side_effect=InfrastructureFailure("no system log") if failing == "system"
+                                      else None, return_value="")
+                dumpsys = patch.object(emulator, "read",
+                                       side_effect=InfrastructureFailure("no exit info") if failing == "exit"
+                                       else None, return_value="")
+                with patch.object(emulator, "failure_events", return_value=""), \
+                        patch.object(emulator, "crash_log", return_value=""), system, dumpsys, \
+                        patch.object(emulator, "adb", return_value=result("unavailable", 1)):
+                    emulator.record_failure(Path(tmp), TransientFailure("device offline"), "repro", include_device=True)
+                self.assertFalse((Path(tmp) / "retryable").exists())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            emulator = Emulator("adb", "emulator-5554")
+            emulator.started_tests = False
+            emulator.configuration["ro.build.version.sdk"] = "28"
+            with patch.object(emulator, "failure_events", side_effect=InfrastructureFailure("no logcat")), \
+                    patch.object(emulator, "crash_log", return_value=""), \
+                    patch.object(emulator, "system_crash_log", return_value=""), \
+                    patch.object(emulator, "adb", return_value=result("unavailable", 1)):
+                emulator.record_failure(Path(tmp), TransientFailure("device offline"), "repro", include_device=True)
+            self.assertTrue((Path(tmp) / "retryable").exists())
 
     def test_system_server_crash_allows_retry_with_collateral_dead_system_exception(self):
         dead_system = "\n".join([
@@ -487,6 +530,7 @@ class RetryPolicyTest(unittest.TestCase):
                 with patch.object(emulator, "failure_events", return_value=""), \
                         patch.object(emulator, "crash_log", return_value=stack), \
                         patch.object(emulator, "system_crash_log", return_value="E/AndroidRuntime(500): Process: system_server"), \
+                        patch.object(emulator, "read", return_value=""), \
                         patch.object(emulator, "adb", return_value=result("unavailable", 1)):
                     emulator.record_failure(
                         Path(tmp),
