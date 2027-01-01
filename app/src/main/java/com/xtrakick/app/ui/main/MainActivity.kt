@@ -342,7 +342,7 @@ class MainActivity : BaseStateActivity() {
         supportFragmentManager.constrainSheets()
         prefs = prefs()
         logLaunchShape("onCreate", intent)
-        if (isDuplicateLauncherTask(intent)) {
+        if (!isTaskRoot && isLauncherIntent(intent)) {
             DiagnosticLogger.w(TAG, "Finishing duplicate launcher task taskId=$taskId flags=${intent?.flags}")
             finish()
             return
@@ -475,9 +475,7 @@ class MainActivity : BaseStateActivity() {
             initialized = true
             Toast.makeText(this, R.string.no_connection, Toast.LENGTH_SHORT).show()
         }
-        if (networkCapabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) {
-            viewModel.checkUpdatesIfNeeded()
-        }
+        checkForUpdatesIfOnline(networkCapabilities)
         initNavigation()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -781,11 +779,22 @@ class MainActivity : BaseStateActivity() {
 
     override fun onStart() {
         super.onStart()
+        checkForUpdatesIfOnline()
+    }
+
+    private fun activeNetworkCapabilities(): NetworkCapabilities? {
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-        val caps = cm.getNetworkCapabilities(cm.activeNetwork)
-        if (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true) {
-            viewModel.checkUpdatesIfNeeded()
-        }
+        return cm.getNetworkCapabilities(cm.activeNetwork)
+    }
+
+    private fun checkForUpdatesIfOnline(
+        capabilities: NetworkCapabilities? = activeNetworkCapabilities(),
+        fromLauncher: Boolean = false,
+    ) {
+        viewModel.checkUpdatesIfNeeded(
+            fromLauncher = fromLauncher,
+            online = capabilities?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true,
+        )
     }
 
     override fun onResume() {
@@ -894,14 +903,15 @@ class MainActivity : BaseStateActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         logLaunchShape("onNewIntent", intent)
+        if (isLauncherIntent(intent)) {
+            checkForUpdatesIfOnline(fromLauncher = true)
+        }
         handleIntent(intent)
     }
 
-    private fun isDuplicateLauncherTask(intent: Intent?): Boolean {
-        return !isTaskRoot &&
-            intent?.action == Intent.ACTION_MAIN &&
-            intent.hasCategory(Intent.CATEGORY_LAUNCHER)
-    }
+    private fun isLauncherIntent(intent: Intent?): Boolean =
+        intent?.action == Intent.ACTION_MAIN &&
+            (intent.hasCategory(Intent.CATEGORY_LAUNCHER) || intent.hasCategory(Intent.CATEGORY_LEANBACK_LAUNCHER))
 
     private fun logLaunchShape(source: String, intent: Intent?) {
         // Lifecycle shape is useful in logcat while debugging launch tasks, but is not an

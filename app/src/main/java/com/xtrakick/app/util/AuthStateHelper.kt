@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.webkit.CookieManager
 import android.webkit.WebStorage
+import com.xtrakick.app.repository.KickRepository
 import androidx.core.content.edit
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -16,6 +17,7 @@ object AuthStateHelper {
     val authStateChanged: SharedFlow<Boolean> = _authStateChanged.asSharedFlow()
 
     fun notifyAuthStateChanged(isLoggedIn: Boolean) {
+        KickRepository.clearActiveAuthScopedMemoryCaches()
         com.xtrakick.app.KickApp.invalidateKickImageHeaderCacheIfInitialized()
         _authStateChanged.tryEmit(isLoggedIn)
     }

@@ -10,12 +10,10 @@ import android.text.TextUtils
 import android.text.method.LinkMovementMethod
 import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
-import android.text.util.Linkify
 import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import android.widget.TextView
-import androidx.core.text.util.LinkifyCompat
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.fragment.app.Fragment
@@ -197,7 +195,7 @@ class ChatPinnedGiftUiHelper(
         if (result.builder.isEmpty()) {
             result.builder.append(context.getString(R.string.pinned_gift_message_fallback))
         }
-        LinkifyCompat.addLinks(result.builder, Linkify.WEB_URLS)
+        ChatAdapterUtils.applyWebLinksIfNeeded(result.builder)
         return result
     }
 

@@ -809,13 +809,20 @@ class StreamDownloadWorker @AssistedInject constructor(
                 } catch (_: Exception) {
                     null
                 }
+                var initialCentrifugoConnection = centrifugoConnection
                 kickChatWebSocket = KickCentrifugoChatWebSocket(
                     chatroomId = chatroomId,
                     channelId = channelId,
                     fetchConnectionUrl = {
-                        val refreshed = kickRepository.getCentrifugoChatConnection(channelId)
-                        if (refreshed != null) centrifugoConnection = refreshed
-                        (refreshed ?: centrifugoConnection)?.wsUrl
+                        val initial = initialCentrifugoConnection
+                        if (initial != null) {
+                            initialCentrifugoConnection = null
+                            initial.wsUrl
+                        } else {
+                            val refreshed = kickRepository.getCentrifugoChatConnection(channelId)
+                            if (refreshed != null) centrifugoConnection = refreshed
+                            (refreshed ?: centrifugoConnection)?.wsUrl
+                        }
                     },
                     fetchAuthToken = { kickRepository.getCentrifugoToken(centrifugoConnection?.clientId) },
                     fetchChannelToken = { channelName -> kickRepository.getCentrifugoChannelToken(channelName) },

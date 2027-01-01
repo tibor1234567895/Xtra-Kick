@@ -20,9 +20,11 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.URLSpan
+import android.text.util.Linkify
 import android.util.Patterns
 import android.view.View
 import androidx.core.text.getSpans
+import androidx.core.text.util.LinkifyCompat
 import androidx.core.content.ContextCompat
 import androidx.core.graphics.ColorUtils
 import androidx.fragment.app.Fragment
@@ -172,6 +174,26 @@ object ChatAdapterUtils {
             preparedMessages.clear()
         }
         chatImageCoordinator.clearCache()
+    }
+
+    internal fun containsUrlCandidate(text: CharSequence): Boolean {
+        val len = text.length
+        if (len < 4) return false
+        for (i in 0 until len) {
+            val ch = text[i]
+            if (ch == ':' && i + 2 < len) {
+                if (text[i + 1] == '/' && text[i + 2] == '/') return true
+            }
+            if (ch == '.' && i > 0 && i + 1 < len) {
+                if (Character.isLetterOrDigit(text[i - 1]) && Character.isLetterOrDigit(text[i + 1])) return true
+            }
+        }
+        return false
+    }
+
+    internal fun applyWebLinksIfNeeded(builder: SpannableStringBuilder) {
+        if (!containsUrlCandidate(builder)) return
+        LinkifyCompat.addLinks(builder, Linkify.WEB_URLS)
     }
 
     private class ThrottledAnimatedDrawable(
@@ -1154,6 +1176,7 @@ object ChatAdapterUtils {
                 }
             }
         }
+        applyWebLinksIfNeeded(builder)
         val result = MessageResult(builder, images, imagePaint, userName, userNameStartIndex, backgroundRes)
         synchronized(preparedMessages) {
             val messageCache = preparedMessages.getOrPut(chatMessage) { mutableMapOf() }

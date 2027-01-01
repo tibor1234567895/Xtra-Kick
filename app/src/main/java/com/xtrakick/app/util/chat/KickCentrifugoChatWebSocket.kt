@@ -7,6 +7,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -92,8 +95,20 @@ class KickCentrifugoChatWebSocket(
         webSocket?.disconnect()
     }
 
+    internal suspend fun fetchChannelTokensInOrder(): List<Pair<String, String?>> = coroutineScope {
+        channelNames.map { channelName ->
+            async {
+                val channelToken = runCatching { fetchChannelToken(channelName) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+                channelName to channelToken
+            }
+        }.awaitAll()
+    }
+
     private suspend fun subscribeAll() = withContext(Dispatchers.IO) {
-        channelNames.forEach { channelName ->
+        val tokensByChannel = fetchChannelTokensInOrder()
+        tokensByChannel.forEach { (channelName, channelToken) ->
             val payload = JSONObject().apply {
                 put("id", commandId.getAndIncrement())
                 put(
@@ -102,9 +117,6 @@ class KickCentrifugoChatWebSocket(
                         put("channel", channelName)
                         // Official app mints a per-subscription token; best-effort —
                         // subscribe without one if minting fails (as before).
-                        val channelToken = runCatching { fetchChannelToken(channelName) }
-                            .onFailure { if (it is CancellationException) throw it }
-                            .getOrNull()
                         if (!channelToken.isNullOrBlank()) {
                             put("token", channelToken)
                         }

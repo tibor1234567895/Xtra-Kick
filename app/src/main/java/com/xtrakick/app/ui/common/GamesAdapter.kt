@@ -4,9 +4,6 @@ import android.annotation.SuppressLint
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.TextView
-import androidx.constraintlayout.helper.widget.Flow
-import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.lifecycleScope
 import androidx.navigation.fragment.findNavController
@@ -157,39 +154,8 @@ class GamesAdapter(
         private fun showTags(tags: List<Tag>?) {
             val context = binding.root.context
             with(binding) {
-                tagsLayout.removeAllViews()
                 if (!tags.isNullOrEmpty() && context.prefs().getBoolean(AppConstants.UI_TAGS, true)) {
-                    tagsLayout.visibility = View.VISIBLE
-                    val tagsFlowLayout = Flow(context).apply {
-                        layoutParams = ConstraintLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT
-                        ).apply {
-                            topToTop = tagsLayout.id
-                            bottomToBottom = tagsLayout.id
-                            startToStart = tagsLayout.id
-                            endToEnd = tagsLayout.id
-                        }
-                        setWrapMode(Flow.WRAP_CHAIN)
-                    }
-                    tagsLayout.addView(tagsFlowLayout)
-                    val ids = mutableListOf<Int>()
-                    for (tag in tags) {
-                        val text = TextView(context)
-                        val id = View.generateViewId()
-                        text.id = id
-                        ids.add(id)
-                        text.text = tag.name
-                        val tagName = tag.name ?: tag.id.orEmpty()
-                        TagFilterHelper.applyTagStyle(text, tagName, activeTags)
-                        if (tag.id != null) {
-                            text.setOnClickListener {
-                                selectTag(tag)
-                            }
-                        }
-                        tagsLayout.addView(text)
-                    }
-                    tagsFlowLayout.referencedIds = ids.toIntArray()
+                    TagFilterHelper.bindGameTags(tagsLayout, tags, activeTags, selectTag)
                 } else {
                     tagsLayout.visibility = View.GONE
                 }

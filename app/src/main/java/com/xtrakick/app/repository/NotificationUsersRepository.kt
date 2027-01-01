@@ -334,7 +334,12 @@ class NotificationUsersRepository @Inject constructor(
     }
 
     suspend fun ensureMetadataSeeded() = withContext(Dispatchers.IO) {
-        if (metadataPrefs?.getBoolean("seeds_initialized_v3", false) == true) return@withContext
+        val defaultPrefs = context?.prefs()
+        if (defaultPrefs?.getBoolean(KEY_SEEDS_INITIALIZED_MIRROR, false) == true) return@withContext
+        if (metadataPrefs?.getBoolean("seeds_initialized_v3", false) == true) {
+            defaultPrefs?.edit { putBoolean(KEY_SEEDS_INITIALIZED_MIRROR, true) }
+            return@withContext
+        }
         val knownSeeds = mapOf(
             "2642629" to ("4head" to "4HEAD"),
             "3124131" to ("sock22" to "Sock22"),
@@ -366,6 +371,7 @@ class NotificationUsersRepository @Inject constructor(
             }
         }
         metadataPrefs?.edit { putBoolean("seeds_initialized_v3", true) }
+        defaultPrefs?.edit { putBoolean(KEY_SEEDS_INITIALIZED_MIRROR, true) }
     }
 
     /**
@@ -439,6 +445,7 @@ class NotificationUsersRepository @Inject constructor(
 
     companion object {
         private const val TAG = "NotificationUsers"
+        private const val KEY_SEEDS_INITIALIZED_MIRROR = "notification_seeds_initialized_v3"
 
         /** Concurrent channel lookups when bulk-enable must resolve login-only entries. */
         private val resolutionSemaphore = Semaphore(8)

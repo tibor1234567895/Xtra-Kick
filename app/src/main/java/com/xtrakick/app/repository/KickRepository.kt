@@ -157,15 +157,18 @@ import org.chromium.net.CronetEngine
 import org.chromium.net.apihelpers.UploadDataProviders
 import org.json.JSONObject
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ExecutorService
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -290,20 +293,20 @@ class KickRepository @Inject constructor(
     private val kickEmoteCatalogCacheTtlMs = 60_000L
     private val kickBadgeUrls = ConcurrentHashMap<String, String>()
     private val kickBadgeScopeLastUsed = ConcurrentHashMap<String, Long>()
-    private val channelCache = boundedCache<Pair<Long, KickChannelResponse>>()
-    private val channelLivestreamCache = boundedCache<Pair<Long, KickChannelLivestream?>>()
-    private val websiteSearchCache = boundedCache<Pair<Long, KickWebsiteSearchResponse>>()
-    private val typesenseSearchCache = boundedCache<Pair<Long, KickTypesenseResult>>()
-    private val videoPagesCache = boundedCache<Pair<Long, KickVideoPage>>()
-    private val webChannelVideosCache = boundedCache<Pair<Long, List<WebVideoMetadata>>>()
-    private val categorySlugById = ConcurrentHashMap<String, String>()
-    private val categorySlugByName = ConcurrentHashMap<String, String>()
-    private val categoryIdBySlug = ConcurrentHashMap<String, String>()
-    private val categoryIdByName = ConcurrentHashMap<String, String>()
-    private val categoryTagsById = ConcurrentHashMap<String, List<String>>()
-    private val categoryTagsBySlug = ConcurrentHashMap<String, List<String>>()
-    private val categoryTagsByName = ConcurrentHashMap<String, List<String>>()
-    private val channelEventCache = boundedCache<Pair<Long, String?>>()
+    private val channelCache = boundedCache<Pair<Long, KickChannelResponse>>(maxEntries = 64)
+    private val channelLivestreamCache = boundedCache<Pair<Long, KickChannelLivestream?>>(maxEntries = 128)
+    private val websiteSearchCache = boundedCache<Pair<Long, KickWebsiteSearchResponse>>(maxEntries = 64)
+    private val typesenseSearchCache = boundedCache<Pair<Long, KickTypesenseResult>>(maxEntries = 64)
+    private val videoPagesCache = boundedCache<Pair<Long, KickVideoPage>>(maxEntries = 64)
+    private val webChannelVideosCache = boundedCache<Pair<Long, List<WebVideoMetadata>>>(maxEntries = 64)
+    private val categorySlugById = boundedCache<String>(maxEntries = 512)
+    private val categorySlugByName = boundedCache<String>(maxEntries = 512)
+    private val categoryIdBySlug = boundedCache<String>(maxEntries = 512)
+    private val categoryIdByName = boundedCache<String>(maxEntries = 512)
+    private val categoryTagsById = boundedCache<List<String>>(maxEntries = 512)
+    private val categoryTagsBySlug = boundedCache<List<String>>(maxEntries = 512)
+    private val categoryTagsByName = boundedCache<List<String>>(maxEntries = 512)
+    private val channelEventCache = boundedCache<Pair<Long, String?>>(maxEntries = 128)
     private val _channelEventTitles = MutableStateFlow<Map<String, String?>>(emptyMap())
     val channelEventTitles = _channelEventTitles.asStateFlow()
     private val channelEventCacheTtlMs = TimeUnit.MINUTES.toMillis(5)
@@ -312,18 +315,29 @@ class KickRepository @Inject constructor(
     private val directoryEventMutex = Mutex()
     @Volatile
     private var browseLanguageCodes: List<String>? = null
-    private val eventStreamsCache = boundedCache<Pair<Long, List<KickEventStream>>>()
-    private val kickSubscriberAccessCache = boundedCache<Pair<Long, Boolean>>()
-    private val kickEmoteCatalogCache = boundedCache<Pair<Long, JsonArray>>()
-    private val kickInlineBadgeSanitizedCache = ConcurrentHashMap<String, String>()
+    private val eventStreamsCache = boundedCache<Pair<Long, List<KickEventStream>>>(maxEntries = 64)
+    private val kickSubscriberAccessCache = boundedCache<Pair<Long, Boolean>>(maxEntries = 128)
+    private val kickEmoteCatalogCache = boundedCache<Pair<Long, JsonArray>>(maxEntries = 64)
+    private val kickInlineBadgeSanitizedCache = boundedCache<String>(maxEntries = 256)
     private val kickBadgeCatalogRefreshAt = ConcurrentHashMap<String, Long>()
     private val inFlightBadgeCatalogs = mutableMapOf<String, CompletableDeferred<BadgeCatalog?>>()
     private val badgeCatalogPermits = Semaphore(2)
-    private val channelPointRewardsCache = boundedCache<Pair<Long, ChannelPointRewardsResult>>()
-    private val playbackUrlCache = boundedCache<Pair<Long, LivePlaybackSource>>()
+    private val channelPointRewardsCache = boundedCache<Pair<Long, ChannelPointRewardsResult>>(maxEntries = 64)
+    private val playbackUrlCache = boundedCache<Pair<Long, LivePlaybackSource>>(maxEntries = 64)
     private val kickBadgeSourceStats = ConcurrentHashMap<KickBadgeSource, Int>()
-    private val clipDownloadUrlCache = ConcurrentHashMap<String, String>()
+    private val clipDownloadUrlCache = boundedCache<String>(maxEntries = 256)
+    private val normalizedBadgeTypeCache = boundedCache<String>(maxEntries = 128)
     private val kickChannelSpecificBadgeTypes = setOf("subscriber", "founder", "sub_gifter")
+    private val kickSubscriberBoolKeys = setOf(
+        "is_subscribed",
+        "subscribed",
+        "is_subscriber",
+        "subscriber",
+        "subscription_active",
+        "is_subscription_active",
+        "viewer_is_subscribed",
+    )
+    private val kickSubscriberStatusKeys = setOf("subscription_status", "subscriber_status", "status")
     private val scopedBadgeAliases by lazy {
         buildMap {
             for (type in listOf("subscriber", "sub_gifter")) {
@@ -347,6 +361,9 @@ class KickRepository @Inject constructor(
     private val kickUlidRandom = SecureRandom()
     private val inFlightChannelRequests = mutableMapOf<String, CompletableDeferred<KickChannelResponse>>()
     private val inFlightChannelLivestreamRequests = mutableMapOf<String, CompletableDeferred<KickChannelLivestream?>>()
+    private val inFlightChannelMeRequests = mutableMapOf<String, CompletableDeferred<String?>>()
+    private val inFlightVideoPageRequests = mutableMapOf<String, CompletableDeferred<String?>>()
+    private val inFlightWebChannelVideosRequests = mutableMapOf<String, CompletableDeferred<List<WebVideoMetadata>>>()
     private val badgeCacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val livestreamPrefetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     // Kick's daily-reward stage videos (idle/unbox/background) are shipped on static.kick.com
@@ -382,18 +399,52 @@ class KickRepository @Inject constructor(
         return error.message?.substringBefore("JSON input:")?.take(200) ?: error.javaClass.simpleName
     }
 
-    // Completed once the persisted badge cache (URLs + refresh gates) is restored; the
-    // per-channel prefetch waits for it so an early channel open cannot bypass the
-    // persisted TTL gates while the restore is still in flight.
+    // Completed once the persisted badge cache (URLs + refresh gates) is restored; started
+    // lazily on first badge/channel access so cold start on Home does not parse the disk cache.
+    private val badgeCacheRestoreStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     private val badgeCacheRestoreBarrier = CompletableDeferred<Unit>()
 
-    init {
-        badgeCacheScope.launch {
-            val _ = runCatching { restoreKickBadgeCacheFromDisk() }
-            badgeCacheRestoreBarrier.complete(Unit)
+    private fun ensureBadgeCacheRestoreStarted() {
+        if (badgeCacheRestoreStarted.compareAndSet(false, true)) {
+            badgeCacheScope.launch {
+                val _ = runCatching { restoreKickBadgeCacheFromDisk() }
+            }.invokeOnCompletion { badgeCacheRestoreBarrier.complete(Unit) }
         }
+    }
+
+    private suspend fun awaitBadgeCacheRestored() {
+        ensureBadgeCacheRestoreStarted()
+        badgeCacheRestoreBarrier.await()
+    }
+
+    init {
+        activeInstance = WeakReference(this)
         stageAssetPrefetchScope.launch {
             val _ = runCatching { RouletteAnimationAssets.ensureDailyAnimationAssetsCached(context, okHttpClient) }
+        }
+    }
+
+    internal fun trimMemory(clearAll: Boolean) {
+        websiteSearchCache.clear()
+        typesenseSearchCache.clear()
+        videoPagesCache.clear()
+        webChannelVideosCache.clear()
+        eventStreamsCache.clear()
+        searchEventsCache = null
+        if (clearAll) {
+            channelCache.clear()
+            channelLivestreamCache.clear()
+            channelEventCache.clear()
+            kickEmoteCatalogCache.clear()
+            kickSubscriberAccessCache.clear()
+            channelPointRewardsCache.clear()
+            playbackUrlCache.clear()
+            kickInlineBadgeSanitizedCache.clear()
+            clipDownloadUrlCache.clear()
+            categoryTagsById.clear()
+            categoryTagsBySlug.clear()
+            categoryTagsByName.clear()
+            reportedLiveStreamKeys.clear()
         }
     }
 
@@ -505,6 +556,51 @@ class KickRepository @Inject constructor(
     private fun accountCacheKey(): String = context.tokenPrefs().let {
         it.getString(AppConstants.KICK_USER_ID, null)
             ?: it.getString(AppConstants.KICK_USER_LOGIN, null).orEmpty()
+    }
+
+    internal data class KickWebSession(
+        val cookies: String?,
+        val bearer: String?,
+        val account: String,
+        val generation: Long,
+        val authCookies: String = extractKickAuthCookies(cookies),
+    ) {
+        fun sameAuthSession(other: KickWebSession): Boolean =
+            generation == other.generation &&
+                account == other.account &&
+                bearer == other.bearer &&
+                authCookies == other.authCookies
+    }
+
+    private val authCacheGeneration = AtomicLong()
+
+    private fun kickWebSession(): KickWebSession {
+        val generation = authCacheGeneration.get()
+        val cookies = getKickCookieHeader()
+        return KickWebSession(cookies, resolveKickWebSessionBearer(cookies, AuthStateHelper.getKickBearerToken(context)), accountCacheKey(), generation)
+    }
+
+    private fun subscriberAccessKey(slug: String, session: KickWebSession): String? {
+        if (session.bearer == null || session.account.isBlank()) return null
+        return "${authScopedCacheKey(session)}|$slug"
+    }
+
+    private fun authScopedCacheKey(session: KickWebSession = kickWebSession()): String {
+        val credentials = listOfNotNull(session.bearer, session.authCookies.takeIf { it.isNotEmpty() }).joinToString("\n")
+        val digest = if (credentials.isBlank()) "none" else MessageDigest.getInstance("SHA-256").digest(credentials.toByteArray())
+            .toHexString()
+        return "${session.generation}|${session.account}|$digest"
+    }
+
+    private fun clearAuthScopedMemoryCaches() {
+        authCacheGeneration.incrementAndGet()
+        kickSubscriberAccessCache.clear()
+        kickEmoteCatalogCache.clear()
+        channelPointRewardsCache.clear()
+        playbackUrlCache.clear()
+        browserFollowToken = null
+        webClipFallbackToken = null
+        cachedKickWebUserId = null
     }
 
     suspend fun getKickPublicApiHeadersWithRefresh(
@@ -1077,17 +1173,9 @@ class KickRepository @Inject constructor(
     }
 
     suspend fun getFollowedChannelsForSync(networkLibrary: String?, expectedAccountId: String): List<KickFollowedChannel> = withContext(Dispatchers.IO) {
-        suspend fun websiteAccountId(): String? {
-            val credential = kickFollowCredentialKey()
-            val root = json.parseToJsonElement(executeKickWebSessionRequest("https://kick.com/api/v1/user")) as? JsonObject
-            val id = (root?.get("id") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
-            if (credential != null && id != null && kickFollowCredentialKey() == credential) {
-                cachedKickWebUserId = credential to id
-            }
-            return id
-        }
+        val credential = kickFollowCredentialKey()
         val websiteMatches = try {
-            websiteAccountId() == expectedAccountId
+            credential != null && getKickWebUserId() == expectedAccountId && kickFollowCredentialKey() == credential
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -1095,7 +1183,9 @@ class KickRepository @Inject constructor(
         }
         if (websiteMatches) {
             val channels = KickFollowSnapshot.collect { cursor -> getFollowedChannelsWebPage(cursor, requireComplete = true) }
-            if (websiteAccountId() != expectedAccountId) throw IOException("Kick follow session changed")
+            if (kickFollowCredentialKey() != credential || getKickWebUserId() != expectedAccountId || kickFollowCredentialKey() != credential) {
+                throw IOException("Kick follow session changed")
+            }
             channels
         } else {
             val authHeader = getKickPublicApiHeadersWithRefresh(networkLibrary)[AppConstants.HEADER_TOKEN]
@@ -1448,45 +1538,27 @@ class KickRepository @Inject constructor(
     suspend fun canAccessKickSubscriberEmotes(channelSlug: String): Boolean = withContext(Dispatchers.IO) {
         val normalizedSlug = channelSlug.trim()
         if (normalizedSlug.isBlank()) return@withContext false
-        val cacheKey = accountCacheKey() + "|" + normalizedSlug.lowercase(Locale.ROOT)
-        kickSubscriberAccessCache[cacheKey]?.let { (cachedAt, cachedValue) ->
-            if (System.currentTimeMillis() - cachedAt <= kickSubscriberAccessCacheTtlMs) {
-                return@withContext cachedValue
-            }
-        }
+        val session = kickWebSession()
+        if (!hasUsableKickWebsiteSession()) return@withContext false
         val currentLogin = context.tokenPrefs().getString(AppConstants.KICK_USER_LOGIN, null)?.takeIf { it.isNotBlank() }
             ?: context.tokenPrefs().getString(AppConstants.USERNAME, null)?.takeIf { it.isNotBlank() }
         if (currentLogin.equals(normalizedSlug, ignoreCase = true)) {
-            kickSubscriberAccessCache[cacheKey] = System.currentTimeMillis() to true
-            return@withContext true
+            return@withContext kickWebSession().sameAuthSession(session)
         }
-        if (!hasKickWebsiteSessionCookie()) {
-            kickSubscriberAccessCache[cacheKey] = System.currentTimeMillis() to false
-            return@withContext false
+        val cacheKey = subscriberAccessKey(normalizedSlug.lowercase(Locale.ROOT), session)
+        cacheKey?.let(kickSubscriberAccessCache::get)?.let { (cachedAt, cachedValue) ->
+            if (System.currentTimeMillis() - cachedAt <= kickSubscriberAccessCacheTtlMs) {
+                return@withContext cachedValue && kickWebSession().sameAuthSession(session)
+            }
         }
-        val root = runCatching {
-            json.parseToJsonElement(
-                executeKickWebSessionRequest("https://kick.com/api/v2/channels/${urlEncode(normalizedSlug)}/me")
-            )
-        }.getOrNull() ?: return@withContext false
-        val canAccess = findBooleanRecursive(
-            root,
-            setOf(
-                "is_subscribed",
-                "subscribed",
-                "is_subscriber",
-                "subscriber",
-                "subscription_active",
-                "is_subscription_active",
-                "viewer_is_subscribed",
-            )
-        ) == true || findPrimitiveRecursive(
-            root,
-            setOf("subscription_status", "subscriber_status", "status")
-        )?.equals("active", ignoreCase = true) == true
-        kickSubscriberAccessCache[cacheKey] = System.currentTimeMillis() to canAccess
-        canAccess
+        val raw = fetchKickChannelMe(normalizedSlug, session) ?: return@withContext false
+        val root = runCatching { json.parseToJsonElement(raw) }.getOrNull() ?: return@withContext false
+        parseKickSubscriberAccess(root)
     }
+
+    private fun parseKickSubscriberAccess(root: JsonElement): Boolean =
+        findBooleanRecursive(root, kickSubscriberBoolKeys) == true ||
+            findPrimitiveRecursive(root, kickSubscriberStatusKeys)?.equals("active", ignoreCase = true) == true
 
     suspend fun loadKickNativeEmoteGroups(
         channelSlug: String,
@@ -1497,13 +1569,14 @@ class KickRepository @Inject constructor(
             return@withContext emptyList()
         }
         val normalizedCurrentSlug = normalizedSlug.lowercase(Locale.ROOT)
-        val cacheKey = accountCacheKey() + "|" + normalizedCurrentSlug
+        val cacheScope = authScopedCacheKey()
+        val cacheKey = "$cacheScope|$normalizedCurrentSlug"
         val cached = kickEmoteCatalogCache[cacheKey]?.takeIf { (cachedAt, _) ->
             System.currentTimeMillis() - cachedAt <= kickEmoteCatalogCacheTtlMs
         }?.second
-        val root = cached ?: fetchKickEmoteCatalog(normalizedSlug)?.also {
-            kickEmoteCatalogCache[cacheKey] = System.currentTimeMillis() to it
-        } ?: return@withContext emptyList()
+        val root = cached ?: fetchKickEmoteCatalog(normalizedSlug) ?: return@withContext emptyList()
+        if (cacheScope != authScopedCacheKey()) return@withContext emptyList()
+        if (cached == null) kickEmoteCatalogCache[cacheKey] = System.currentTimeMillis() to root
         val groups = mutableListOf<KickEmoteGroup>()
         root.forEachIndexed { index, groupElement ->
             val group = groupElement as? JsonObject ?: return@forEachIndexed
@@ -1580,12 +1653,13 @@ class KickRepository @Inject constructor(
         channelId: String? = null,
         forceRefresh: Boolean = false,
     ): ChannelPointRewardsResult {
+        val requestCacheScope = authScopedCacheKey()
         val cacheKey = listOfNotNull(
-            accountCacheKey(),
+            requestCacheScope,
             channelId?.trim()?.takeIf { it.isNotBlank() },
             channelSlug?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
         ).joinToString("|")
-        if (cacheKey.isNotBlank() && !forceRefresh) {
+        if (!forceRefresh) {
             channelPointRewardsCache[cacheKey]?.let { (cachedAt, cached) ->
                 if (System.currentTimeMillis() - cachedAt <= channelPointRewardsCacheTtlMs) {
                     return cached
@@ -1665,14 +1739,13 @@ class KickRepository @Inject constructor(
                 break
             }
         }
+        if (requestCacheScope != authScopedCacheKey()) return ChannelPointRewardsResult()
         return best.also { result ->
             Log.i(
                 pointsDebugTag,
                 "channel points fetch finished slug=${normalizedChannelSlug ?: "<none>"} id=${normalizedChannelId ?: "<none>"} balance=${result.balance ?: "null"} rewards=${result.rewards.size} available=${result.available}",
             )
-            if (cacheKey.isNotBlank()) {
-                channelPointRewardsCache[cacheKey] = System.currentTimeMillis() to result
-            }
+            channelPointRewardsCache[cacheKey] = System.currentTimeMillis() to result
         }
     }
 
@@ -2897,10 +2970,36 @@ class KickRepository @Inject constructor(
             ?: cookies?.let(::extractKickWebAuthToken)
             ?: AuthStateHelper.getKickBearerToken(context)
             ?: return null
-        val authCookies = cookies?.split(';')?.map(String::trim)?.filter {
-            it.substringBefore('=').lowercase(Locale.ROOT) in KICK_FOLLOW_AUTH_COOKIE_NAMES
-        }?.sorted()?.joinToString(";").orEmpty()
-        return "$bearer\n$authCookies"
+        val authCookies = extractKickAuthCookies(cookies)
+        return "${authCacheGeneration.get()}\n$bearer\n$authCookies"
+    }
+
+    private suspend fun fetchKickChannelMe(channelSlug: String, session: KickWebSession = kickWebSession()): String? {
+        val normalizedSlug = channelSlug.lowercase(Locale.ROOT)
+        if (session.bearer == null) return null
+        val cacheKey = subscriberAccessKey(normalizedSlug, session)
+        val inFlightKey = cacheKey ?: "${authScopedCacheKey(session)}|$normalizedSlug"
+        val result = coalesceChannelRequest(inFlightChannelMeRequests, inFlightKey) {
+            try {
+                if (!kickWebSession().sameAuthSession(session)) return@coalesceChannelRequest null
+                executeKickWebSessionRequest(
+                    "https://kick.com/api/v2/channels/${urlEncode(channelSlug)}/me",
+                    session = session,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(tag, "fetchKickChannelMe failed for $channelSlug: ${e.message}")
+                null
+            }
+        }
+        if (!kickWebSession().sameAuthSession(session)) return null
+        if (result != null && cacheKey != null) {
+            runCatching { json.parseToJsonElement(result) }.getOrNull()?.let { root ->
+                kickSubscriberAccessCache[cacheKey] = System.currentTimeMillis() to parseKickSubscriberAccess(root)
+            }
+        }
+        return result
     }
 
     suspend fun setKickAccountFollow(channelSlug: String, follow: Boolean): Boolean = withContext(Dispatchers.IO) {
@@ -2990,12 +3089,7 @@ class KickRepository @Inject constructor(
      */
     suspend fun getKickAccountFollowState(channelSlug: String): Boolean? = withContext(Dispatchers.IO) {
         val slug = channelSlug.trim().takeIf { it.isNotBlank() } ?: return@withContext null
-        val raw = try {
-            executeKickWebSessionRequest("https://kick.com/api/v2/channels/${urlEncode(slug)}/me")
-        } catch (e: Exception) {
-            Log.w(tag, "getKickAccountFollowState failed for $slug: ${e.message}")
-            null
-        } ?: return@withContext null
+        val raw = fetchKickChannelMe(slug) ?: return@withContext null
         runCatching {
             val root = JSONObject(raw)
             val target = root.optJSONObject("data") ?: root
@@ -3094,15 +3188,21 @@ class KickRepository @Inject constructor(
     }
 
     suspend fun getKickWebUserId(allowCache: Boolean = false): String? = withContext(Dispatchers.IO) {
-        val credential = kickFollowCredentialKey()
+        val session = kickWebSession()
+        val credential = kickFollowCredentialKey(session.cookies)
         if (allowCache && credential != null) {
-            cachedKickWebUserId?.takeIf { it.first == credential }?.second?.let { return@withContext it }
+            cachedKickWebUserId?.takeIf { it.first == credential && kickWebSession().sameAuthSession(session) }?.second?.let { return@withContext it }
         }
-        val root = runCatching {
-            json.parseToJsonElement(executeKickWebSessionRequest("https://kick.com/api/v1/user")) as? JsonObject
-        }.getOrNull()
+        val root = try {
+            json.parseToJsonElement(executeKickWebSessionRequest("https://kick.com/api/v1/user", session = session)) as? JsonObject
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        if (!kickWebSession().sameAuthSession(session)) return@withContext null
         val id = (root?.get("id") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
-        if (credential != null && id != null && kickFollowCredentialKey() == credential) {
+        if (credential != null && id != null) {
             cachedKickWebUserId = credential to id
         }
         id
@@ -3375,11 +3475,9 @@ class KickRepository @Inject constructor(
 
     suspend fun getChatHistoryId(channelSlug: String): String? {
         val slug = channelSlug.trim().takeIf { it.isNotBlank() } ?: return null
-        val url = "https://kick.com/api/v2/channels/${urlEncode(slug)}"
-        val root = runCatching {
-            json.parseToJsonElement(getRaw(url, isKickWeb = true)).jsonObject
-        }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return null
-        return root.primitiveOrNull("id")?.takeIf { it.isNotBlank() }
+        return runCatching {
+            getChannel(slug, prefetchBadgeCatalog = false).id?.toString()
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull()?.takeIf { it.isNotBlank() }
     }
 
     suspend fun getInitialRoomState(channelSlug: String?, channelId: String?, forceRefresh: Boolean = false): RoomState? {
@@ -3400,12 +3498,17 @@ class KickRepository @Inject constructor(
         return parseKickRoomState(root)
     }
 
-    suspend fun getChannelLivestream(channelSlug: String, forceRefresh: Boolean = false): KickChannelLivestream? {
+    suspend fun getChannelLivestream(
+        channelSlug: String,
+        forceRefresh: Boolean = false,
+        expectedLivestreamId: Long? = null,
+    ): KickChannelLivestream? {
         val normalizedKey = channelSlug.trim().lowercase(Locale.ROOT)
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
             channelLivestreamCache[normalizedKey]?.let { (cachedAt, cachedLivestream) ->
-                if (cachedLivestream != null && now - cachedAt <= livestreamCacheTtlMs) {
+                val matchesExpected = expectedLivestreamId == null || expectedLivestreamId == cachedLivestream?.id
+                if (cachedLivestream != null && matchesExpected && now - cachedAt <= livestreamCacheTtlMs) {
                     return cachedLivestream
                 }
             }
@@ -3475,21 +3578,32 @@ class KickRepository @Inject constructor(
             channelCache[normalizedSlug]?.second
                 ?: channelId?.trim()?.takeIf { it.isNotBlank() }?.let { channelCache[it]?.second }
 
-        val cacheKey = "$normalizedSlug:$channelId:$limit:${cursor.orEmpty()}:$enrichThumbnails"
-        videoPagesCache[cacheKey]?.takeUnless { forceRefresh }?.let { (cachedAt, page) ->
-            if (System.currentTimeMillis() - cachedAt <= livestreamCacheTtlMs) {
-                val cachedLogo = cachedChannel()?.user?.profileImage?.takeIf { it.isNotBlank() }
-                if (cachedLogo != null) {
-                    page.videos.forEach { video ->
-                        if (video.profileImageUrl.isNullOrBlank()) {
-                            video.profileImageUrl = cachedLogo
-                        }
+        val pageSize = limit.coerceIn(20, 100)
+        val session = kickWebSession()
+        val cacheScope = authScopedCacheKey(session)
+        val pageKey = "$cacheScope|$normalizedSlug:$channelId:$pageSize:${cursor.orEmpty()}"
+        val cacheKey = "$pageKey:$enrichThumbnails"
+        fun lookupCachedPage(): KickVideoPage? {
+            val now = System.currentTimeMillis()
+            fun freshPage(key: String) = videoPagesCache[key]
+                ?.takeIf { (cachedAt, _) -> now - cachedAt <= livestreamCacheTtlMs }?.second
+            val page = freshPage(cacheKey)
+                ?: (if (!enrichThumbnails) freshPage("$pageKey:true") else null)
+                ?: return null
+            if (!session.sameAuthSession(kickWebSession())) return null
+            val cachedLogo = cachedChannel()?.user?.profileImage?.takeIf { it.isNotBlank() }
+            if (cachedLogo != null) {
+                page.videos.forEach { video ->
+                    if (video.profileImageUrl.isNullOrBlank()) {
+                        video.profileImageUrl = cachedLogo
                     }
                 }
-                return page
             }
+            return page
         }
-        val pageSize = limit.coerceIn(20, 100)
+        if (!forceRefresh) {
+            lookupCachedPage()?.let { return it }
+        }
 
         val targetUrl = buildKickUrl(
             baseUrl = "https://kick.com/api/v2/channels/${urlEncode(channelSlug)}/videos",
@@ -3503,14 +3617,16 @@ class KickRepository @Inject constructor(
             }
         )
 
-        val raw = try {
-            getRaw(targetUrl, isKickWeb = true)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            null
+        val raw = coalesceChannelRequest(inFlightVideoPageRequests, "$cacheScope|$targetUrl") {
+            try {
+                getRaw(targetUrl, isKickWeb = true, session = session)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
         }
-        if (raw != null) {
+        if (raw != null && session.sameAuthSession(kickWebSession())) {
             val root = runCatching { json.parseToJsonElement(raw) }.getOrNull()
             val arrays = root?.let(::extractVideoArrays).orEmpty()
             if (root != null && arrays.isNotEmpty()) {
@@ -3529,6 +3645,7 @@ class KickRepository @Inject constructor(
                     channelLogo = channelLogo,
                     webThumbnails = webThumbnails,
                 )
+                if (!session.sameAuthSession(kickWebSession())) return null
                 return KickVideoPage(
                     // Kick may ignore the requested page size; its cursor covers the whole response.
                     videos = parsed.map { it.video },
@@ -3632,28 +3749,35 @@ class KickRepository @Inject constructor(
     }
 
     private suspend fun getWebChannelVideos(numericChannelId: String): List<WebVideoMetadata> {
-        val now = System.currentTimeMillis()
-        webChannelVideosCache[numericChannelId]?.let { (cachedAt, cached) ->
-            if (now - cachedAt <= livestreamCacheTtlMs) {
-                return cached
+        val session = kickWebSession()
+        val cacheKey = "${authScopedCacheKey(session)}|$numericChannelId"
+        fun cachedVideos(): List<WebVideoMetadata>? = webChannelVideosCache[cacheKey]?.let { (cachedAt, cached) ->
+            if (System.currentTimeMillis() - cachedAt <= livestreamCacheTtlMs) {
+                cached
+            } else null
+        }
+        val videos = cachedVideos() ?: coalesceChannelRequest(inFlightWebChannelVideosRequests, cacheKey) {
+            cachedVideos()?.let { return@coalesceChannelRequest it }
+            val url = "https://web.kick.com/api/v1/channels/${urlEncode(numericChannelId)}/videos"
+            val raw = try {
+                getRaw(url, isKickWeb = true, session = session)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                return@coalesceChannelRequest emptyList()
             }
+            val root = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject
+                ?: return@coalesceChannelRequest emptyList()
+            val data = root.arrayOrNull("data") ?: return@coalesceChannelRequest emptyList()
+            val entries = data.mapNotNull { element ->
+                (element as? JsonObject)?.let(::parseWebVideoMetadata)
+            }
+            if (session.sameAuthSession(kickWebSession())) {
+                webChannelVideosCache[cacheKey] = System.currentTimeMillis() to entries
+            }
+            entries
         }
-        val url = "https://web.kick.com/api/v1/channels/${urlEncode(numericChannelId)}/videos"
-        val raw = try {
-            getRaw(url, isKickWeb = true)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            return emptyList()
-        }
-        val root = runCatching { json.parseToJsonElement(raw) }.getOrNull() as? JsonObject ?: return emptyList()
-        val data = root.arrayOrNull("data") ?: return emptyList()
-        val entries = data.mapNotNull { element ->
-            (element as? JsonObject)?.let(::parseWebVideoMetadata)
-        }
-        return entries.also {
-            webChannelVideosCache[numericChannelId] = System.currentTimeMillis() to it
-        }
+        return videos.takeIf { session.sameAuthSession(kickWebSession()) }.orEmpty()
     }
 
     suspend fun getChannelClips(channelSlug: String, channelId: String? = null, limit: Int = 20): List<Clip> =
@@ -4315,6 +4439,7 @@ class KickRepository @Inject constructor(
         }
         val url = "https://web.kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history?$query"
         val raw = getRaw(url, isKickWeb = true)
+        awaitBadgeCacheRestored()
         val root = json.parseToJsonElement(raw)
         return parseChatHistoryPage(root, raw, requireCompletePage).also { parsed ->
             if (parsed.messages.isEmpty() && isKickRecentChatDebugEnabled()) {
@@ -4329,6 +4454,7 @@ class KickRepository @Inject constructor(
     suspend fun getLiveChatHistory(channelOrChatroomId: String): KickMessagesData {
         val url = "https://web.kick.com/api/v1/chat/${urlEncode(channelOrChatroomId)}/history"
         val raw = getRaw(url, isKickWeb = true)
+        awaitBadgeCacheRestored()
         val root = json.parseToJsonElement(raw)
         return parseChatHistoryPage(root, raw).also { parsed ->
             if (parsed.messages.isEmpty() && isKickRecentChatDebugEnabled()) {
@@ -6391,11 +6517,11 @@ class KickRepository @Inject constructor(
         return channel.livestream?.playbackUrl ?: channel.playbackUrl?.takeIf { channel.livestream != null }
     }
 
-    suspend fun getChannelPlaybackUrl(channelSlug: String): String? {
+    private suspend fun getChannelPlaybackUrl(channelSlug: String, session: KickWebSession): String? {
         val normalizedSlug = channelSlug.trim().lowercase(Locale.ROOT)
         if (normalizedSlug.isBlank()) return null
         val url = "https://kick.com/api/v2/channels/${urlEncode(normalizedSlug)}/playback-url"
-        val raw = requestWatchData(url) ?: return null
+        val raw = requestWatchData(url, session) ?: return null
         return parsePlaybackUrlResponse(raw)
     }
 
@@ -6407,8 +6533,8 @@ class KickRepository @Inject constructor(
         )
     }
 
-    private fun playbackCacheKey(channelSlug: String, tracking: Boolean): String =
-        accountCacheKey() + "|" + tracking + "|" + channelSlug.trim().lowercase(Locale.ROOT)
+    private fun playbackCacheKey(channelSlug: String, tracking: Boolean, cacheScope: String = authScopedCacheKey()): String =
+        "$cacheScope|$tracking|${channelSlug.trim().lowercase(Locale.ROOT)}"
 
     data class LivePlaybackSource(
         val url: String,
@@ -6417,9 +6543,13 @@ class KickRepository @Inject constructor(
         val vodId: String? = null,
     )
 
-    private fun getCachedLivePlayback(channelSlug: String, tracking: Boolean = isWatchTrackingEnabled()): LivePlaybackSource? {
+    private fun getCachedLivePlayback(
+        channelSlug: String,
+        tracking: Boolean = isWatchTrackingEnabled(),
+        cacheScope: String = authScopedCacheKey(),
+    ): LivePlaybackSource? {
         if (channelSlug.isBlank()) return null
-        val key = playbackCacheKey(channelSlug, tracking)
+        val key = playbackCacheKey(channelSlug, tracking, cacheScope)
         val cached = playbackUrlCache[key] ?: return null
         if (System.currentTimeMillis() - cached.first < PLAYBACK_URL_CACHE_TTL_MS) {
             return cached.second
@@ -6428,22 +6558,27 @@ class KickRepository @Inject constructor(
         return null
     }
 
-    private fun cacheLivePlayback(channelSlug: String, url: String, livestream: KickChannelLivestream?, tracking: Boolean): LivePlaybackSource {
-        val key = playbackCacheKey(channelSlug, tracking)
+    private fun cacheLivePlayback(
+        channelSlug: String,
+        url: String,
+        livestream: KickChannelLivestream?,
+        tracking: Boolean,
+        requestCacheScope: String,
+        requireMatchingSession: Boolean = false,
+    ): LivePlaybackSource? {
+        val sessionMatches = requestCacheScope == authScopedCacheKey()
+        if (requireMatchingSession && !sessionMatches) return null
         val source = LivePlaybackSource(
             url = url,
             livestreamId = livestream?.id?.toString(),
             startedAt = livestream?.createdAt,
             vodId = livestream?.vodId?.takeIngestionVodId(),
         )
-        if (tracking == isWatchTrackingEnabled()) playbackUrlCache[key] = System.currentTimeMillis() to source
+        if (sessionMatches && tracking == isWatchTrackingEnabled()) {
+            val key = playbackCacheKey(channelSlug, tracking, requestCacheScope)
+            playbackUrlCache[key] = System.currentTimeMillis() to source
+        }
         return source
-    }
-
-    fun evictPlaybackUrl(channelSlug: String) {
-        if (channelSlug.isBlank()) return
-        playbackUrlCache.remove(playbackCacheKey(channelSlug, true))
-        playbackUrlCache.remove(playbackCacheKey(channelSlug, false))
     }
 
     fun prefetchPlaybackUrl(channelSlug: String) {
@@ -6471,15 +6606,24 @@ class KickRepository @Inject constructor(
         val expectedStart = expectedStartedAt?.let(KickApiHelper::parseIso8601DateUTC)
         val expectsBroadcast = !expectedLivestreamId.isNullOrBlank() || expectedStart != null
         val tracking = isWatchTrackingEnabled()
+        var session = kickWebSession()
+        var requestCacheScope = authScopedCacheKey(session)
         if (!forceRefresh) {
-            val cached = getCachedLivePlayback(normalizedSlug, tracking)
+            val cached = getCachedLivePlayback(normalizedSlug, tracking, requestCacheScope)
             if (cached != null) {
                 val matchesExpected = when {
                     !expectsBroadcast -> true
                     !expectedLivestreamId.isNullOrBlank() && cached.livestreamId != null -> expectedLivestreamId == cached.livestreamId
                     else -> expectedStart != null && expectedStart == cached.startedAt?.let(KickApiHelper::parseIso8601DateUTC)
                 }
-                if (matchesExpected && (!tracking || isWatchTrackingEnabled())) return@coroutineScope cached
+                val trackingValid = !tracking || isWatchTrackingEnabled()
+                if (matchesExpected && trackingValid && requestCacheScope == authScopedCacheKey()) {
+                    return@coroutineScope cached
+                }
+            }
+            if (requestCacheScope != authScopedCacheKey()) {
+                session = kickWebSession()
+                requestCacheScope = authScopedCacheKey(session)
             }
         }
 
@@ -6489,7 +6633,7 @@ class KickRepository @Inject constructor(
         val authenticatedUrlDeferred = if (isRewardsEligible) {
             async {
                 try {
-                    getChannelPlaybackUrl(normalizedSlug)
+                    getChannelPlaybackUrl(normalizedSlug, session)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (_: Exception) {
@@ -6508,12 +6652,20 @@ class KickRepository @Inject constructor(
         if (livestream != null) {
             if (authenticatedUrlDeferred != null) {
                 val authenticatedUrl = authenticatedUrlDeferred.await()
-                if (!authenticatedUrl.isNullOrBlank() && isWatchTrackingEnabled()) {
-                    return@coroutineScope cacheLivePlayback(normalizedSlug, authenticatedUrl, livestream, tracking)
+                val sessionUnchanged = requestCacheScope == authScopedCacheKey()
+                if (!authenticatedUrl.isNullOrBlank() && isWatchTrackingEnabled() && sessionUnchanged) {
+                    cacheLivePlayback(
+                        normalizedSlug,
+                        authenticatedUrl,
+                        livestream,
+                        tracking,
+                        requestCacheScope,
+                        requireMatchingSession = true,
+                    )?.let { return@coroutineScope it }
                 }
             }
             val fallbackUrl = livestream.playbackUrl?.takeIf { it.isNotBlank() }
-            return@coroutineScope fallbackUrl?.let { cacheLivePlayback(normalizedSlug, it, livestream, tracking) }
+            return@coroutineScope fallbackUrl?.let { cacheLivePlayback(normalizedSlug, it, livestream, tracking, requestCacheScope) }
         }
 
         authenticatedUrlDeferred?.cancel()
@@ -6521,7 +6673,8 @@ class KickRepository @Inject constructor(
         if (livestreamResult.isSuccess) {
             // Kick answered with no active stream — the channel is offline.
             // The channel-level playback_url is a stale token that 403/404s forever.
-            evictPlaybackUrl(normalizedSlug)
+            playbackUrlCache.remove(playbackCacheKey(normalizedSlug, true, requestCacheScope))
+            playbackUrlCache.remove(playbackCacheKey(normalizedSlug, false, requestCacheScope))
             return@coroutineScope null
         }
 
@@ -6536,7 +6689,7 @@ class KickRepository @Inject constructor(
         val channel = channelResult.getOrNull()
         val playableUrl = channel?.let(::getPlayableUrl)?.takeIf { it.isNotBlank() }
         if (playableUrl != null) {
-            return@coroutineScope cacheLivePlayback(normalizedSlug, playableUrl, channel.livestream, tracking)
+            return@coroutineScope cacheLivePlayback(normalizedSlug, playableUrl, channel.livestream, tracking, requestCacheScope)
         }
 
         // If both resolution attempts failed due to network / IO exceptions, propagate the
@@ -6556,28 +6709,39 @@ class KickRepository @Inject constructor(
         return requestWatchData("https://kick.com/current-viewers?ids[]=${urlEncode(normalizedId)}")
     }
 
-    private suspend fun requestWatchData(url: String): String? {
+    private suspend fun requestWatchData(url: String, session: KickWebSession = kickWebSession()): String? {
         currentCoroutineContext().ensureActive()
-        if (!isWatchTrackingEnabled()) return null
+        if (!isWatchTrackingEnabled() || !session.sameAuthSession(kickWebSession())) return null
         val response = try {
-            executeKickWebSessionRequest(url, watchRequest = true)
+            executeKickWebSessionRequest(url, watchRequest = true, session = session)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
-            if (!isWatchTrackingEnabled()) return null
+            if (!isWatchTrackingEnabled() || !session.sameAuthSession(kickWebSession())) return null
             try {
-                getRaw(url, isKickWeb = true, watchRequest = true)
+                getRaw(url, isKickWeb = true, watchRequest = true, session = session)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 null
             }
         }
-        return response?.takeIf { isWatchTrackingEnabled() }
+        return response?.takeIf { isWatchTrackingEnabled() && session.sameAuthSession(kickWebSession()) }
     }
 
     companion object {
+        @Volatile
+        private var activeInstance: WeakReference<KickRepository>? = null
+
+        internal fun trimActiveMemory(clearAll: Boolean) {
+            activeInstance?.get()?.trimMemory(clearAll)
+        }
+
+        internal fun clearActiveAuthScopedMemoryCaches() {
+            activeInstance?.get()?.clearAuthScopedMemoryCaches()
+        }
+
         internal fun videoDurationSeconds(video: JsonObject): String? {
             val seconds = video.firstLongOrNull("duration_seconds", "length_seconds")
             val duration = seconds ?: video.firstLongOrNull("duration")?.takeIf { it >= 0L }?.div(1000L)
@@ -6590,7 +6754,15 @@ class KickRepository @Inject constructor(
             "KickMobile/$KICK_MOBILE_APP_VERSION (com.kick.mobile; platform: android; build:60007008)"
         private val UUID_V7_REGEX =
             Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-7[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$")
-        private val KICK_FOLLOW_AUTH_COOKIE_NAMES = setOf("session_token", "auth-token", "kick_session")
+        private val KICK_AUTH_IDENTITY_COOKIE_NAMES = setOf("session_token", "auth-token")
+
+        private fun extractKickAuthCookies(cookies: String?): String =
+            cookies?.splitToSequence(';')
+                ?.map(String::trim)
+                ?.filter { it.substringBefore('=').lowercase(Locale.ROOT) in KICK_AUTH_IDENTITY_COOKIE_NAMES }
+                ?.sorted()
+                ?.joinToString(";")
+                .orEmpty()
 
         /** Fixed client token the official app sends as X-CLIENT-TOKEN on the viewer socket token fetch. */
         private val KICK_VIEWER_CLIENT_TOKEN = BuildConfig.KICK_VIEWER_CLIENT_TOKEN
@@ -6831,6 +7003,7 @@ class KickRepository @Inject constructor(
     }
 
     private fun cacheBadgeArtwork(badges: List<BadgeArtwork>, scopeIds: List<String>): Boolean {
+        ensureBadgeCacheRestoreStarted()
         var changed = false
         fun cache(prefix: String, badge: BadgeArtwork) {
             if (kickBadgeUrls.put("$prefix:${badge.version}", badge.url) != badge.url) changed = true
@@ -6850,6 +7023,7 @@ class KickRepository @Inject constructor(
     }
 
     internal fun resolveKickBadgeUrl(type: String, version: String, chatScopeId: String? = null): String? {
+        ensureBadgeCacheRestoreStarted()
         val channelSpecific = isKickChannelSpecificBadgeType(type)
         val normalizedScopeId = chatScopeId?.takeIf { it.isNotBlank() }?.let(::normalizeKickBadgeScope)
         kickBadgeTypeCandidates(type, forCache = normalizedScopeId != null && channelSpecific).forEach { candidate ->
@@ -6939,9 +7113,10 @@ class KickRepository @Inject constructor(
     internal fun resolveKickInlineBadgeUrl(normalizedType: String, version: String? = null): String? {
         val dataUri = KickInlineBadgeData.forBadge(normalizedType, version) ?: return null
         val cacheKey = if (version != null) "$normalizedType:$version" else normalizedType
-        return kickInlineBadgeSanitizedCache.computeIfAbsent(cacheKey) {
-            sanitizeKickInlineBadgeDataUri(dataUri)
-        }
+        kickInlineBadgeSanitizedCache[cacheKey]?.let { return it }
+        val sanitized = sanitizeKickInlineBadgeDataUri(dataUri)
+        kickInlineBadgeSanitizedCache[cacheKey] = sanitized
+        return sanitized
     }
 
     private fun sanitizeKickInlineBadgeDataUri(dataUri: String): String {
@@ -7046,7 +7221,8 @@ class KickRepository @Inject constructor(
         }.toList()
     }
 
-    private fun normalizeKickBadgeType(type: String): String {
+    internal fun normalizeKickBadgeType(type: String): String {
+        normalizedBadgeTypeCache[type]?.let { return it }
         val normalized = try {
             type.trim()
                 .lowercase(Locale.ROOT)
@@ -7063,30 +7239,35 @@ class KickRepository @Inject constructor(
         }
         // Kick's platform founder badge ("kick_founder22") is a global badge and must
         // not collapse into a channel's founder badge ("founder").
-        if (normalized.startsWith("kick_founder")) return "kick_founder"
-        return when (normalized) {
-            "sub", "subscription", "subscribers" -> "subscriber"
-            "subgift", "sub_gift", "gift_sub", "gift_subscriber", "subscriber_gifter", "subscription_gifter", "gifter" -> "sub_gifter"
-            "mod", "mods", "channel_moderator", "chat_moderator" -> "moderator"
-            "host", "channel_host", "streamer", "owner" -> "broadcaster"
-            "verification", "verified_user", "is_verified" -> "verified"
-            "vips", "channel_vip" -> "vip"
-            "kick_staff", "admin", "super_admin" -> "staff"
-            "founders", "founding" -> "founder"
-            "og", "original" -> "og"
-            else -> when {
-                normalized.contains("moderator") -> "moderator"
-                normalized.contains("broadcaster") || normalized.contains("host") || normalized.contains("streamer") -> "broadcaster"
-                normalized.contains("staff") || normalized.contains("admin") -> "staff"
-                normalized.contains("vip") -> "vip"
-                normalized.contains("verified") -> "verified"
-                normalized.contains("founder") -> "founder"
-                normalized.contains("gift") && normalized.contains("sub") -> "sub_gifter"
-                normalized.contains("gifter") -> "sub_gifter"
-                normalized.contains("sub") -> "subscriber"
-                else -> normalized
+        val resolved = if (normalized.startsWith("kick_founder")) {
+            "kick_founder"
+        } else {
+            when (normalized) {
+                "sub", "subscription", "subscribers" -> "subscriber"
+                "subgift", "sub_gift", "gift_sub", "gift_subscriber", "subscriber_gifter", "subscription_gifter", "gifter" -> "sub_gifter"
+                "mod", "mods", "channel_moderator", "chat_moderator" -> "moderator"
+                "host", "channel_host", "streamer", "owner" -> "broadcaster"
+                "verification", "verified_user", "is_verified" -> "verified"
+                "vips", "channel_vip" -> "vip"
+                "kick_staff", "admin", "super_admin" -> "staff"
+                "founders", "founding" -> "founder"
+                "og", "original" -> "og"
+                else -> when {
+                    normalized.contains("moderator") -> "moderator"
+                    normalized.contains("broadcaster") || normalized.contains("host") || normalized.contains("streamer") -> "broadcaster"
+                    normalized.contains("staff") || normalized.contains("admin") -> "staff"
+                    normalized.contains("vip") -> "vip"
+                    normalized.contains("verified") -> "verified"
+                    normalized.contains("founder") -> "founder"
+                    normalized.contains("gift") && normalized.contains("sub") -> "sub_gifter"
+                    normalized.contains("gifter") -> "sub_gifter"
+                    normalized.contains("sub") -> "subscriber"
+                    else -> normalized
+                }
             }
         }
+        normalizedBadgeTypeCache[type] = resolved
+        return resolved
     }
 
     private suspend fun fetchKickBadgeCatalog(slug: String): BadgeCatalog {
@@ -7298,7 +7479,7 @@ class KickRepository @Inject constructor(
         val slug = channel.slug?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val scopes = extractKickChannelScopeIds(channel)
         val key = channel.id?.let { "channel:$it" } ?: "login:${slug.lowercase(Locale.ROOT)}"
-        badgeCacheRestoreBarrier.await()
+        awaitBadgeCacheRestored()
 
         fun fresh(): Boolean {
             if (forceRefresh) return false
@@ -7496,46 +7677,53 @@ class KickRepository @Inject constructor(
     }
 
     internal fun restoreKickBadgeCacheFromDisk() {
+        badgeCacheRestoreStarted.set(true)
         synchronized(badgeCacheDiskLock) {
             val legacyRaw = context.prefs().getString(kickBadgeCacheKey, null)
             val raw = legacyRaw ?: runCatching {
                 kickBadgeCacheFile().takeIf { it.isFile }?.readText()
-            }.getOrNull() ?: return
+            }.getOrNull() ?: return@synchronized
             runCatching {
-                json.parseToJsonElement(raw).jsonObject
+                JSONObject(raw)
             }.onSuccess { root ->
-                val entries = root["entries"] as? JsonObject
-                fun storedUrl(value: JsonElement?): String? =
-                    (value as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() && !isFallbackBadgeUrl(it) }
-                entries?.forEach { (key, value) ->
-                    if (isStaleChannelFounderBadgeKey(key)) return@forEach
-                    val url = storedUrl(value) ?: return@forEach
-                    val canonical = canonicalScopedBadgeKey(key)
-                    if (canonical == key) {
-                        kickBadgeUrls.putIfAbsent(key, url)
-                        return@forEach
-                    }
-                    // Preserve different artwork even when the alias precedes the canonical entry.
-                    val stored = storedUrl(entries[canonical])
-                    if (stored != null && stored != url) {
-                        kickBadgeUrls.putIfAbsent(key, url)
-                        return@forEach
-                    }
-                    val existing = kickBadgeUrls.putIfAbsent(canonical, url)
-                    if (existing != null && existing != url) kickBadgeUrls.putIfAbsent(key, url)
+                val entries = root.optJSONObject("entries")
+                fun storedUrl(obj: JSONObject, k: String): String? {
+                    if (obj.isNull(k)) return null
+                    return obj.optString(k, "").takeIf { it.isNotBlank() && !isFallbackBadgeUrl(it) }
                 }
-                val refreshed = root["refreshed"] as? JsonObject
-                refreshed?.forEach { (key, value) ->
-                    if (key == "app_open_web" || key.startsWith("web:")) return@forEach
-                    val ts = (value as? JsonPrimitive)?.longOrNull ?: (value as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: return@forEach
-                    if (ts > 0L) {
-                        // Old gates covered only the channel ID or slug, never an unrelated room or user.
-                        val scope = when {
-                            ':' in key -> key
-                            key.toLongOrNull() != null -> "channel:$key"
-                            else -> "login:$key"
+                if (entries != null) {
+                    entries.keys().forEach { key ->
+                        if (isStaleChannelFounderBadgeKey(key)) return@forEach
+                        val url = storedUrl(entries, key) ?: return@forEach
+                        val canonical = canonicalScopedBadgeKey(key)
+                        val canonicalUrl = storedUrl(entries, canonical)
+                        if (canonical == key || (canonicalUrl != null && canonicalUrl != url)) {
+                            kickBadgeUrls.putIfAbsent(key, url)
+                        } else {
+                            val existing = kickBadgeUrls.putIfAbsent(canonical, url)
+                            if (existing != null && existing != url) kickBadgeUrls.putIfAbsent(key, url)
                         }
-                        kickBadgeCatalogRefreshAt[scope] = ts
+                    }
+                }
+                val refreshed = root.optJSONObject("refreshed")
+                if (refreshed != null) {
+                    refreshed.keys().forEach { key ->
+                        if (key == "app_open_web" || key.startsWith("web:")) return@forEach
+                        val rawVal = refreshed.opt(key)
+                        val ts = when (rawVal) {
+                            is Number -> rawVal.toLong()
+                            is String -> rawVal.toLongOrNull()
+                            else -> null
+                        } ?: return@forEach
+                        if (ts > 0L) {
+                            // Old gates covered only the channel ID or slug, never an unrelated room or user.
+                            val scope = when {
+                                ':' in key -> key
+                                key.toLongOrNull() != null -> "channel:$key"
+                                else -> "login:$key"
+                            }
+                            kickBadgeCatalogRefreshAt[scope] = ts
+                        }
                     }
                 }
                 if (legacyRaw != null && persistKickBadgeCacheToDisk()) {
@@ -7551,6 +7739,7 @@ class KickRepository @Inject constructor(
                 }
             }
         }
+        badgeCacheRestoreBarrier.complete(Unit)
     }
 
     private suspend inline fun <reified T> get(url: String, isKickWeb: Boolean = false): T = withContext(Dispatchers.IO) {
@@ -7565,8 +7754,14 @@ class KickRepository @Inject constructor(
         }
     }
 
-    private suspend fun getRaw(url: String, isKickWeb: Boolean = false, watchRequest: Boolean = false): String = withContext(Dispatchers.IO) {
-        val request = createRequestBuilder(url, isKickWeb).build()
+    private suspend fun getRaw(
+        url: String,
+        isKickWeb: Boolean = false,
+        watchRequest: Boolean = false,
+        session: KickWebSession? = null,
+    ): String = withContext(Dispatchers.IO) {
+        val activeSession = if (isKickWeb) session ?: kickWebSession() else null
+        val request = createRequestBuilder(url, isKickWeb, activeSession).build()
         if (watchRequest && !isWatchTrackingEnabled()) return@withContext ""
         okHttpClient.newCall(request).useCancellable { response ->
             if (!response.isSuccessful) {
@@ -7577,7 +7772,7 @@ class KickRepository @Inject constructor(
             // CookieManager, so without this the XSRF-TOKEN cookie never lands in the jar —
             // and session-gated endpoints (e.g. /points, /me) reject the request (401). Harvest
             // and persist them so the next kick.com web call carries the full session.
-            if (isKickWeb) {
+            if (isKickWeb && activeSession != null && activeSession.sameAuthSession(kickWebSession())) {
                 persistWebResponseCookies(response.headers("Set-Cookie"))
             }
             response.body.boundedString()
@@ -7601,9 +7796,10 @@ class KickRepository @Inject constructor(
         method: String = if (post) "POST" else "GET",
         requireAuth: Boolean = true,
         watchRequest: Boolean = false,
+        session: KickWebSession? = null,
     ): String {
-        val cookies = getKickCookieHeader()
-        val bearer = resolveKickWebSessionBearer(cookies, AuthStateHelper.getKickBearerToken(context))
+        val activeSession = session ?: kickWebSession()
+        val bearer = activeSession.bearer
         val explicitAuth = extraHeaders.keys.any { it.equals("Authorization", ignoreCase = true) }
         if (requireAuth && !explicitAuth && bearer == null) {
             throw IOException("Kick login is required.")
@@ -7613,7 +7809,7 @@ class KickRepository @Inject constructor(
         } catch (t: Throwable) {
             DiagnosticLogger.w(tag, "Failed to resolve CronetEngine, falling back to OkHttp", t)
             null
-        } ?: return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest)
+        } ?: return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest, activeSession)
         if (watchRequest && !isWatchTrackingEnabled()) return ""
         return executeKickWebSessionRequestWithCronet(
             engine = engine,
@@ -7623,9 +7819,8 @@ class KickRepository @Inject constructor(
             extraHeaders = extraHeaders,
             method = method,
             watchRequest = watchRequest,
-            cookies = cookies,
-            bearer = bearer,
             explicitAuth = explicitAuth,
+            session = activeSession,
         )
     }
 
@@ -7637,10 +7832,10 @@ class KickRepository @Inject constructor(
         extraHeaders: Map<String, String>,
         method: String,
         watchRequest: Boolean,
-        cookies: String?,
-        bearer: String?,
         explicitAuth: Boolean,
+        session: KickWebSession,
     ): String {
+        val (cookies, bearer) = session
         DiagnosticLogger.i(tag, "executeKickWebSessionRequest [Cronet] $method $url")
         val response = try {
             withTimeout(15_000L) {
@@ -7681,13 +7876,13 @@ class KickRepository @Inject constructor(
             // stalled Cronet request rather than a caller cancellation: fall back to OkHttp
             // instead of rethrowing it as if the download had been cancelled.
             Log.w(tag, "Cronet web session request timed out for $url, falling back to OkHttp: ${e.message}")
-            return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest)
+            return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest, session)
         } catch (e: CancellationException) {
             // A real caller cancellation must propagate untouched so the scope stays cancelled.
             throw e
         } catch (e: Exception) {
             Log.w(tag, "Cronet web session request failed for $url, falling back to OkHttp: ${e.message}")
-            return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest)
+            return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest, session)
         }
         val statusCode = response.first.httpStatusCode
         val raw = String(response.second, Charsets.UTF_8)
@@ -7700,7 +7895,7 @@ class KickRepository @Inject constructor(
             throw KickWebResponseException(statusCode, raw, "Kick request failed ($statusCode) for $url")
         }
         Log.w(tag, "Cronet web session request failed for $url ($statusCode), falling back to OkHttp")
-        return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest)
+        return executeKickWebSessionRequestWithOkHttp(url, body, post, extraHeaders, method, watchRequest, session)
     }
 
     private suspend fun executeKickWebSessionRequestWithOkHttp(
@@ -7710,10 +7905,11 @@ class KickRepository @Inject constructor(
         extraHeaders: Map<String, String> = emptyMap(),
         method: String = if (post) "POST" else "GET",
         watchRequest: Boolean,
+        session: KickWebSession,
     ): String {
         DiagnosticLogger.i(tag, "executeKickWebSessionRequestWithOkHttp $method $url")
         return withContext(Dispatchers.IO) {
-            val builder = createRequestBuilder(url, isKickWeb = true)
+            val builder = createRequestBuilder(url, isKickWeb = true, session = session)
             extraHeaders.forEach { (name, value) -> builder.header(name, value) }
             when {
                 method != "GET" && (post || body != null || method == "POST") -> {
@@ -7763,7 +7959,11 @@ class KickRepository @Inject constructor(
             ?: throw IOException("Kick login is required.")
     }
 
-    private fun createRequestBuilder(url: String, isKickWeb: Boolean = false): Request.Builder {
+    private fun createRequestBuilder(
+        url: String,
+        isKickWeb: Boolean = false,
+        session: KickWebSession? = null,
+    ): Request.Builder {
         return Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0 (Android) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Mobile Safari/537.36")
@@ -7778,15 +7978,14 @@ class KickRepository @Inject constructor(
                     header("Referer", buildKickWebReferer(url))
                     header("Accept", "application/json, text/plain, */*")
                     header("x-app-platform", "web")
-                    val cookies = getKickCookieHeader()
+                    val (cookies, bearer) = session ?: kickWebSession()
                     if (cookies != null) {
                         header("Cookie", cookies)
                         extractKickXsrfToken(cookies)?.let { xsrfToken ->
                             header("X-XSRF-TOKEN", xsrfToken)
                         }
                     }
-                    resolveKickWebSessionBearer(cookies, AuthStateHelper.getKickBearerToken(context))
-                        ?.let { header("Authorization", it) }
+                    bearer?.let { header("Authorization", it) }
                 }
             }
     }

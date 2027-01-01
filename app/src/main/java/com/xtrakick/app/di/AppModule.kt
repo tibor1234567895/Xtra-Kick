@@ -118,7 +118,7 @@ class AppModule {
         return ThreadPoolExecutor(
             CRONET_EXECUTOR_MAX_THREADS,
             CRONET_EXECUTOR_MAX_THREADS,
-            60L,
+            30L,
             TimeUnit.SECONDS,
             LinkedBlockingQueue(),
         ).apply {

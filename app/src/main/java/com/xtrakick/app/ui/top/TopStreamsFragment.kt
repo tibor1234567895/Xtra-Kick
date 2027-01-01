@@ -111,7 +111,11 @@ class TopStreamsFragment : PagedListFragment(), Scrollable, StreamsSortDialog.On
                     rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
                         override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                             super.onScrolled(recyclerView, dx, dy)
-                            appBar.isLifted = recyclerView.canScrollVertically(-1)
+                            if (dy == 0) return
+                            val lifted = recyclerView.canScrollVertically(-1)
+                            if (appBar.isLifted != lifted) {
+                                appBar.isLifted = lifted
+                            }
                         }
                     })
                     rv.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->

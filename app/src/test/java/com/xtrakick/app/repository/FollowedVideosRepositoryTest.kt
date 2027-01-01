@@ -9,6 +9,7 @@ import com.xtrakick.app.db.AppDatabase
 import com.xtrakick.app.model.VideoPosition
 import com.xtrakick.app.model.ui.LocalFollowChannel
 import com.xtrakick.app.ui.following.videos.FollowedVideosViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -112,6 +113,7 @@ class FollowedVideosRepositoryTest {
             }
         }
         try {
+            viewModel.activateTab()
             awaitEmissionAfter(0)
             var previous = emissions
             follows.upsertLocalFollows(listOf(
@@ -180,6 +182,40 @@ class FollowedVideosRepositoryTest {
             .load(PagingSource.LoadParams.Refresh<Int>(null, 30, false)) as PagingSource.LoadResult.Page
         assertEquals(20, result.data.size)
         assertEquals(20, calls.get())
+    }
+
+    @Test fun clearMemoryCacheMidPrefetchPreservesUnpersistedVideosUntilPersisted() = runBlocking {
+        (1..20).forEach { follows.saveFollow(LocalFollowChannel(userLogin = "channel$it")) }
+        var clearedMidPrefetch = false
+        val prefetch = repository.prefetchFollowedChannels(true, "failed") {
+            clearedMidPrefetch = true
+            repository.clearMemoryCache()
+        }
+        assertTrue(clearedMidPrefetch)
+        assertTrue(prefetch.ran)
+        assertFalse(prefetch.partialFailure)
+        // All 20 channels must have been persisted to disk despite the mid-prefetch memory trim.
+        val persisted = repository.cachedVideos()
+        assertEquals(20, persisted.size)
+        assertEquals((1..20).map { "channel$it-vod" }.toSet(), persisted.map { it.id }.toSet())
+    }
+
+    @Test fun cancelledPrefetchKeepsCompletedPagesWhenMemoryIsTrimmed() = runBlocking {
+        (1..20).forEach { follows.saveFollow(LocalFollowChannel(userLogin = "channel$it")) }
+        var completedIds = emptySet<String>()
+        val result = runCatching {
+            repository.prefetchFollowedChannels(true, "failed") { snapshot ->
+                completedIds = snapshot.mapNotNull { it.id }.toSet()
+                repository.clearMemoryCache()
+                throw CancellationException("refresh replaced")
+            }
+        }
+
+        assertTrue(result.exceptionOrNull() is CancellationException)
+        assertTrue(completedIds.isNotEmpty())
+        val reopened = FollowedVideosRepository(context, kick, follows, json)
+        val persistedIds = reopened.cachedVideos().mapNotNull { it.id }.toSet()
+        assertTrue("Completed pages were lost: ${completedIds - persistedIds}", persistedIds.containsAll(completedIds))
     }
 
     @Test fun legacyNumericHistoryIsFoundWhenOpeningTheSameBroadcastThroughItsUuidLink() = runBlocking {

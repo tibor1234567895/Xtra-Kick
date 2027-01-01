@@ -40,6 +40,7 @@ import java.util.Date
 @ExperimentalCoilApi
 class CacheControlCacheStrategy @JvmOverloads constructor(
     private val now: () -> Date = { Date() },
+    private val heuristicFreshnessMillis: (NetworkRequest) -> Long = { 0L },
 ) : CacheStrategy {
 
     override suspend fun read(
@@ -47,7 +48,7 @@ class CacheControlCacheStrategy @JvmOverloads constructor(
         networkRequest: NetworkRequest,
         options: Options,
     ): ReadResult {
-        return Computation(cacheResponse, networkRequest, now()).compute()
+        return Computation(cacheResponse, networkRequest, now(), heuristicFreshnessMillis).compute()
     }
 
     override suspend fun write(
@@ -70,6 +71,7 @@ class CacheControlCacheStrategy @JvmOverloads constructor(
         private val cacheResponse: NetworkResponse,
         private val networkRequest: NetworkRequest,
         private val now: Date,
+        private val heuristicFreshnessMillis: (NetworkRequest) -> Long,
     ) {
         private val responseCaching = CacheControl.parse(cacheResponse.headers)
         private val requestCaching = CacheControl.parse(networkRequest.headers)
@@ -234,6 +236,10 @@ class CacheControlCacheStrategy @JvmOverloads constructor(
                 val servedMillis = servedDate?.time ?: responseMillis
                 val delta = expires.time - servedMillis
                 return if (delta > 0L) delta else 0L
+            }
+
+            if (lastModified != null && !responseCaching.mustRevalidate) {
+                return heuristicFreshnessMillis(networkRequest).coerceAtLeast(0L)
             }
 
             return 0L

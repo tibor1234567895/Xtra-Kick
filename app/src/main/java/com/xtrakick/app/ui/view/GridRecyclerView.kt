@@ -28,6 +28,8 @@ class GridRecyclerView : RecyclerView {
         val columns = getColumnsForConfiguration(resources.configuration)
         gridLayoutManager = SafeGridLayoutManager(context, columns)
         layoutManager = gridLayoutManager
+        setItemViewCacheSize(6)
+        recycledViewPool.setMaxRecycledViews(0, 20)
         addItemDecoration(columns)
     }
 

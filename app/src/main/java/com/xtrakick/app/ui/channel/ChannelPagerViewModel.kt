@@ -140,7 +140,8 @@ class ChannelPagerViewModel @Inject constructor(
                                 kickRepository.getChannelVideosPage(
                                     channelSlug = channelLogin,
                                     channelId = channel.id?.toString(),
-                                    limit = 1,
+                                    limit = 30,
+                                    enrichThumbnails = false,
                                 )?.videos?.firstOrNull()?.uploadDate
                             } catch (_: Exception) {
                                 null
@@ -211,7 +212,8 @@ class ChannelPagerViewModel @Inject constructor(
                                     kickRepository.getChannelVideosPage(
                                         channelSlug = channelLogin,
                                         channelId = baseUser.channelId,
-                                        limit = 1,
+                                        limit = 30,
+                                        enrichThumbnails = false,
                                     )?.videos?.firstOrNull()?.uploadDate
                                 } catch (_: Exception) {
                                     null

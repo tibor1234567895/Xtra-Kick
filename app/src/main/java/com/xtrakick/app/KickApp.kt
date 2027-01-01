@@ -18,6 +18,7 @@ import coil3.annotation.ExperimentalCoilApi
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
 import coil3.memory.MemoryCache
+import coil3.network.DeDupeConcurrentRequestStrategy
 import coil3.network.NetworkClient
 import coil3.network.NetworkFetcher
 import coil3.network.NetworkHeaders
@@ -45,8 +46,11 @@ import com.xtrakick.app.util.CrashReports
 import com.xtrakick.app.util.prefs
 import com.xtrakick.app.util.chat.ChatAdapterUtils
 import com.xtrakick.app.util.chat.StvCdnHealth
-import com.xtrakick.app.repository.NotificationUsersRepository
+import com.xtrakick.app.repository.FollowedVideosRepository
 import com.xtrakick.app.repository.KickFollowActions
+import com.xtrakick.app.repository.KickRepository
+import com.xtrakick.app.repository.NotificationUsersRepository
+import com.xtrakick.app.repository.PlayerRepository
 import com.xtrakick.app.repository.SubVodStore
 import dagger.Lazy
 import dagger.hilt.android.HiltAndroidApp
@@ -96,6 +100,11 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         internal const val IMAGE_NETWORK_MAX_CONCURRENCY = 12
         internal const val IMAGE_NETWORK_MAX_CONCURRENCY_PER_HOST = 6
         internal const val IMAGE_MAX_IN_MEMORY_BYTES = 8 * 1024 * 1024
+        internal const val IMAGE_DISK_CACHE_MAX_BYTES = 32L * 1024 * 1024
+        private const val STATIC_CDN_FALLBACK_FRESHNESS_MS = 24L * 60L * 60L * 1000L
+
+        internal fun staticImageFallbackFreshnessMs(url: String): Long =
+            if (classifyKickImageUrl(url) == KickImageHostTier.PUBLIC_CDN) STATIC_CDN_FALLBACK_FRESHNESS_MS else 0L
 
         internal fun createImageOkHttpDispatcher(executorService: ExecutorService? = null): Dispatcher =
             (executorService?.let { Dispatcher(it) } ?: Dispatcher()).apply {
@@ -226,6 +235,12 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
             runCatching { notificationUsersRepository.get().migrateLegacyKeys() }
                 .onFailure { android.util.Log.w("KickApp", "notification key migration failed", it) }
             val _ = runCatching { subVodStore.get().pruneExpired() }
+            val _ = runCatching {
+                listOf("coil3_disk_cache", "image_manager_disk_cache").forEach { legacyDir ->
+                    val dir = cacheDir.resolve(legacyDir)
+                    if (dir.exists()) dir.deleteRecursively()
+                }
+            }
         }
         CrashReports.maybeSend(this, delayMillis = 15_000L)
         IncognitoMode.restore(this)
@@ -316,10 +331,14 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                 ChatAdapterUtils.trimMemory()
                 clearMissingThumbnailsCache()
                 createdImageLoader?.memoryCache?.clear()
+                KickRepository.trimActiveMemory(clearAll = true)
+                PlayerRepository.clearActiveStvMemoryCache()
+                FollowedVideosRepository.clearActiveMemoryCache()
             }
             TrimAction.TRIM -> {
                 ChatAdapterUtils.trimMemory()
                 createdImageLoader?.memoryCache?.let { it.trimToSize(it.maxSize / 2) }
+                KickRepository.trimActiveMemory(clearAll = false)
             }
             TrimAction.NONE -> Unit
         }
@@ -331,6 +350,9 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
         ChatAdapterUtils.trimMemory()
         clearMissingThumbnailsCache()
         createdImageLoader?.memoryCache?.clear()
+        KickRepository.trimActiveMemory(clearAll = true)
+        PlayerRepository.clearActiveStvMemoryCache()
+        FollowedVideosRepository.clearActiveMemoryCache()
     }
 
     private data class CachedThumbnailHeaders(
@@ -426,6 +448,7 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
             diskCache {
                 coil3.disk.DiskCache.Builder()
                     .directory(context.cacheDir.resolve("image_cache"))
+                    .maxSizeBytes(IMAGE_DISK_CACHE_MAX_BYTES)
                     .build()
             }
             if (BuildConfig.DEBUG && prefs().getBoolean(AppConstants.DEBUG_NETWORK_LOGS, false)) {
@@ -506,7 +529,12 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                                     }
                                 }
                             },
-                            cacheStrategy = { CacheControlCacheStrategy() }
+                            cacheStrategy = {
+                                CacheControlCacheStrategy(
+                                    heuristicFreshnessMillis = { request -> staticImageFallbackFreshnessMs(request.url) },
+                                )
+                            },
+                            concurrentRequestStrategy = { DeDupeConcurrentRequestStrategy() },
                         ))
                     }
                     cronet != null -> {
@@ -567,7 +595,12 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                                     }
                                 }
                             },
-                            cacheStrategy = { CacheControlCacheStrategy() }
+                            cacheStrategy = {
+                                CacheControlCacheStrategy(
+                                    heuristicFreshnessMillis = { request -> staticImageFallbackFreshnessMs(request.url) },
+                                )
+                            },
+                            concurrentRequestStrategy = { DeDupeConcurrentRequestStrategy() },
                         ))
                     }
                     else -> {
@@ -608,7 +641,12 @@ class KickApp : Application(), Configuration.Provider, SingletonImageLoader.Fact
                         }
                         add(OkHttpNetworkFetcherFactory(
                             callFactory = { imageCalls },
-                            cacheStrategy = { CacheControlCacheStrategy() }
+                            cacheStrategy = {
+                                CacheControlCacheStrategy(
+                                    heuristicFreshnessMillis = { request -> staticImageFallbackFreshnessMs(request.url) },
+                                )
+                            },
+                            concurrentRequestStrategy = { DeDupeConcurrentRequestStrategy() },
                         ))
                     }
                 }

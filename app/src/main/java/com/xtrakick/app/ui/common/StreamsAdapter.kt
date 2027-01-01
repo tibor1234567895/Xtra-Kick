@@ -4,9 +4,6 @@ import android.annotation.SuppressLint
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
-import android.widget.TextView
-import androidx.constraintlayout.helper.widget.Flow
-import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.fragment.app.Fragment
 import androidx.navigation.fragment.findNavController
 import androidx.paging.PagingDataAdapter
@@ -52,6 +49,8 @@ class StreamsAdapter(
                     oldItem.tags == newItem.tags &&
                     oldItem.eventTitle == newItem.eventTitle
     }) , ActiveTagsAdapter {
+
+    private val circleCrop = CircleCropTransformation()
 
     override var activeTags: Set<String> = emptySet()
         set(value) {
@@ -113,7 +112,7 @@ class StreamsAdapter(
                             ImageRequest.Builder(fragment.requireContext()).apply {
                                 data(item.channelLogo)
                                 if (context.prefs().getBoolean(AppConstants.UI_ROUNDUSERIMAGE, true)) {
-                                    transformations(CircleCropTransformation())
+                                    transformations(circleCrop)
                                 }
                                 crossfade(true)
                                 target(userImage)
@@ -213,35 +212,7 @@ class StreamsAdapter(
                         uptime.visibility = View.GONE
                     }
                     if (!item.tags.isNullOrEmpty() && context.prefs().getBoolean(AppConstants.UI_TAGS, true)) {
-                        tagsLayout.removeAllViews()
-                        tagsLayout.visibility = View.VISIBLE
-                        val tagsFlowLayout = Flow(context).apply {
-                            layoutParams = ConstraintLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.WRAP_CONTENT
-                            ).apply {
-                                topToTop = tagsLayout.id
-                                bottomToBottom = tagsLayout.id
-                                startToStart = tagsLayout.id
-                                endToEnd = tagsLayout.id
-                            }
-                            setWrapMode(Flow.WRAP_CHAIN)
-                        }
-                        tagsLayout.addView(tagsFlowLayout)
-                        val ids = mutableListOf<Int>()
-                        for (tag in item.tags) {
-                            val text = TextView(context)
-                            val id = View.generateViewId()
-                            text.id = id
-                            ids.add(id)
-                            text.text = tag
-                            TagFilterHelper.applyTagStyle(text, tag, activeTags, isEvent = tag == item.eventTitle)
-                            text.setOnClickListener {
-                                selectTag(tag)
-                            }
-                            tagsLayout.addView(text)
-                        }
-                        tagsFlowLayout.referencedIds = ids.toIntArray()
+                        TagFilterHelper.bindTags(tagsLayout, item.tags, activeTags, item.eventTitle, selectTag)
                     } else {
                         tagsLayout.visibility = View.GONE
                     }

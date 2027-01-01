@@ -1751,7 +1751,11 @@ class ChatViewModel @Inject constructor(
         val candidates = LinkedHashSet<String>().apply {
             broadcasterId?.let(::add)
             channelId.trim().takeIf { it.isNotBlank() }?.let(::add)
-            channelLogin?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
+            // 7TV's /v3/users/KICK/{id} endpoint indexes numeric Kick IDs; only fall back
+            // to the channel slug when no numeric candidate is available.
+            if (none { it.all(Char::isDigit) }) {
+                channelLogin?.trim()?.takeIf { it.isNotBlank() }?.let(::add)
+            }
         }
         for (candidate in candidates) {
             val result = playerRepository.loadStvEmotes(
@@ -3862,15 +3866,22 @@ class ChatViewModel @Inject constructor(
                 emptyList()
             }
 
+            var initialCentrifugoConnection = centrifugoConnection
             kickCentrifugoChatWebSocket = KickCentrifugoChatWebSocket(
                 chatroomId = kickChatroomId,
                 channelId = effectiveChannelId,
                 publicChannelNames = publicChannelNames,
                 privateChannelNames = privateChannelNames,
                 fetchConnectionUrl = {
-                    val refreshed = kickRepository.getCentrifugoChatConnection(effectiveChannelId)
-                    if (refreshed != null) centrifugoConnection = refreshed
-                    (refreshed ?: centrifugoConnection)?.wsUrl
+                    val initial = initialCentrifugoConnection
+                    if (initial != null) {
+                        initialCentrifugoConnection = null
+                        initial.wsUrl
+                    } else {
+                        val refreshed = kickRepository.getCentrifugoChatConnection(effectiveChannelId)
+                        if (refreshed != null) centrifugoConnection = refreshed
+                        (refreshed ?: centrifugoConnection)?.wsUrl
+                    }
                 },
                 // The connection token must be minted for the client id used in the
                 // connection request, so reuse it instead of generating a fresh UUID.
@@ -3956,8 +3967,13 @@ class ChatViewModel @Inject constructor(
         val normalizedScope = channelLogin.trim().lowercase(Locale.ROOT)
         activeBannerChannelScope = normalizedScope
         channelPointStateJob = viewModelScope.launch {
+            val cachedChannel = kickRepository.getCachedChannel(channelLogin)
+            val shouldRefreshChannel = forceRefresh ||
+                verifyChannelLive ||
+                streamId.isNullOrBlank() ||
+                cachedChannel?.livestream?.id?.toString() != streamId
             val channelState = runCatchingPreserveCancellation {
-                kickRepository.getChannel(channelLogin, prefetchBadgeCatalog = false, forceRefresh = true)
+                kickRepository.getChannel(channelLogin, prefetchBadgeCatalog = false, forceRefresh = shouldRefreshChannel)
             }.getOrNull()
             if (expectedGeneration != channelPointStateGeneration || kickReplayFallbackEnabled) return@launch
             val isChannelLive = when {

@@ -175,8 +175,7 @@ class MainViewModel @Inject constructor(
     }
     val updateDownloadProgress: StateFlow<UpdateDownloadProgress?>
         get() = appUpdateDownloader.progress
-    @Volatile
-    private var updateCheckInFlight = false
+    private var updateCheckJob: Job? = null
     @Volatile
     private var checkedUpdatesSucceededThisSession = false
     @Volatile
@@ -777,36 +776,38 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    @Synchronized
     fun checkUpdatesIfNeeded(
         bypassFailureCooldown: Boolean = false,
         now: Long = System.currentTimeMillis(),
         elapsedRealtimeMs: Long = SystemClock.elapsedRealtime(),
+        fromLauncher: Boolean = false,
+        online: Boolean = true,
     ) {
-        if (updateCheckInFlight) return
-        val prefs = applicationContext.prefs()
-        if (!prefs.getBoolean(AppConstants.UPDATE_CHECK_ENABLED, true)) return
-        val lastFailure = lastFailedUpdateCheckElapsedMs
-        if (!bypassFailureCooldown && lastFailure > 0L && elapsedRealtimeMs - lastFailure in 0L until FAILED_UPDATE_CHECK_RETRY_MS) {
-            return
-        }
-
-        val frequencyDays = migrateUpdateCheckFrequencyIfNeeded(prefs).toLongOrNull() ?: 0L
-        val frequencyMs = frequencyDays * 86_400_000L
-
-        updateCheckInFlight = true
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
+        if (fromLauncher) checkedUpdatesSucceededThisSession = false
+        if (!online) return
+        val previous = updateCheckJob?.takeIf { it.isActive }
+        if (previous != null && !fromLauncher && !bypassFailureCooldown) return
+        // A foreground check can still be deciding whether it is due when the launcher intent arrives.
+        updateCheckJob = viewModelScope.launch(Dispatchers.IO) {
+            previous?.join()
+            val prefs = applicationContext.prefs()
+            if (prefs.getBoolean(AppConstants.UPDATE_CHECK_ENABLED, true)) {
+                val lastFailure = lastFailedUpdateCheckElapsedMs
+                if (!bypassFailureCooldown && lastFailure > 0L && elapsedRealtimeMs - lastFailure in 0L until FAILED_UPDATE_CHECK_RETRY_MS) {
+                    return@launch
+                }
+                val frequencyDays = migrateUpdateCheckFrequencyIfNeeded(prefs).toLongOrNull() ?: 0L
+                val everyStartup = frequencyDays <= 0L
+                val recheckIntervalMs = if (everyStartup) STARTUP_RECHECK_INTERVAL_MS else frequencyDays * 86_400_000L
                 val tokenPrefs = applicationContext.tokenPrefs()
                 val lastCheckTimestamp = tokenPrefs.getLong(AppConstants.UPDATE_LAST_CHECK_TIMESTAMP, 0L)
                 val lastForcedCheck = tokenPrefs.getLong(AppConstants.UPDATE_LAST_FORCED_CHECK_TIMESTAMP, 0L)
-                val dueCheck = if (frequencyDays <= 0L) {
-                    !checkedUpdatesSucceededThisSession
-                } else {
-                    lastCheckTimestamp == 0L || now < lastCheckTimestamp || now - lastCheckTimestamp >= frequencyMs
-                }
+                val intervalElapsed = lastCheckTimestamp == 0L || now < lastCheckTimestamp || now - lastCheckTimestamp >= recheckIntervalMs
+                val startupDue = everyStartup && !checkedUpdatesSucceededThisSession
                 val hasPendingCrash = CrashReports.hasPending(applicationContext)
                 val forcedCheck = shouldForceAppUpdateCheck(hasPendingCrash, lastForcedCheck, now)
-                if (!dueCheck && !forcedCheck) return@launch
+                if (!startupDue && !intervalElapsed && !forcedCheck) return@launch
 
                 val skippedReleaseTime = tokenPrefs.getLong(AppConstants.UPDATE_SKIPPED_RELEASE_TIME, 0L)
                 val lastInstallTime = tokenPrefs.getLong(AppConstants.UPDATE_LAST_INSTALL_TIME, 0L)
@@ -859,8 +860,6 @@ class MainViewModel @Inject constructor(
                         lastFailedUpdateCheckElapsedMs = elapsedRealtimeMs
                     }
                 }
-            } finally {
-                updateCheckInFlight = false
             }
         }
     }
@@ -878,11 +877,11 @@ class MainViewModel @Inject constructor(
         }
         checkedUpdatesSucceededThisSession = true
         lastFailedUpdateCheckElapsedMs = 0L
-        KickApiHelper.checkedUpdates = true
     }
 
     companion object {
-        private const val FAILED_UPDATE_CHECK_RETRY_MS = 5 * 60 * 1000L
+        internal const val FAILED_UPDATE_CHECK_RETRY_MS = 5 * 60 * 1000L
+        internal const val STARTUP_RECHECK_INTERVAL_MS = 4 * 60 * 60 * 1000L
     }
 
     fun downloadUpdate(url: String, expectedSize: Long?) = appUpdateDownloader.start(url, expectedSize)

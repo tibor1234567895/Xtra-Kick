@@ -72,32 +72,36 @@ class KickViewerWatchWebSocket(
                 return@launch
             }
 
+            val suppliedLivestreamId = livestreamId?.toLongOrNull()?.takeIf { it > 0 && it != channelId?.toLongOrNull() }
             val resolvedLivestream = if (!channelLogin.isNullOrBlank()) {
                 runCatching {
-                    kickRepository.getChannelLivestream(channelLogin, forceRefresh = true)
+                    kickRepository.getChannelLivestream(
+                        channelLogin,
+                        forceRefresh = suppliedLivestreamId == null,
+                        expectedLivestreamId = suppliedLivestreamId,
+                    )
                 }.onFailure { if (it is CancellationException) throw it }.getOrNull()
             } else null
 
+            val liveEndpointId = resolvedLivestream?.id?.takeIf { it > 0 && it != channelId?.toLongOrNull() }
             val resolvedChannel = if (!channelLogin.isNullOrBlank()) {
                 runCatching {
-                    kickRepository.getChannel(channelLogin, prefetchBadgeCatalog = false, forceRefresh = false)
+                    kickRepository.getChannel(channelLogin, prefetchBadgeCatalog = false, forceRefresh = liveEndpointId == null)
                 }.onFailure { if (it is CancellationException) throw it }.getOrNull()
             } else null
 
-            val activeLivestreamId = resolvedLivestream?.id?.toString()?.takeIf { it.isNotBlank() }
-                ?: resolvedChannel?.livestream?.id?.toString()?.takeIf { it.isNotBlank() }
-                ?: livestreamId?.takeIf { it.isNotBlank() && it != channelId }
+            val activeChannelId = resolvedChannel?.id?.takeIf { it > 0 }
+                ?: channelId?.toLongOrNull()?.takeIf { it > 0 }
 
-            val activeChannelId = resolvedChannel?.id?.toString()?.takeIf { it.isNotBlank() }
-                ?: channelId?.toLongOrNull()?.toString()
-                ?: channelId?.takeIf { it.isNotBlank() }
+            val activeLivestreamId = sequenceOf(liveEndpointId, resolvedChannel?.livestream?.id, suppliedLivestreamId)
+                .firstOrNull { it != null && it > 0 && it != activeChannelId }?.toString()
 
-            if (activeLivestreamId?.toLongOrNull()?.let { it > 0L } != true) {
+            if (activeLivestreamId == null) {
                 Log.w(tag, "Kick numeric livestream id could not be resolved for channel=$channelLogin")
                 return@launch
             }
 
-            val effectiveChannelId = activeChannelId?.takeIf { it.toLongOrNull()?.let { id -> id > 0L } == true }
+            val effectiveChannelId = activeChannelId?.toString()
                 ?: run {
                     Log.w(tag, "Numeric channel id unavailable for channel=$channelLogin")
                     return@launch

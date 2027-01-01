@@ -8,6 +8,7 @@ import com.xtrakick.app.util.KickApiHelper
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -21,6 +22,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.IOException
+import java.lang.ref.WeakReference
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -37,6 +39,42 @@ class FollowedVideosRepository @Inject constructor(
     private val cacheFile = File(context.cacheDir, "followed_videos.json")
     private val cacheMutex = Mutex()
     private var cache: MutableMap<String, CachedPage>? = null
+    private var hasUnpersistedChanges = false
+    @Volatile
+    private var clearPending = false
+
+    init {
+        activeInstance = WeakReference(this)
+    }
+
+    internal fun clearMemoryCache() {
+        clearPending = true
+        if (cacheMutex.tryLock()) {
+            try {
+                if (!hasUnpersistedChanges) {
+                    cache = null
+                    clearPending = false
+                }
+            } finally {
+                cacheMutex.unlock()
+            }
+        }
+    }
+
+    private suspend inline fun <T> withCacheLock(block: () -> T): T {
+        val result = cacheMutex.withLock {
+            try {
+                block()
+            } finally {
+                if (clearPending && !hasUnpersistedChanges) {
+                    cache = null
+                    clearPending = false
+                }
+            }
+        }
+        if (clearPending) clearMemoryCache()
+        return result
+    }
 
     private fun readCache(): MutableMap<String, CachedPage> {
         return cache ?: run {
@@ -52,10 +90,19 @@ class FollowedVideosRepository @Inject constructor(
         cachedVideosFor(follows)
     }
 
-    private suspend fun cachedVideosFor(followLogins: Set<String>): List<Video> = cacheMutex.withLock {
+    private suspend fun cachedVideosFor(followLogins: Set<String>): List<Video> = withCacheLock {
         readCache().filterKeys { it in followLogins }.values.flatMap { it.videos }
             .filterNot { it.isLive }
-            .distinctBy { it.uuid ?: it.id }.sortedWith(FollowedVideosDataSource.NEWEST_FIRST)
+            .distinctBy { it.uuid ?: it.id }
+            .map { video ->
+                Triple(
+                    video,
+                    video.uploadDate?.let(KickApiHelper::parseIso8601DateUTC) ?: Long.MIN_VALUE,
+                    video.uuid ?: video.id.orEmpty(),
+                )
+            }
+            .sortedWith(compareByDescending<Triple<Video, Long, String>> { it.second }.thenBy { it.third })
+            .map { it.first }
     }
 
     data class PrefetchResult(
@@ -78,31 +125,36 @@ class FollowedVideosRepository @Inject constructor(
         val semaphore = Semaphore(FollowedVideosDataSource.MAX_CONCURRENT_REQUESTS)
         val progressMutex = Mutex()
         var completed = 0
-        val results = coroutineScope {
-            follows.map { follow ->
-                async {
-                    semaphore.withPermit {
-                        val ok = try {
-                            !loadPage(follow, cursor = null, forceRefresh = forceRefresh, failureMessage = failureMessage).stale
-                        } catch (error: CancellationException) {
-                            throw error
-                        } catch (_: Exception) {
-                            false
+        val results = try {
+            coroutineScope {
+                follows.map { follow ->
+                    async {
+                        semaphore.withPermit {
+                            val ok = try {
+                                !loadPage(follow, cursor = null, forceRefresh = forceRefresh, failureMessage = failureMessage).stale
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (_: Exception) {
+                                false
+                            }
+                            val shouldEmit = progressMutex.withLock {
+                                completed++
+                                completed % PROGRESS_EMIT_BATCH_SIZE == 0 && completed < follows.size
+                            }
+                            if (shouldEmit) {
+                                val snapshot = cachedVideosFor(followLogins).take(30)
+                                if (snapshot.isNotEmpty()) onProgress(snapshot)
+                            }
+                            ok
                         }
-                        val shouldEmit = progressMutex.withLock {
-                            completed++
-                            completed % PROGRESS_EMIT_BATCH_SIZE == 0 && completed < follows.size
-                        }
-                        if (shouldEmit) {
-                            val snapshot = cachedVideosFor(followLogins).take(30)
-                            if (snapshot.isNotEmpty()) onProgress(snapshot)
-                        }
-                        ok
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
+        } finally {
+            withContext(NonCancellable) {
+                persistCache()
+            }
         }
-        persistCache(followLogins)
         val failedCount = results.count { !it }
         PrefetchResult(
             ran = true,
@@ -124,17 +176,20 @@ class FollowedVideosRepository @Inject constructor(
         )
     }
 
-    private suspend fun persistCache(followLogins: Set<String>? = null) = withContext(Dispatchers.IO) {
-        val follows = followLogins ?: localFollows.loadFollows().mapNotNull { it.userLogin?.lowercase() }.toSet()
-        cacheMutex.withLock {
+    private suspend fun persistCache() = withContext(Dispatchers.IO) {
+        val follows = localFollows.loadFollows().mapNotNull { it.userLogin?.trim()?.lowercase() }.toSet()
+        withCacheLock {
+            if (!hasUnpersistedChanges) return@withCacheLock
             val pages = readCache().filterKeys { it in follows }
-            runCatching { cacheFile.writeText(json.encodeToString(pages)) }
+            if (runCatching { cacheFile.writeText(json.encodeToString(pages)) }.isSuccess) {
+                hasUnpersistedChanges = false
+            }
         }
     }
 
     private suspend fun loadPrioritizedFollows(): List<LocalFollowChannel> = withContext(Dispatchers.IO) {
         val follows = localFollows.loadFollows()
-        val latestByLogin = cacheMutex.withLock {
+        val latestByLogin = withCacheLock {
             readCache().mapValues { (_, cached) ->
                 cached.videos.maxOfOrNull { video ->
                     video.uploadDate?.let(KickApiHelper::parseIso8601DateUTC) ?: Long.MIN_VALUE
@@ -153,7 +208,7 @@ class FollowedVideosRepository @Inject constructor(
         failureMessage: String,
     ): FollowedVideosDataSource.ChannelPage = withContext(Dispatchers.IO) {
         val login = follow.userLogin!!.trim().lowercase()
-        val cached = if (cursor == null) cacheMutex.withLock { readCache()[login] } else null
+        val cached = if (cursor == null) withCacheLock { readCache()[login] } else null
         if (!forceRefresh && cached != null && System.currentTimeMillis() - cached.savedAt in 0..300_000L) {
             return@withContext FollowedVideosDataSource.ChannelPage(KickRepository.KickVideoPage(cached.videos, cached.nextCursor))
         }
@@ -176,8 +231,9 @@ class FollowedVideosRepository @Inject constructor(
         page.videos.forEach { video ->
             if (video.profileImageUrl.isNullOrBlank()) video.profileImageUrl = follow.channelLogo
         }
-        if (cursor == null) cacheMutex.withLock {
+        if (cursor == null) withCacheLock {
             readCache()[login] = CachedPage(page.videos, page.nextCursor, System.currentTimeMillis())
+            hasUnpersistedChanges = true
         }
         FollowedVideosDataSource.ChannelPage(page)
     }
@@ -188,5 +244,12 @@ class FollowedVideosRepository @Inject constructor(
         private const val CHANNEL_REQUEST_TIMEOUT_MS = 8_000L
         private const val PROGRESS_EMIT_BATCH_SIZE = 16
         private const val PROGRESS_EMIT_MIN_CHANNELS = 20
+
+        @Volatile
+        private var activeInstance: WeakReference<FollowedVideosRepository>? = null
+
+        internal fun clearActiveMemoryCache() {
+            activeInstance?.get()?.clearMemoryCache()
+        }
     }
 }

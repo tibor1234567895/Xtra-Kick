@@ -25,7 +25,9 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -43,10 +45,13 @@ class FollowedVideosViewModel @Inject constructor(
     val bookmarks = bookmarksRepository.loadBookmarksFlow()
     val partialFailure = MutableStateFlow(false)
     private val refreshGeneration = MutableStateFlow(0 to false)
+    private val tabActivated = MutableStateFlow(false)
     private var followVersion = localFollows.changeVersion
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    val videos = refreshGeneration.flatMapLatest { (generation, forceRefresh) ->
+    val videos = combine(tabActivated, refreshGeneration) { activated, refresh -> refresh.takeIf { activated } }.flatMapLatest { refresh ->
+        if (refresh == null) return@flatMapLatest emptyFlow()
+        val (generation, forceRefresh) = refresh
         channelFlow {
             val loadingStates = LoadStates(
                 refresh = LoadState.Loading,
@@ -93,6 +98,10 @@ class FollowedVideosViewModel @Inject constructor(
 
     fun refreshIfFollowsChanged() {
         if (followVersion != localFollows.changeVersion) refresh(forceRefresh = false)
+    }
+
+    fun activateTab() {
+        tabActivated.value = true
     }
 
     fun saveBookmark(video: Video) {

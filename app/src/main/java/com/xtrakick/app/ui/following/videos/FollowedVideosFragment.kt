@@ -22,6 +22,7 @@ import com.xtrakick.app.ui.following.KickFollowSync
 import com.xtrakick.app.util.AppConstants
 import com.xtrakick.app.util.prefs
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -38,6 +39,7 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
     private var failureSnackbar: Snackbar? = null
     private var activeFailureMessage: Int? = null
     private var pendingAttachListener: View.OnAttachStateChangeListener? = null
+    private var videosCollection: Job? = null
 
     override var enableNetworkCheck = false
 
@@ -62,17 +64,6 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
         initializeAdapter(binding, videosAdapter)
         binding.swipeRefresh.setOnRefreshListener { refreshContent() }
         viewLifecycleOwner.lifecycleScope.launch {
-            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { viewModel.videos.collectLatest { videosAdapter.submitData(it) } }
-                launch { viewModel.bookmarks.collectLatest { videosAdapter.setBookmarksList(it) } }
-                launch {
-                    viewModel.positions.collectLatest {
-                        videosAdapter.setVideoPositions(if (requireContext().prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) it else emptyList())
-                    }
-                }
-            }
-        }
-        viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 try {
                     combine(viewModel.partialFailure, videosAdapter.loadStateFlow) { partial, state ->
@@ -89,15 +80,31 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
     }
 
     override fun initialize() {
+        if (isHidden || _binding == null) return
         viewModel.refreshIfFollowsChanged()
+        viewModel.activateTab()
+        if (videosCollection != null) return
+        videosCollection = viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch { viewModel.videos.collectLatest { videosAdapter.submitData(it) } }
+                launch { viewModel.bookmarks.collectLatest { videosAdapter.setBookmarksList(it) } }
+                launch {
+                    viewModel.positions.collectLatest {
+                        videosAdapter.setVideoPositions(if (requireContext().prefs().getBoolean(AppConstants.PLAYER_USE_VIDEOPOSITIONS, true)) it else emptyList())
+                    }
+                }
+            }
+        }
     }
 
     override fun onHiddenChanged(hidden: Boolean) {
         super.onHiddenChanged(hidden)
         if (hidden) {
+            videosCollection?.cancel()
+            videosCollection = null
             dismissFailureSnackbar()
         } else if (_binding != null) {
-            viewModel.refreshIfFollowsChanged()
+            initialize()
             syncFailureSnackbar()
         }
     }
@@ -163,6 +170,7 @@ class FollowedVideosFragment : PagedListFragment(), Scrollable {
     override fun onNetworkRestored() { videosAdapter.retry() }
 
     override fun onDestroyView() {
+        videosCollection = null
         dismissFailureSnackbar()
         activeFailureMessage = null
         super.onDestroyView()

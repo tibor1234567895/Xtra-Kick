@@ -75,7 +75,6 @@ object KickApiHelper {
     }
 
     var checkedValidation = false
-    var checkedUpdates = false
 
     fun getThumbnailCacheKey(): String {
         val minutes = System.currentTimeMillis() / 60_000L
@@ -326,6 +325,7 @@ object KickApiHelper {
     fun parseIso8601DateUTC(date: String): Long? {
         val trimmed = date.trim()
         if (trimmed.isEmpty()) return null
+        parseIso8601Fast(trimmed)?.let { return it }
         val withT = DATE_SPACE_SEPARATOR_REGEX.replace(trimmed) { match ->
             "${match.groupValues[1]}T${match.groupValues[2]}${match.groupValues[3]}"
         }
@@ -347,6 +347,104 @@ object KickApiHelper {
                 }
             }
         }
+    }
+
+    private fun parseDigits(s: String, start: Int, count: Int): Int {
+        var value = 0
+        for (i in start until start + count) {
+            val d = s[i] - '0'
+            if (d !in 0..9) return -1
+            value = value * 10 + d
+        }
+        return value
+    }
+
+    private fun daysFromCivil(year: Int, month: Int, day: Int): Long {
+        val y = (year - if (month <= 2) 1 else 0).toLong()
+        val era = if (y >= 0) y / 400 else (y - 399) / 400
+        val yoe = y - era * 400
+        val doy = (153L * (month + if (month > 2) -3 else 9) + 2L) / 5L + day - 1L
+        val doe = yoe * 365L + yoe / 4L - yoe / 100L + doy
+        return era * 146_097L + doe - 719_468L
+    }
+
+    private fun maxDayOfMonth(year: Int, month: Int): Int = when (month) {
+        1, 3, 5, 7, 8, 10, 12 -> 31
+        4, 6, 9, 11 -> 30
+        2 -> if (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) 29 else 28
+        else -> 0
+    }
+
+    // Zero-regex fast path for standard ISO-8601 strings (YYYY-MM-DD[T| ]HH:MM:SS[.fff...][Z|±HH[:]MM]).
+    // Returns null for non-standard inputs so the caller falls back to OffsetDateTime/SimpleDateFormat.
+    private fun parseIso8601Fast(s: String): Long? {
+        val len = s.length
+        if (len < 19) return null
+        if (s[4] != '-' || s[7] != '-') return null
+        if (s[13] != ':' || s[16] != ':') return null
+        val sep = s[10]
+        if (sep != 'T' && sep != 't' && sep != ' ') return null
+        val year = parseDigits(s, 0, 4)
+        val month = parseDigits(s, 5, 2)
+        val day = parseDigits(s, 8, 2)
+        val hour = parseDigits(s, 11, 2)
+        val minute = parseDigits(s, 14, 2)
+        val second = parseDigits(s, 17, 2)
+        if (year < 1970 || month !in 1..12) return null
+        if (day !in 1..maxDayOfMonth(year, month)) return null
+        if (hour !in 0..23 || minute !in 0..59 || second !in 0..59) return null
+
+        var idx = 19
+        var millis = 0
+        if (idx < len && s[idx] == '.') {
+            idx++
+            val fracStart = idx
+            var scale = 100
+            while (idx < len) {
+                val d = s[idx] - '0'
+                if (d !in 0..9) break
+                if (scale > 0) {
+                    millis += d * scale
+                    scale /= 10
+                }
+                idx++
+            }
+            if (idx == fracStart) return null
+        }
+
+        val offsetMs: Long = when {
+            idx == len -> 0L
+            (s[idx] == 'Z' || s[idx] == 'z') && idx + 1 == len -> 0L
+            s[idx] == '+' || s[idx] == '-' -> {
+                val sign = if (s[idx] == '+') 1L else -1L
+                idx++
+                val rem = len - idx
+                val offH: Int
+                val offM: Int
+                when {
+                    rem == 5 && s[idx + 2] == ':' -> {
+                        offH = parseDigits(s, idx, 2)
+                        offM = parseDigits(s, idx + 3, 2)
+                    }
+                    rem == 4 -> {
+                        offH = parseDigits(s, idx, 2)
+                        offM = parseDigits(s, idx + 2, 2)
+                    }
+                    else -> return null
+                }
+                if (offH !in 0..18 || offM !in 0..59) return null
+                if (offH == 18 && offM > 0) return null
+                sign * (offH * 3_600_000L + offM * 60_000L)
+            }
+            else -> return null
+        }
+
+        val epochMs = daysFromCivil(year, month, day) * 86_400_000L +
+            hour * 3_600_000L +
+            minute * 60_000L +
+            second * 1_000L +
+            millis - offsetMs
+        return epochMs.takeIf { it > 0L }
     }
 
     val PARENT_CATEGORY_IDS = setOf("1", "2", "3", "4", "5", "6")

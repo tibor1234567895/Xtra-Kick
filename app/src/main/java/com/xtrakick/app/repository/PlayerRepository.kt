@@ -58,6 +58,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.OutputStream
 import java.io.IOException
+import java.lang.ref.WeakReference
 import java.util.concurrent.ExecutorService
 import java.util.zip.DeflaterOutputStream
 import java.util.zip.InflaterInputStream
@@ -79,6 +80,21 @@ class PlayerRepository @Inject constructor(
 
     val resolutionChangeFlow = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 1)
     val qualityChangeFlow = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 1)
+
+    init {
+        activeInstance = WeakReference(this)
+    }
+
+    companion object {
+        private const val STV_NOT_FOUND_MAX_ENTRIES = 256
+
+        @Volatile
+        private var activeInstance: WeakReference<PlayerRepository>? = null
+
+        internal fun clearActiveStvMemoryCache() {
+            activeInstance?.get()?.clearStvMemoryCache()
+        }
+    }
 
     suspend fun downloadTo(
         networkLibrary: String?,
@@ -142,7 +158,14 @@ class PlayerRepository @Inject constructor(
         if (status !in 200..299 || bytesRead == 0) throw IOException("Update download failed: HTTP $status, $bytesRead bytes")
     }
 
-    suspend fun loadTextFromUrl(networkLibrary: String?, url: String, headers: Map<String, String> = emptyMap()): String? = withContext(Dispatchers.IO) {
+    suspend fun loadTextFromUrl(networkLibrary: String?, url: String, headers: Map<String, String> = emptyMap()): String? =
+        loadTextWithStatusFromUrl(networkLibrary, url, headers).second
+
+    private suspend fun loadTextWithStatusFromUrl(
+        networkLibrary: String?,
+        url: String,
+        headers: Map<String, String> = emptyMap(),
+    ): Pair<Int, String?> = withContext(Dispatchers.IO) {
         val http = NetworkUtils.resolveHttpEngine(networkLibrary, httpEngine)
         val cronet = NetworkUtils.resolveCronetEngine(networkLibrary, cronetEngine)
         when {
@@ -158,9 +181,8 @@ class PlayerRepository @Inject constructor(
                         request.start()
                     }
                 }
-                if (response.first.httpStatusCode in 200..299) {
-                    String(response.second)
-                } else null
+                val code = response.first.httpStatusCode
+                code to if (code in 200..299) String(response.second) else null
             }
             cronet != null -> {
                 val response = kotlinx.coroutines.withTimeout(20_000L) {
@@ -172,15 +194,14 @@ class PlayerRepository @Inject constructor(
                         request.start()
                     }
                 }
-                String(response.second).takeIf { response.first.httpStatusCode in 200..299 }
+                val code = response.first.httpStatusCode
+                code to if (code in 200..299) String(response.second) else null
             }
             else -> {
                 okHttpClient.newCall(Request.Builder().url(url).apply {
                     headers.forEach { (name, value) -> header(name, value) }
                 }.build()).useCancellable { response ->
-                    if (response.isSuccessful) {
-                        response.body.boundedString()
-                    } else null
+                    response.code to if (response.isSuccessful) response.body.boundedString() else null
                 }
             }
         }
@@ -226,6 +247,9 @@ class PlayerRepository @Inject constructor(
     // REST lookups for emotes, channel style, and presence share the same cache entry.
     // Access-ordered LRU map guarded by synchronized(stvResponseMemoryCache) for O(1) eviction.
     private val stvResponseMemoryCache = LinkedHashMap<String, Pair<Long, String>>(32, 0.75f, true)
+    // Negative cache for definitive HTTP 404 responses on 7TV user/emote lookups so non-7TV
+    // broadcasters and logged-in accounts do not trigger repeated 404s across chat opens.
+    private val stvNotFoundMemoryCache = LinkedHashMap<String, Long>(64, 0.75f, true)
     private val STV_GLOBAL_CACHE_TTL_MS = 6L * 60 * 60 * 1000   // global set changes rarely
     private val STV_EMOTE_SET_CACHE_TTL_MS = 60L * 60 * 1000     // channel emote set
     private val STV_LOOKUP_CACHE_TTL_MS = 10L * 60 * 1000        // style / presence lookups
@@ -243,9 +267,29 @@ class PlayerRepository @Inject constructor(
     fun clearStvMemoryCache() {
         synchronized(stvResponseMemoryCache) {
             stvResponseMemoryCache.clear()
+            stvNotFoundMemoryCache.clear()
             stvResponseMemoryCacheChars = 0
         }
     }
+
+    internal fun putStvNotFoundCache(cacheKey: String, nowMs: Long = SystemClock.elapsedRealtime()) {
+        synchronized(stvResponseMemoryCache) {
+            stvNotFoundMemoryCache[cacheKey] = nowMs
+            val iterator = stvNotFoundMemoryCache.entries.iterator()
+            while (iterator.hasNext() && stvNotFoundMemoryCache.size > STV_NOT_FOUND_MAX_ENTRIES) {
+                val oldest = iterator.next()
+                if (oldest.key == cacheKey && stvNotFoundMemoryCache.size == 1) break
+                iterator.remove()
+            }
+        }
+    }
+
+    internal fun isStvNotFoundCached(cacheKey: String, ttlMs: Long, nowMs: Long = SystemClock.elapsedRealtime()): Boolean =
+        synchronized(stvResponseMemoryCache) {
+            stvNotFoundMemoryCache[cacheKey]?.let { fetchedAtMs ->
+                nowMs - fetchedAtMs <= ttlMs
+            } ?: false
+        }
 
     internal fun putStvMemoryCache(cacheKey: String, body: String, nowMs: Long = SystemClock.elapsedRealtime()) {
         if (body.length > stvCacheMaxChars || !body.trimStart().startsWith("{")) return
@@ -283,12 +327,16 @@ class PlayerRepository @Inject constructor(
         cacheKey: String,
         ttlMs: Long,
         diskCacheName: String? = null,
-        fetch: suspend () -> String? = { stvGet(networkLibrary, cacheKey) },
+        fetch: suspend () -> String? = { stvGetAndRecordNotFound(networkLibrary, cacheKey) },
     ): String? {
         getStvMemoryCache(cacheKey, ttlMs)?.let { return it }
+        if (isStvNotFoundCached(cacheKey, STV_LOOKUP_CACHE_TTL_MS)) {
+            return diskCacheName?.let { readCachedEmoteResponse(it) }
+        }
         val fetched = stvFetchMutexes[(cacheKey.hashCode() and Int.MAX_VALUE) % stvFetchMutexes.size].withLock {
             // Re-check: another coroutine may have fetched while we waited for the lock.
             getStvMemoryCache(cacheKey, ttlMs)?.let { return@withLock it }
+            if (isStvNotFoundCached(cacheKey, STV_LOOKUP_CACHE_TTL_MS)) return@withLock null
             val body = fetch()
             if (body != null) {
                 // Only cache JSON-shaped bodies so an error page / CDN response cannot be
@@ -460,10 +508,18 @@ class PlayerRepository @Inject constructor(
             null
         }
 
-    /** GET honoring the network-library preference; null on any failure or non-2xx. */
-    private suspend fun stvGet(networkLibrary: String?, url: String): String? {
+    /** GET honoring the network-library preference; records definitive 404s in negative cache. */
+    private suspend fun stvGetAndRecordNotFound(networkLibrary: String?, url: String): String? {
         return try {
-            loadTextFromUrl(networkLibrary, url, mapOf("User-Agent" to "Xtra/" + BuildConfig.VERSION_NAME))
+            val (status, body) = loadTextWithStatusFromUrl(
+                networkLibrary,
+                url,
+                mapOf("User-Agent" to "Xtra/" + BuildConfig.VERSION_NAME),
+            )
+            if (status == 404) {
+                putStvNotFoundCache(url)
+            }
+            body
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             null
